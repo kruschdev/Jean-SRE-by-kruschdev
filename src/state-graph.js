@@ -350,7 +350,7 @@ export async function getJeanSelfGraphAdapter() {
                     resolver: 'default',
                 });
                 await graph.initialize();
-                return { graph, toJsonable, boltUrl, namespace };
+                return { graph, store, toJsonable, boltUrl, namespace };
             };
             try {
                 return await initOnce();
@@ -366,6 +366,37 @@ export async function getJeanSelfGraphAdapter() {
     })();
 
     return _activeAdapterPromise;
+}
+
+const BOLT_TRANSIENT_ERROR_RE = /offset.*out of range|socket|closed|ECONN|reset|broken pipe|timeout/i;
+
+/**
+ * Reset the cached Bolt SelfGraph adapter (and best-effort close its underlying socket/pool)
+ * whenever a transient framing or connection failure occurs across read, write, or status paths.
+ *
+ * @param {object|null} adapter
+ * @param {unknown} err
+ * @returns {Promise<boolean>} True if the adapter was reset
+ */
+export async function resetStaleSelfGraphAdapter(adapter, err) {
+    const msg = String(err?.message || err || '');
+    if (!BOLT_TRANSIENT_ERROR_RE.test(msg)) {
+        return false;
+    }
+    _activeAdapterPromise = null;
+    for (const target of [adapter?.graph, adapter?.store]) {
+        if (!target || typeof target !== 'object') continue;
+        try {
+            if (typeof target.close === 'function') {
+                await target.close();
+            } else if (typeof target.disconnect === 'function') {
+                await target.disconnect();
+            }
+        } catch {
+            // Best-effort socket teardown on already-broken Bolt handle
+        }
+    }
+    return true;
 }
 
 async function readPgStateRecord(key) {
@@ -432,7 +463,9 @@ export async function hydrateJeanPersistentState(options = {}) {
                 ? retrieved.subgraph.relations
                 : [];
         } catch (err) {
-            console.warn(`[JeanStateGraph] SelfGraph PPR retrieve warning: ${err.message}`);
+            const msg = String(err?.message || err || '');
+            console.warn(`[JeanStateGraph] SelfGraph PPR retrieve warning: ${msg}`);
+            await resetStaleSelfGraphAdapter(adapter, err);
         }
     }
 
@@ -645,6 +678,7 @@ export async function commitJeanStateTransition(params = {}) {
                 : 0;
         } catch (err) {
             console.warn(`[JeanStateGraph] SelfGraph insert warning: ${err.message}`);
+            await resetStaleSelfGraphAdapter(adapter, err);
         }
     }
 
@@ -675,6 +709,7 @@ export async function getJeanGraphStatus(options = {}) {
             readiness = adapter.toJsonable(await adapter.graph.readiness());
         } catch (err) {
             readiness = { ready: false, error: err.message };
+            await resetStaleSelfGraphAdapter(adapter, err);
         }
     }
     return okEnvelope('jean.state.status', `Jean Persistent State active (${_inMemoryTransitions.length} recent transitions)`, {

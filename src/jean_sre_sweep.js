@@ -2514,6 +2514,8 @@ function buildCleanChildProjectEnv(projectPath, binPaths, isTestCmd = true) {
         }
     }
     const isToolkitLib = projectPath && basename(projectPath) === 'lib';
+    const existingGitCfgCount = Number.parseInt(String(childEnv.GIT_CONFIG_COUNT || '0'), 10);
+    const gitCfgIdx = Number.isFinite(existingGitCfgCount) && existingGitCfgCount > 0 ? existingGitCfgCount : 0;
     return {
         ...childEnv,
         PATH: binPaths,
@@ -2521,6 +2523,9 @@ function buildCleanChildProjectEnv(projectPath, binPaths, isTestCmd = true) {
         NODE_ENV: isTestCmd ? 'test' : (childEnv.NODE_ENV || 'development'),
         ...(isToolkitLib ? {} : { MOCK_LLM: '1', MOCK_EMBEDDINGS: '1' }),
         KRUSCH_EPHEMERAL: '1',
+        GIT_CONFIG_COUNT: String(gitCfgIdx + 1),
+        [`GIT_CONFIG_KEY_${gitCfgIdx}`]: 'safe.directory',
+        [`GIT_CONFIG_VALUE_${gitCfgIdx}`]: '*',
         PYTHONPATH: [
             'src',
             '.',
@@ -4206,7 +4211,27 @@ function getPhaseScopedChecklist(fullText, phase) {
                 ? (runProjectVerificationSuite(projectPath).report || '')
                 : '';
             const rawImplGroundTruth = buildPendingIssueCodeEvidence(`${inflight.block}\n${thinkerReply}`, projectPath, phase) || groundTruthVerification;
-            const implementerGroundTruth = [liveTestSuiteSummary, rawImplGroundTruth].filter(Boolean).join('\n\n');
+            let localImplContext = '';
+            if (isSynthesisPhase && localSweepExt && typeof localSweepExt.beforeImplementer === 'function') {
+                try {
+                    localImplContext = (await localSweepExt.beforeImplementer({
+                        cycle,
+                        targetProject,
+                        projectPath,
+                        phase,
+                        isSynthesisPhase,
+                        localExtContext,
+                        inflightBlock: inflight.block,
+                        isColabBurst: colabStatus.active,
+                        thinkerModel: THINKER_MODEL,
+                        workerModel: WORKER_MODEL,
+                        callTool
+                    })) || '';
+                } catch (extErr) {
+                    console.warn(`[Sweep] Local beforeImplementer hook error: ${extErr.message}`);
+                }
+            }
+            const implementerGroundTruth = [liveTestSuiteSummary, localImplContext, rawImplGroundTruth].filter(Boolean).join('\n\n');
             const implementerPrompt = buildImplementerPrompt(thinkerReply, dispatched, inflight.block, parsedIntents, {
                 targetProject,
                 phase,
@@ -4343,6 +4368,7 @@ export {
     routeWorkflow,
     readInflight,
     runProjectVerificationSuite,
+    buildCleanChildProjectEnv,
     checkColabBurstStatus,
     distillTeacherKnowledgeForStudent,
     loadDistilledTeacherBrief,

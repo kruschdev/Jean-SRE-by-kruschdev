@@ -211,9 +211,12 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
             targetProject: '@homelab/lib',
             phase: '2_MASTER_BACKLOG',
             phaseNum: 10,
-            totalPhases: 11
+            totalPhases: 11,
+            groundTruthVerification: '**⛔ Prior Refuted / Superseded Findings:** #2 [TYPE-01@src/cascade.ts:374] -> Refuted generic helper'
         });
         assert.ok(synthImpl.includes('### 5. STALENESS & ARCHIVAL VERDICT'), 'Synthesis Implementer prompt must preserve Section 5 (STALENESS & ARCHIVAL VERDICT)');
+        assert.ok(synthImpl.includes('Respect Prior Refuted / Superseded Findings'), 'Synthesis Implementer prompt must instruct suppressing previously refuted findings');
+        assert.ok(synthImpl.includes('TYPE-01@src/cascade.ts:374'), 'Synthesis Implementer prompt must preserve refuted finding context inside Live Source Verification');
 
         const hygienePrompt = buildInfraThinkerPrompt('ctx', 'inflight', { node: 'krusch', focus: 'homelab_hygiene' });
         assert.ok(hygienePrompt.includes('Audit the root ~/homelab monorepo folder'), 'Infra Thinker prompt must support homelab_hygiene checklist');
@@ -221,6 +224,32 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
         const harnessCode = fs.readFileSync(new URL('../src/harness.js', import.meta.url), 'utf8');
         assert.ok(harnessCode.includes('export function invalidateColabBurstCache()'), 'harness.js must export invalidateColabBurstCache');
         assert.ok(harnessCode.includes('now - _colabProbeState.checkedAt >= COLAB_PROBE_TTL_MS'), 'harness.js must enforce COLAB_PROBE_TTL_MS');
+
+        const { buildCleanChildProjectEnv } = await import('../src/jean_sre_sweep.js');
+        const childEnv = buildCleanChildProjectEnv('/home/krusch/homelab/projects/krusch-context-mcp', '/usr/bin', true);
+        const gitIdx = Number.parseInt(childEnv.GIT_CONFIG_COUNT, 10) - 1;
+        assert.ok(gitIdx >= 0, 'buildCleanChildProjectEnv must set GIT_CONFIG_COUNT >= 1');
+        assert.strictEqual(childEnv[`GIT_CONFIG_KEY_${gitIdx}`], 'safe.directory', 'buildCleanChildProjectEnv must configure safe.directory for root container git checks');
+        assert.strictEqual(childEnv[`GIT_CONFIG_VALUE_${gitIdx}`], '*', 'buildCleanChildProjectEnv must allow safe.directory=*');
+        const stateGraphCode = fs.readFileSync(new URL('../src/state-graph.js', import.meta.url), 'utf8');
+        assert.ok(stateGraphCode.includes('_activeAdapterPromise = null;') && stateGraphCode.includes('offset.*out of range'), 'state-graph.js must reset stale Bolt adapter on framing/socket errors');
+
+        const { resetStaleSelfGraphAdapter } = await import('../src/state-graph.js');
+        let graphClosed = 0;
+        let storeDisconnected = 0;
+        const mockAdapter = {
+            graph: { close: async () => { graphClosed += 1; } },
+            store: { disconnect: async () => { storeDisconnected += 1; } },
+        };
+        assert.strictEqual(await resetStaleSelfGraphAdapter(mockAdapter, new Error('Cypher syntax error near MATCH')), false);
+        assert.strictEqual(graphClosed, 0);
+        assert.strictEqual(storeDisconnected, 0);
+        assert.strictEqual(
+            await resetStaleSelfGraphAdapter(mockAdapter, new Error('HydraDB query failed: The value of "offset" is out of range. Received 4')),
+            true
+        );
+        assert.strictEqual(graphClosed, 1);
+        assert.strictEqual(storeDisconnected, 1);
     });
 });
 
