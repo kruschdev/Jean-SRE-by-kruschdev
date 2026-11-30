@@ -19,7 +19,10 @@ import {
     readInflight,
     computeProjectSourceSignature,
     isKnownUnindexedGitRepo,
-    recordUnindexedGitRepoResponse
+    recordUnindexedGitRepoResponse,
+    seedIndexedGitReposFromListOutput,
+    ensureIndexedGitReposSeeded,
+    resetGitRepoIndexCache
 } from './jean_sre_sweep.js';
 
 test('Sweep Unit Tests - parseExecutableAction', async (t) => {
@@ -389,13 +392,57 @@ test('Sweep Unit Tests - Python AST Indexing, Spec Brief & Cross-Project Refutat
         assert.equal(sig1, sig2);
     });
 
-    await t.test('recordUnindexedGitRepoResponse caches MCP -32602 repository-not-found misses', () => {
-        assert.equal(isKnownUnindexedGitRepo('unindexed-demo-repo'), false);
-        assert.equal(
-            recordUnindexedGitRepoResponse('unindexed-demo-repo', "MCP error -32602: Repository 'unindexed-demo-repo' not found."),
-            true
-        );
-        assert.equal(isKnownUnindexedGitRepo('UNINDEXED-DEMO-REPO'), true);
+    await t.test('recordUnindexedGitRepoResponse, seedIndexedGitReposFromListOutput, and ensureIndexedGitReposSeeded handle basenames, reconciliation, cooldown, and concurrent dedup', async () => {
+        resetGitRepoIndexCache();
+        try {
+            assert.equal(isKnownUnindexedGitRepo('unindexed-demo-repo'), false);
+            assert.equal(
+                recordUnindexedGitRepoResponse('unindexed-demo-repo', "MCP error -32602: Repository 'unindexed-demo-repo' not found."),
+                true
+            );
+            assert.equal(isKnownUnindexedGitRepo('UNINDEXED-DEMO-REPO'), true);
+
+            const count = seedIndexedGitReposFromListOutput(
+                'ID: 115 | Name: jean-sre | Desc: Automated snapshot\nID: 32 | Name: krusch-git | Desc: Automated snapshot\nID: 999 | Name: unindexed-demo-repo | Desc: Newly indexed\n'
+            );
+            assert.equal(count, 3);
+            assert.equal(isKnownUnindexedGitRepo('jean-sre'), false);
+            assert.equal(isKnownUnindexedGitRepo('/home/krusch/homelab/projects/jean-sre'), false);
+            assert.equal(isKnownUnindexedGitRepo('krusch/krusch-git'), false);
+            assert.equal(isKnownUnindexedGitRepo('unindexed-demo-repo'), false, 'Expected newly indexed repo cleared from _unindexedGitRepos');
+            assert.equal(isKnownUnindexedGitRepo('not-in-list-repo'), true);
+
+            // Concurrent ensureIndexedGitReposSeeded calls share one in-flight request; subsequent call hits TTL cache
+            resetGitRepoIndexCache();
+            let calls = 0;
+            const slowMock = async () => {
+                calls++;
+                await new Promise((r) => setTimeout(r, 15));
+                return 'ID: 115 | Name: jean-sre | Desc: ok\n';
+            };
+            const [c1, c2] = await Promise.all([
+                ensureIndexedGitReposSeeded(slowMock),
+                ensureIndexedGitReposSeeded(slowMock),
+            ]);
+            assert.equal(calls, 1);
+            assert.equal(c1, 1);
+            assert.equal(c2, 1);
+            assert.equal(await ensureIndexedGitReposSeeded(slowMock), 1);
+            assert.equal(calls, 1, 'Expected TTL cache hit without re-querying');
+
+            // Failed seed respects 60s retry cooldown
+            resetGitRepoIndexCache();
+            let failCalls = 0;
+            const failMock = async () => {
+                failCalls++;
+                throw new Error('offline');
+            };
+            assert.equal(await ensureIndexedGitReposSeeded(failMock), 0);
+            assert.equal(await ensureIndexedGitReposSeeded(failMock), 0);
+            assert.equal(failCalls, 1, 'Expected retry cooldown to suppress immediate repeat failure');
+        } finally {
+            resetGitRepoIndexCache();
+        }
     });
 });
 

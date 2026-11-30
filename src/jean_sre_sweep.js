@@ -544,21 +544,42 @@ async function fetchIntentResults(inflightBlock) {
  * Fetch recent completed Jean SRE intent commands from the DBOS queue for drift detection.
  * Filters strictly to completed jean_sre_investigation jobs from the last 2 hours.
  */
-async function fetchRecentIntentInstructions(limit = 15) {
+async function fetchRecentIntentInstructions(limit = 15, projectPath = null) {
     if (!dbPool) return [];
     try {
         const cutoffMs = Date.now() - (2 * 60 * 60 * 1000);
-        const res = await dbPool.query(
-            `SELECT COALESCE(payload->>'parsed_command', payload->>'instructions') as cmd
-             FROM agent_execution_queue
-             WHERE job_type = 'intent'
-               AND status = 'completed'
-               AND payload->>'task' = 'jean_sre_investigation'
-               AND started_at_ms > $2
-             ORDER BY started_at_ms DESC
-             LIMIT $1`,
-            [limit, cutoffMs]
-        );
+        const normProj = projectPath ? String(projectPath).trim().replace(/\/+$/, '') : '';
+        const projBase = normProj ? basename(normProj) : '';
+        const query = normProj
+            ? `SELECT COALESCE(payload->>'parsed_command', payload->>'instructions') as cmd
+               FROM agent_execution_queue
+               WHERE job_type = 'intent'
+                 AND status = 'completed'
+                 AND payload->>'task' = 'jean_sre_investigation'
+                 AND started_at_ms > $2
+                 AND (
+                   payload->'context'->>'project_path' = $3
+                   OR payload->'context'->>'project' = $4
+                   OR (
+                     payload->'context'->>'project_path' IS NULL
+                     AND payload->'context'->>'project' IS NULL
+                     AND COALESCE(payload->>'parsed_command', payload->>'instructions') LIKE $5
+                   )
+                 )
+               ORDER BY started_at_ms DESC
+               LIMIT $1`
+            : `SELECT COALESCE(payload->>'parsed_command', payload->>'instructions') as cmd
+               FROM agent_execution_queue
+               WHERE job_type = 'intent'
+                 AND status = 'completed'
+                 AND payload->>'task' = 'jean_sre_investigation'
+                 AND started_at_ms > $2
+               ORDER BY started_at_ms DESC
+               LIMIT $1`;
+        const params = normProj
+            ? [limit, cutoffMs, normProj, projBase, `%${projBase}%`]
+            : [limit, cutoffMs];
+        const res = await dbPool.query(query, params);
         return res.rows
             .map(r => String(r.cmd || '').trim())
             .filter(s => s.length > 5);
@@ -1625,14 +1646,85 @@ function classifyIntentRisk(task, parsedAction = null) {
 }
 
 const _unindexedGitRepos = new Set();
+let _indexedGitRepos = null;
+let _indexedGitReposSeededAt = 0;
+let _indexedGitReposAttemptedAt = 0;
+let _seedInFlight = null;
+const GIT_REPO_LIST_TTL_MS = 30 * 60 * 1000;
+const GIT_REPO_LIST_RETRY_COOLDOWN_MS = 60 * 1000;
 
 function normalizeGitRepoCacheKey(repoArg) {
-    return String(repoArg || '').trim().toLowerCase();
+    return String(repoArg || '').trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop().toLowerCase();
+}
+
+function seedIndexedGitReposFromListOutput(rawListOutput) {
+    const raw = String(rawListOutput || '');
+    if (!raw || raw.startsWith('[Failed:') || raw.startsWith('Error:')) {
+        return 0;
+    }
+    const found = new Set();
+    const rx = /(?:^|\n)\s*ID:\s*\d+\s*\|\s*Name:\s*([^\s|]+)/gi;
+    let m;
+    while ((m = rx.exec(raw)) !== null) {
+        const k = normalizeGitRepoCacheKey(m[1]);
+        if (k) found.add(k);
+    }
+    if (found.size > 0) {
+        for (const k of found) _unindexedGitRepos.delete(k);
+        _indexedGitRepos = found;
+        _indexedGitReposSeededAt = Date.now();
+    }
+    return found.size;
+}
+
+function resetGitRepoIndexCache() {
+    _unindexedGitRepos.clear();
+    _indexedGitRepos = null;
+    _indexedGitReposSeededAt = 0;
+    _indexedGitReposAttemptedAt = 0;
+    _seedInFlight = null;
+}
+
+async function ensureIndexedGitReposSeeded(callToolFn = callTool) {
+    const now = Date.now();
+    if (_indexedGitRepos && (now - _indexedGitReposSeededAt) < GIT_REPO_LIST_TTL_MS) {
+        return _indexedGitRepos.size;
+    }
+    if (_seedInFlight) {
+        return _seedInFlight;
+    }
+    if ((now - _indexedGitReposAttemptedAt) < GIT_REPO_LIST_RETRY_COOLDOWN_MS) {
+        return (_indexedGitRepos && (now - _indexedGitReposSeededAt) < GIT_REPO_LIST_TTL_MS)
+            ? _indexedGitRepos.size
+            : 0;
+    }
+    _indexedGitReposAttemptedAt = now;
+    _seedInFlight = (async () => {
+        try {
+            const raw = await callToolFn('krusch-git-krusch-git-list-repos', {}, { timeout: 5000, retries: 0 });
+            return seedIndexedGitReposFromListOutput(raw);
+        } catch {
+            return 0;
+        } finally {
+            _seedInFlight = null;
+        }
+    })();
+    return _seedInFlight;
 }
 
 function isKnownUnindexedGitRepo(repoArg) {
     const k = normalizeGitRepoCacheKey(repoArg);
-    return Boolean(k && _unindexedGitRepos.has(k));
+    if (!k) return false;
+    if (_unindexedGitRepos.has(k)) return true;
+    if (
+        _indexedGitRepos
+        && _indexedGitRepos.size > 0
+        && (Date.now() - _indexedGitReposSeededAt) < GIT_REPO_LIST_TTL_MS
+        && !_indexedGitRepos.has(k)
+    ) {
+        return true;
+    }
+    return false;
 }
 
 function recordUnindexedGitRepoResponse(repoArg, resText) {
@@ -1654,8 +1746,13 @@ async function executeSafeIntentInline(parsedAction, projectPath = HOMELAB_ROOT)
         if (parsedAction.kind === 'sentinel_tool' || parsedAction.kind === 'mcp_tool') {
             const tName = String(parsedAction.toolName || '');
             const tArgs = parsedAction.toolArgs || {};
-            const repoArg = tArgs.repo || basename(projectPath || '');
-            const skipUnindexedGitMcp = isKnownUnindexedGitRepo(repoArg);
+            const repoArg = tArgs.repo || tArgs.project || basename(projectPath || '');
+            const shouldSeedGitRepos = async () => {
+                if (tName.startsWith('krusch-git-') && !tName.includes('list-repos')) {
+                    await ensureIndexedGitReposSeeded();
+                }
+                return isKnownUnindexedGitRepo(repoArg);
+            };
 
             // 1. krusch_git_file_symbols: always hydrate live AST symbol ranges + implementation previews from disk alongside MCP response
             if (tName.includes('file-symbols')) {
@@ -1668,6 +1765,7 @@ async function executeSafeIntentInline(parsedAction, projectPath = HOMELAB_ROOT)
                     };
                 }
                 const localAstSymbols = runProjectFileSymbols(targetFp, projectPath);
+                const skipUnindexedGitMcp = await shouldSeedGitRepos();
                 const mcpRes = skipUnindexedGitMcp ? '' : await callTool(tName, { ...tArgs, file_path: targetFp }, { timeout: 15000 });
                 recordUnindexedGitRepoResponse(repoArg, mcpRes);
                 const cleanMcp = (mcpRes && !String(mcpRes).startsWith('[Failed:') && !String(mcpRes).includes('No symbols found') && !String(mcpRes).includes('not found'))
@@ -1681,6 +1779,7 @@ async function executeSafeIntentInline(parsedAction, projectPath = HOMELAB_ROOT)
 
             // 1b. krusch_git_semantic_search: fallback to local symbol + keyword search if repo not yet indexed or 0 PG hits
             if (tName.includes('semantic-search')) {
+                const skipUnindexedGitMcp = await shouldSeedGitRepos();
                 const mcpRes = skipUnindexedGitMcp ? '' : await callTool(tName, tArgs, { timeout: 25000 });
                 recordUnindexedGitRepoResponse(repoArg, mcpRes);
                 const resStr = String(mcpRes || '');
@@ -1706,6 +1805,7 @@ async function executeSafeIntentInline(parsedAction, projectPath = HOMELAB_ROOT)
                         output: `[Fallback Project Tree for ${projectPath} — missing file_path/blob_id for read_blob]\n${files.join('\n')}`.slice(0, 5500)
                     };
                 }
+                const skipUnindexedGitMcp = await shouldSeedGitRepos();
                 const mcpRes = skipUnindexedGitMcp ? '' : await callTool(tName, tArgs, { timeout: 20000 });
                 recordUnindexedGitRepoResponse(repoArg, mcpRes);
                 const isFailed = !mcpRes || String(mcpRes).startsWith('[Failed:') || String(mcpRes).startsWith('Error:') || String(mcpRes).includes('not found') || String(mcpRes).length < 40;
@@ -1969,6 +2069,7 @@ async function dispatchIntents(intents, cycle, thinkerAnalysis, projectPath = HO
             const { riskClass, reason } = classifyIntentRisk(intent.task, parsedAction);
             const startedAtMs = Date.now();
 
+            const normProjPath = String(projectPath || HOMELAB_ROOT).trim().replace(/\/+$/, '');
             const payload = {
                 task: 'jean_sre_investigation',
                 instructions: intent.task,
@@ -1976,6 +2077,8 @@ async function dispatchIntents(intents, cycle, thinkerAnalysis, projectPath = HO
                 context: {
                     dispatched_by: 'jean_sre_sweep',
                     cycle,
+                    project: basename(normProjPath),
+                    project_path: normProjPath,
                     thinker_hypothesis: (thinkerAnalysis.match(/### HYPOTHESIS[\s\S]*?(?=###|$)/i) || [''])[0].slice(0, 500),
                     target_node: 'kruschdev',
                     risk_class: riskClass,
@@ -4096,6 +4199,8 @@ function getPhaseScopedChecklist(fullText, phase) {
             }
 
             const groundTruthVerification = buildPendingIssueCodeEvidence(inflight.block, projectPath, phase);
+            const isSynthesisPhase = getCurrentPhase() === '2_MASTER_BACKLOG' || (currentPhaseIndex === AUDIT_PHASES.length - 1);
+            const recentInstructions = isSynthesisPhase ? [] : await fetchRecentIntentInstructions(15, projectPath);
             let localExtContext = '';
             const localSweepExt = await loadLocalSweepExtension();
             if (localSweepExt && typeof localSweepExt.beforeThinker === 'function') {
@@ -4106,6 +4211,7 @@ function getPhaseScopedChecklist(fullText, phase) {
                         projectPath,
                         phase,
                         inflightBlock: inflight.block,
+                        recentInstructions,
                         isColabBurst: colabStatus.active,
                         thinkerModel: THINKER_MODEL,
                         workerModel: WORKER_MODEL,
@@ -4141,7 +4247,6 @@ function getPhaseScopedChecklist(fullText, phase) {
 
             // ── Step 2: DRIFT-GATED DISPATCH & INLINE L2 EXECUTION ──
             // SYNTHESIS phase produces a MASTER BACKLOG, not an INVESTIGATION PLAN — skip dispatch
-            const isSynthesisPhase = getCurrentPhase() === '2_MASTER_BACKLOG' || (currentPhaseIndex === AUDIT_PHASES.length - 1);
             if (isSynthesisPhase) {
                 console.log(`[Sweep ${cycle}] SYNTHESIS phase — skipping dispatch (Master Backlog, no intents expected)`);
             }
@@ -4168,10 +4273,9 @@ function getPhaseScopedChecklist(fullText, phase) {
             if (backlogBlocked) {
                 console.log(`[Sweep ${cycle}] Dispatched 0/${parsedIntents.length} jobs (backlog gate)`);
             } else {
-                const recentInstructions = await fetchRecentIntentInstructions(15);
                 const driftResults = [];
                 for (const intent of parsedIntents) {
-                    const driftResult = await checkIntentDrift(intent.task, recentInstructions);
+                    const driftResult = await checkIntentDrift(intent.task, recentInstructions, projectPath);
                     driftResults.push({ intent, driftResult });
                 }
 
@@ -4385,6 +4489,9 @@ export {
     isProjectConverged,
     isKnownUnindexedGitRepo,
     recordUnindexedGitRepoResponse,
+    seedIndexedGitReposFromListOutput,
+    ensureIndexedGitReposSeeded,
+    resetGitRepoIndexCache,
     loadLocalSweepExtension,
     shutdownController
 };
