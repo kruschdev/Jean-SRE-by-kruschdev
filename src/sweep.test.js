@@ -22,7 +22,8 @@ import {
     recordUnindexedGitRepoResponse,
     seedIndexedGitReposFromListOutput,
     ensureIndexedGitReposSeeded,
-    resetGitRepoIndexCache
+    resetGitRepoIndexCache,
+    discoverUncuratedProjects
 } from './jean_sre_sweep.js';
 
 test('Sweep Unit Tests - parseExecutableAction', async (t) => {
@@ -444,5 +445,27 @@ test('Sweep Unit Tests - Python AST Indexing, Spec Brief & Cross-Project Refutat
             resetGitRepoIndexCache();
         }
     });
-});
 
+    await t.test('discoverUncuratedProjects excludes .jean-ignore repos and JEAN_IGNORED_PROJECTS entries', () => {
+        const tmpProjects = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-discover-'));
+        try {
+            fs.mkdirSync(path.join(tmpProjects, 'active-svc', 'src'), { recursive: true });
+            fs.writeFileSync(path.join(tmpProjects, 'active-svc', 'package.json'), '{"name":"active-svc"}\n', 'utf8');
+
+            fs.mkdirSync(path.join(tmpProjects, 'frozen-archival'), { recursive: true });
+            fs.writeFileSync(path.join(tmpProjects, 'frozen-archival', 'pyproject.toml'), '[project]\nname="frozen"\n', 'utf8');
+            fs.writeFileSync(path.join(tmpProjects, 'frozen-archival', '.jean-ignore'), 'frozen archival\n', 'utf8');
+
+            fs.mkdirSync(path.join(tmpProjects, 'env-skipped'), { recursive: true });
+            fs.writeFileSync(path.join(tmpProjects, 'env-skipped', 'index.js'), 'export const ok = true;\n', 'utf8');
+
+            fs.mkdirSync(path.join(tmpProjects, 'empty-notes'), { recursive: true });
+            fs.writeFileSync(path.join(tmpProjects, 'empty-notes', 'README.md'), '# notes\n', 'utf8');
+
+            const discovered = discoverUncuratedProjects(tmpProjects, 'env-skipped, non-existent');
+            assert.deepEqual(discovered, ['active-svc']);
+        } finally {
+            fs.rmSync(tmpProjects, { recursive: true, force: true });
+        }
+    });
+});

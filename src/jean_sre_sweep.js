@@ -176,29 +176,46 @@ const ARCHIVED_OR_IGNORED_PROJECT_DIRS = new Set(['archive', '_archive', 'krusch
 // Archived projects intentionally retained in Jean SRE rotation so bug fixes continue generating SFT training data
 const ARCHIVED_ROTATION_PROJECTS = ['krusch-dbos-mcp'];
 
-function discoverUncuratedProjects() {
+function discoverUncuratedProjects(projectsRootOverride = null, ignoredProjectsEnv = process.env.JEAN_IGNORED_PROJECTS) {
     const coreSet = new Set(CORE_PROJECTS);
-    const projectsRoot = join(HOMELAB_ROOT, 'projects');
+    const extraIgnored = new Set(
+        String(ignoredProjectsEnv || '')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+    );
+    const projectsRoot = projectsRootOverride || join(HOMELAB_ROOT, 'projects');
     if (!fs.existsSync(projectsRoot)) return [];
     try {
         const entries = fs.readdirSync(projectsRoot, { withFileTypes: true });
         const uncurated = [];
         for (const d of entries) {
-            if (!d.isDirectory() || coreSet.has(d.name) || d.name.startsWith('.') || ARCHIVED_OR_IGNORED_PROJECT_DIRS.has(d.name)) continue;
+            if (
+                !d.isDirectory() ||
+                coreSet.has(d.name) ||
+                d.name.startsWith('.') ||
+                ARCHIVED_OR_IGNORED_PROJECT_DIRS.has(d.name) ||
+                extraIgnored.has(d.name)
+            ) {
+                continue;
+            }
             const dirPath = join(projectsRoot, d.name);
             let files = [];
             try { files = fs.readdirSync(dirPath); } catch { continue; }
+            if (files.includes('.jean-ignore')) continue;
             const hasCode = files.some(f => [
                 'package.json', 'pyproject.toml', 'requirements.txt',
                 'Cargo.toml', 'go.mod', 'src', 'server.js', 'index.js', 'Dockerfile'
             ].includes(f));
             if (hasCode) uncurated.push(d.name);
         }
-        for (const archivedName of ARCHIVED_ROTATION_PROJECTS) {
-            if (!coreSet.has(archivedName) && !uncurated.includes(archivedName)) {
-                const archivedPath = join(projectsRoot, 'archive', archivedName);
-                if (fs.existsSync(archivedPath)) {
-                    uncurated.push(archivedName);
+        if (!projectsRootOverride) {
+            for (const archivedName of ARCHIVED_ROTATION_PROJECTS) {
+                if (!coreSet.has(archivedName) && !extraIgnored.has(archivedName) && !uncurated.includes(archivedName)) {
+                    const archivedPath = join(projectsRoot, 'archive', archivedName);
+                    if (fs.existsSync(archivedPath) && !fs.existsSync(join(archivedPath, '.jean-ignore'))) {
+                        uncurated.push(archivedName);
+                    }
                 }
             }
         }
