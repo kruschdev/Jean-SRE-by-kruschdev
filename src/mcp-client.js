@@ -3,6 +3,92 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import path from "path";
 import os from "os";
 
+const ALLOWED_MCP_COMMANDS = new Set(['node', 'python', 'python3', 'uv', 'uvx', 'npx']);
+
+const SAFE_AMBIENT_ENV_KEYS = [
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'LANG',
+  'LC_ALL',
+  'TZ',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'TERM',
+  'NODE_ENV',
+  'NODE_OPTIONS',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'REQUESTS_CA_BUNDLE',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_CACHE_HOME',
+  'UV_CACHE_DIR',
+  'VIRTUAL_ENV',
+  'APP_ROOT',
+  'HOMELAB_ROOT',
+  'HOMELAB_PATH',
+  'DOCKER_HOST',
+  'SSH_AUTH_SOCK',
+  'KRUSCH_FS_DB',
+  'KRUSCH_FS_NODE',
+  'KRUSCH_CONTEXT_DB',
+  'KRUSCH_CONTEXT_PROJECT',
+];
+
+export function validateMcpSpawnConfig(command, args = [], cwd = undefined) {
+  if (typeof command !== 'string' || !command.trim()) {
+    throw new Error('Invalid MCP spawn command: must be a non-empty string');
+  }
+  const cmd = command.trim();
+  if (/[\0\r\n;&|`$<>()]/.test(cmd) || /\s/.test(cmd)) {
+    throw new Error(`Invalid MCP spawn command characters: ${cmd}`);
+  }
+  if (cmd.includes('/') || cmd.includes('\\')) {
+    if (!path.isAbsolute(cmd) || cmd.split(/[\\/]/).includes('..')) {
+      throw new Error(`Invalid MCP spawn command path: ${cmd}`);
+    }
+  }
+  const base = path.basename(cmd);
+  if (!ALLOWED_MCP_COMMANDS.has(base)) {
+    throw new Error(`Disallowed MCP spawn command: ${base}`);
+  }
+  if (!Array.isArray(args) || args.some((a) => typeof a !== 'string' || a.includes('\0'))) {
+    throw new Error('Invalid MCP spawn args: must be an array of NUL-free strings');
+  }
+  let safeCwd = undefined;
+  if (cwd !== undefined && cwd !== null && cwd !== '') {
+    if (typeof cwd !== 'string' || cwd.includes('\0') || cwd.split(/[\\/]/).includes('..')) {
+      throw new Error(`Invalid MCP spawn cwd: ${cwd}`);
+    }
+    safeCwd = path.resolve(cwd);
+  }
+  return { command: cmd, args: [...args], cwd: safeCwd };
+}
+
+export function buildMcpChildEnv(extraEnv = {}, ambientEnv = process.env) {
+  const projected = {};
+  if (ambientEnv && typeof ambientEnv === 'object') {
+    for (const key of SAFE_AMBIENT_ENV_KEYS) {
+      if (typeof ambientEnv[key] === 'string') {
+        projected[key] = ambientEnv[key];
+      }
+    }
+  }
+  if (extraEnv && typeof extraEnv === 'object') {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v === undefined || v === null) continue;
+      projected[k] = String(v);
+    }
+  }
+  return projected;
+}
+
 class McpClientManager {
   constructor() {
     this.clients = {}; // Map of name -> { client, tools }
@@ -11,16 +97,19 @@ class McpClientManager {
   async connect(name, command, args, env = {}, cwd = undefined, timeoutMs = 6000) {
     if (this.clients[name]) return; // Already connected
 
+    const validated = validateMcpSpawnConfig(command, args, cwd);
+    const childEnv = buildMcpChildEnv(env, process.env);
+
     let transport = null;
     let timer = null;
     let timedOut = false;
 
     const connectPromise = (async () => {
       transport = new StdioClientTransport({
-        command,
-        args,
-        env: { ...process.env, ...env },
-        ...(cwd ? { cwd } : {})
+        command: validated.command,
+        args: validated.args,
+        env: childEnv,
+        ...(validated.cwd ? { cwd: validated.cwd } : {})
       });
 
       const client = new Client(

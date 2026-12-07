@@ -251,5 +251,47 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
         assert.strictEqual(graphClosed, 1);
         assert.strictEqual(storeDisconnected, 1);
     });
+
+    test('SEC-01: mcp-client.js validates MCP spawn surface and projects explicit child env without leaking ambient secrets', async () => {
+        const { validateMcpSpawnConfig, buildMcpChildEnv } = await import('../src/mcp-client.js');
+
+        // Valid commands and cwd
+        const okNode = validateMcpSpawnConfig('node', ['server.js'], '/home/krusch/homelab/projects/jean-sre');
+        assert.strictEqual(okNode.command, 'node');
+        assert.deepStrictEqual(okNode.args, ['server.js']);
+        assert.strictEqual(okNode.cwd, '/home/krusch/homelab/projects/jean-sre');
+
+        const okAbsPy = validateMcpSpawnConfig('/usr/bin/python3', ['-m', 'symwal.mcp_server']);
+        assert.strictEqual(okAbsPy.command, '/usr/bin/python3');
+
+        // Disallowed commands, traversal paths, shell metacharacters, and invalid args/cwd
+        assert.throws(() => validateMcpSpawnConfig('bash', ['-c', 'id']), /Disallowed MCP spawn command/);
+        assert.throws(() => validateMcpSpawnConfig('sh', ['-c', 'id']), /Disallowed MCP spawn command/);
+        assert.throws(() => validateMcpSpawnConfig('../evil/node', ['x.js']), /Invalid MCP spawn command path/);
+        assert.throws(() => validateMcpSpawnConfig('node;id', ['x.js']), /Invalid MCP spawn command characters/);
+        assert.throws(() => validateMcpSpawnConfig('node', ['ok', 'bad\0arg']), /Invalid MCP spawn args/);
+        assert.throws(() => validateMcpSpawnConfig('node', ['x.js'], '/tmp/../etc'), /Invalid MCP spawn cwd/);
+
+        // Explicit env projection drops unrelated ambient secrets while keeping allowlisted runtime vars + caller env
+        const childEnv = buildMcpChildEnv(
+            { CUSTOM_MCP_FLAG: '1', PORT: '' },
+            {
+                PATH: '/usr/bin',
+                HOME: '/home/agent',
+                GEMINI_API_KEY: 'secret-gemini',
+                JEAN_AUTH_TOKEN: 'secret-jean',
+                OPENROUTER_API_KEY: 'secret-or',
+                UNRELATED_AMBIENT_SECRET: 'do-not-leak',
+            }
+        );
+        assert.strictEqual(childEnv.PATH, '/usr/bin');
+        assert.strictEqual(childEnv.HOME, '/home/agent');
+        assert.strictEqual(childEnv.CUSTOM_MCP_FLAG, '1');
+        assert.strictEqual(childEnv.PORT, '');
+        assert.strictEqual(childEnv.GEMINI_API_KEY, undefined);
+        assert.strictEqual(childEnv.JEAN_AUTH_TOKEN, undefined);
+        assert.strictEqual(childEnv.OPENROUTER_API_KEY, undefined);
+        assert.strictEqual(childEnv.UNRELATED_AMBIENT_SECRET, undefined);
+    });
 });
 
