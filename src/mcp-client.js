@@ -91,60 +91,83 @@ export function buildMcpChildEnv(extraEnv = {}, ambientEnv = process.env) {
 
 class McpClientManager {
   constructor() {
-    this.clients = {}; // Map of name -> { client, tools }
+    this.clients = Object.create(null); // Map of name -> { client, tools }
+    this.connecting = Object.create(null);
   }
 
   async connect(name, command, args, env = {}, cwd = undefined, timeoutMs = 6000) {
     if (this.clients[name]) return; // Already connected
+    if (this.connecting[name]) return this.connecting[name];
 
     const validated = validateMcpSpawnConfig(command, args, cwd);
     const childEnv = buildMcpChildEnv(env, process.env);
 
-    let transport = null;
-    let timer = null;
-    let timedOut = false;
+    const runPromise = (async () => {
+      let transport = null;
+      let timer = null;
+      let timedOut = false;
 
-    const connectPromise = (async () => {
-      transport = new StdioClientTransport({
-        command: validated.command,
-        args: validated.args,
-        env: childEnv,
-        ...(validated.cwd ? { cwd: validated.cwd } : {})
+      const connectPromise = (async () => {
+        transport = new StdioClientTransport({
+          command: validated.command,
+          args: validated.args,
+          env: childEnv,
+          ...(validated.cwd ? { cwd: validated.cwd } : {})
+        });
+
+        const client = new Client(
+          { name: `hermes-harness-${name}`, version: "1.0.0" },
+          { capabilities: {} }
+        );
+
+        try {
+          await client.connect(transport);
+          if (timedOut) {
+            await client.close().catch(() => {});
+            return;
+          }
+
+          // Fetch tools
+          const toolsResponse = await client.listTools();
+          if (timedOut) {
+            await client.close().catch(() => {});
+            return;
+          }
+          const tools = toolsResponse.tools;
+
+          this.clients[name] = { client, tools };
+          console.log(`[MCP] Connected to ${name} (${tools.length} tools available)`);
+        } catch (err) {
+          await client.close().catch(() => {});
+          if (transport && typeof transport.close === 'function') {
+            Promise.resolve(transport.close()).catch(() => {});
+          }
+          throw err;
+        }
+      })();
+
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          if (transport && typeof transport.close === 'function') {
+            Promise.resolve(transport.close()).catch(() => {});
+          }
+          reject(new Error(`Connection to ${name} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
       });
 
-      const client = new Client(
-        { name: `hermes-harness-${name}`, version: "1.0.0" },
-        { capabilities: {} }
-      );
-
-      await client.connect(transport);
-      if (timedOut) {
-        try { await client.close(); } catch {}
-        return;
+      try {
+        await Promise.race([connectPromise, timeoutPromise]);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-
-      // Fetch tools
-      const toolsResponse = await client.listTools();
-      const tools = toolsResponse.tools;
-
-      this.clients[name] = { client, tools };
-      console.log(`[MCP] Connected to ${name} (${tools.length} tools available)`);
     })();
 
-    const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        if (transport && typeof transport.close === 'function') {
-          try { transport.close(); } catch {}
-        }
-        reject(new Error(`Connection to ${name} timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
-    });
-
+    this.connecting[name] = runPromise;
     try {
-      await Promise.race([connectPromise, timeoutPromise]);
+      await runPromise;
     } finally {
-      if (timer) clearTimeout(timer);
+      delete this.connecting[name];
     }
   }
 
@@ -301,16 +324,22 @@ class McpClientManager {
       arguments: args
     });
 
-    if (result.isError) {
-        return `Error: ${result.content[0].text}`;
+    const blocks = Array.isArray(result?.content) ? result.content : [];
+    const text = blocks
+      .map((b) => (typeof b?.text === 'string' ? b.text : typeof b?.resource?.text === 'string' ? b.resource.text : ''))
+      .filter(Boolean)
+      .join('\n') || (result?.structuredContent !== undefined ? JSON.stringify(result.structuredContent) : '');
+    if (result?.isError) {
+      return `Error: ${text || 'MCP tool returned an error with no message'}`;
     }
-    return result.content[0].text;
+    return text;
   }
 
   async disconnectAll() {
-    for (const data of Object.values(this.clients)) {
-      await data.client.close();
-    }
+    const entries = Object.values(this.clients);
+    this.clients = Object.create(null);
+    _initPromise = null;
+    await Promise.allSettled(entries.map((data) => data.client.close()));
   }
 }
 

@@ -293,5 +293,56 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
         assert.strictEqual(childEnv.OPENROUTER_API_KEY, undefined);
         assert.strictEqual(childEnv.UNRELATED_AMBIENT_SECRET, undefined);
     });
+
+    test('Audit-Fix regressions: zero-VRAM trap, rsync path normalization, recall provider fallback, prompt guards, and insteadMatch shell re-eval', async () => {
+        const { evaluateChairResidencyPlan, buildSafeSourceSyncArgs } = await import('../scripts/optimize_jean_daily.js');
+        const { fuseJeanStateRecall } = await import('../src/state-graph.js');
+        const { buildImplementerPrompt } = await import('../src/prompts.js');
+        const { parseExecutableAction } = await import('../src/jean_sre_sweep.js');
+
+        // 1. Zero-VRAM falsiness trap: size_vram=0 must trigger pinThirdChair=true
+        const plan = evaluateChairResidencyPlan([
+            { name: 'gemma4:e2b', size: 5_368_709_120, size_vram: 0 },
+            { name: 'snowflake-arctic-embed2:latest', size: 1_200_000_000, size_vram: 1_200_000_000 },
+        ]);
+        assert.strictEqual(plan.pinThirdChair, true);
+        assert.strictEqual(plan.pinEmbed, false);
+
+        // 2. Source sync path normalization rejects ./benchmarks, ., and ../outside
+        assert.throws(() => buildSafeSourceSyncArgs({ srcDir: './benchmarks', destSpec: 'host:/root' }), /Unsafe or excluded/);
+        assert.throws(() => buildSafeSourceSyncArgs({ srcDir: '.', destSpec: 'host:/root' }), /Unsafe or excluded/);
+        assert.throws(() => buildSafeSourceSyncArgs({ srcDir: '../outside', destSpec: 'host:/root' }), /Unsafe or excluded/);
+
+        // 3. fuseJeanStateRecall preserves channelName when entry has own provider: undefined
+        const fused = fuseJeanStateRecall({
+            channels: {
+                hydra_ppr: [{ id: 'c1', provider: undefined, score: 0.9, text: 'hello' }],
+            },
+        });
+        assert.strictEqual(fused.selected[0].provider, 'hydra_ppr');
+
+        // 4. buildImplementerPrompt handles null thinkerAnalysis, missing job_id, and drift-blocked MASTER BACKLOG mentions
+        const driftPrompt = buildImplementerPrompt(
+            'Do not emit MASTER BACKLOG yet',
+            [],
+            '',
+            [{ command: 'grep foo src/' }],
+            { phase: '1.4_BOUNDARY_AUDIT', targetProject: 'jean-sre' }
+        );
+        assert.ok(driftPrompt.includes('blocked by the drift gate'));
+        const synthPrompt = buildImplementerPrompt(null, [{ jobId: 12345, command: 'ls', output: 'ok' }], '', [], {
+            phase: 'SYNTHESIS',
+            targetProject: 'jean-sre',
+        });
+        assert.ok(synthPrompt.includes('Final Master Backlog Synthesis'));
+
+        // 5. parseExecutableAction recomputes isExplicitShell after insteadMatch rewrite
+        const parsed = parseExecutableAction(
+            '`dependency_graph` `src/harness.js` is already traced — instead use `run_shell_command grep -rn "read_file" src/harness.js`',
+            '/home/krusch/homelab/projects/jean-sre'
+        );
+        assert.strictEqual(parsed?.kind, 'run_shell_command');
+        assert.ok(String(parsed?.command || '').includes('grep -rn "read_file" src/harness.js'));
+    });
 });
 

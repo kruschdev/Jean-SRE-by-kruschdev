@@ -1456,14 +1456,17 @@ function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
     const reasonText = (parts[1] || '').trim();
 
     // Strip negative-echo preambles like "`dependency_graph` `src/harness.js` is already traced — instead use `read_file src/harness.js:120-260`"
-    const isExplicitShell = /^(?:\s*(?:[-*]|\d+\.)\s*)?(?:\*\*\s*(?:Action|Tool)\s*\*\*\s*:?\s*|(?:Action|Tool)\s*:\s*)?[\[`'"*\s]*run_shell_command\b/i.test(rawAction);
-    const insteadMatch = !isExplicitShell
+    const shellHeadRe = /^(?:\s*(?:[-*]|\d+\.)\s*)?(?:\*\*\s*(?:Action|Tool)\s*\*\*\s*:?\s*|(?:Action|Tool)\s*:\s*)?[\[`'"*\s]*(?:run_shell_command|(?:grep|wc|find|cat|head|ls)(?=\s))\b/i;
+    let isExplicitShell = shellHeadRe.test(rawAction);
+    const isQuotedNegativeEchoHead = /^(?:\s*(?:[-*]|\d+\.)\s*)?`[^`]+`\s+(?:is|are)\s+already\s+(?:traced|queried|inspected|read|hydrated|executed)\b/i.test(rawAction);
+    const insteadMatch = (!isExplicitShell || isQuotedNegativeEchoHead)
         ? rawAction.match(
-              /\b(?:is|are)\s+already\s+(?:traced|queried|inspected|read|hydrated|executed)\b[\s\S]*?\binstead\b(?:\s+of\b[\s\S]*?(?:,\s*|\s+(?=use|run|call|dispatch|inspect|read|trace|query)\b))?(?:\s*(?:use|run|call|dispatch|inspect|read|trace|query)\b)?\s*:?\s*([\[`'"*\s]*(?:read_file|search_symbols|dependency_graph|run_shell_command|mcp_tool|krusch_(?:git|fs|context)_[a-z_]+|query_design_rules|analyze_layout_structure|grep|wc|find|cat|head|ls)\b[\s\S]+)$/i
+              /\b(?:is|are)\s+already\s+(?:traced|queried|inspected|read|hydrated|executed)\b[\s\S]*?\binstead\b(?:\s+of\b[^,;—]+(?:[,;—]\s*|\s+(?=(?:use|run|call|dispatch)\b)))?(?:\s*(?:use|run|call|dispatch|inspect|read|trace|query)\b)?\s*:?\s*([\[`'"*\s]*(?:read_file|search_symbols|dependency_graph|run_shell_command|mcp_tool|krusch_(?:git|fs|context)_[a-z_]+|query_design_rules|analyze_layout_structure|grep|wc|find|cat|head|ls)\b[\s\S]+)$/i
           )
         : null;
     if (insteadMatch) {
         rawAction = normalizeHomelabPath(insteadMatch[1].trim(), nodeHintMatch?.[1] || null);
+        isExplicitShell = shellHeadRe.test(rawAction);
     }
 
     // 1. Sentinel tool call in Infra Mode (including real FRAXIS self-state security tools)

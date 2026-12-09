@@ -206,7 +206,7 @@ function extractRecentToolTargets(recentCommands = [], projectPath = '') {
 }
 
 function getPhaseScopedMcpGuidance(phase, projectPath, recentCommands = []) {
-    const repoName = projectPath.split('/').filter(Boolean).pop();
+    const repoName = String(projectPath || '').replace(/\\/g, '/').split('/').filter(Boolean).pop() || 'workspace';
     const {
         alreadyRanContextRetrieve,
         inspectedSymbolFiles,
@@ -663,7 +663,7 @@ Generate 3-4 tool calls from the checklist above:
 export function buildInfraImplementerPrompt(thinkerAnalysis, dispatchedIntents, inflightBlock, infraTarget, parsedIntents = []) {
     const { node, focus } = infraTarget;
     const intentSummary = dispatchedIntents.map((d, i) => {
-        const header = `${i + 1}. **Job ${d.job_id.slice(0, 8)}** (${d.status || 'dispatched'}): \`${d.command || d.task}\``;
+        const header = `${i + 1}. **Job ${String(d.job_id ?? d.jobId ?? 'inline').slice(0, 8)}** (${d.status || 'dispatched'}): \`${d.command || d.task}\``;
         return d.output
             ? `${header}\n\`\`\`\n${String(d.output).slice(0, 3500)}\n\`\`\``
             : `${header} → queued (${d.riskClass || 'L2'})`;
@@ -721,11 +721,15 @@ End with exactly:
 
 export function buildImplementerPrompt(thinkerAnalysis, dispatchedIntents, inflightBlock, parsedIntents = [], auditMeta = {}) {
     const { targetProject = 'current project', phase = 'AUDIT', phaseNum = 0, totalPhases = 11, groundTruthVerification = '' } = auditMeta;
-    const isSynthesis = (dispatchedIntents.length === 0 && thinkerAnalysis.includes('MASTER BACKLOG')) || phase === '2_MASTER_BACKLOG';
+    const safeAnalysis = String(thinkerAnalysis || '');
+    const isSynthesis =
+        phase === '2_MASTER_BACKLOG' ||
+        phase === 'SYNTHESIS' ||
+        (dispatchedIntents.length === 0 && parsedIntents.length === 0 && safeAnalysis.includes('MASTER BACKLOG'));
     
     const perIntentBudget = Math.min(2400, Math.floor(6400 / Math.max(1, dispatchedIntents.length)));
     const intentSummary = dispatchedIntents.map((d, i) => {
-        const header = `${i + 1}. **Job ${d.job_id.slice(0, 8)}** (${d.status || 'completed'}): \`${d.command || d.task}\``;
+        const header = `${i + 1}. **Job ${String(d.job_id ?? d.jobId ?? 'inline').slice(0, 8)}** (${d.status || 'completed'}): \`${d.command || d.task}\``;
         return d.output
             ? `${header}\n\`\`\`\n${String(d.output).slice(0, perIntentBudget)}\n\`\`\``
             : `${header} → queued (${d.riskClass || 'L1'})`;
@@ -911,7 +915,7 @@ Generate 1-3 READ-ONLY MCP tool or inspection commands to verify the IDE agent's
  */
 export function buildCompanionImplementerPrompt(thinkerAnalysis, dispatchedIntents, activeProjectInflight, targetProject) {
     const intentSummary = dispatchedIntents.map((d, i) => {
-        const header = `${i + 1}. **Job ${d.job_id.slice(0, 8)}** (${d.status || 'completed'}): \`${d.command || d.task}\``;
+        const header = `${i + 1}. **Job ${String(d.job_id ?? d.jobId ?? 'inline').slice(0, 8)}** (${d.status || 'completed'}): \`${d.command || d.task}\``;
         return d.output
             ? `${header}\n\`\`\`\n${String(d.output).slice(0, 3500)}\n\`\`\``
             : `${header} → queued (${d.riskClass || 'L1'})`;

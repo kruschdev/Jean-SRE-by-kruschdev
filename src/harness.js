@@ -2,6 +2,7 @@ import { getHistory, saveHistory, pool } from './db.js';
 import { getMcpTools, callMcpTool, getConnectedServers, initMcpClients } from './mcp-client.js';
 import { chat, resolveModelConfig } from '@krusch/toolkit/llm';
 import express from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { loadProjectConfig, envOr } from '@krusch/toolkit/config';
@@ -299,7 +300,8 @@ function prunePromptForContext(text, maxChars = 32000) {
     console.warn(`[Persona] Pruning input message from ${text.length} chars to ${maxChars} chars to stay within 16K context budget`);
     const headChars = Math.floor(maxChars * 0.50);
     const tailChars = Math.floor(maxChars * 0.46);
-    return `${text.slice(0, headChars)}\n\n... [TRUNCATED ${text.length - (headChars + tailChars)} CHARS FOR 16K CONTEXT BUDGET] ...\n\n${text.slice(-tailChars)}`;
+    const out = `${text.slice(0, headChars)}\n\n... [TRUNCATED ${text.length - (headChars + tailChars)} CHARS FOR 16K CONTEXT BUDGET] ...\n\n${text.slice(-tailChars)}`;
+    return typeof out.toWellFormed === 'function' ? out.toWellFormed() : out;
 }
 
 const SYNONYMS = {
@@ -382,14 +384,14 @@ export function normalizePortableSftText(rawText, projectName = '') {
         .replace(/\/home\/(?:agent|krusch|kruschdev|kruschserv|krmac)\/homelab\/projects\//g, '$WORKSPACE_ROOT/projects/')
         .replace(/\/home\/(?:agent|krusch|kruschdev|kruschserv|krmac)\/homelab\//g, '$WORKSPACE_ROOT/')
         .replace(/\/home\/(?:agent|krusch|kruschdev|kruschserv|krmac)\/homelab\b/g, '$WORKSPACE_ROOT')
-        .replace(/\/home\/(?:agent|krusch|kruschdev|kruschserv|krmac)(?:\/homel(?:ab?)?|\/home|\/hom|\/ho|\/h)?/gi, '$WORKSPACE_ROOT')
-        .replace(/\/home\/(?:agen|age|ag|kruschde)/gi, '$WORKSPACE_ROOT')
+        .replace(/\/home\/(?:kruschserv|kruschdev|krusch|agent|krmac)(?:\/homelab)?(?![A-Za-z0-9_.-])/gi, '$WORKSPACE_ROOT')
+        .replace(/\/home\/(?:kruschde|agen|age|ag)(?![A-Za-z0-9_.-])/gi, '$WORKSPACE_ROOT')
         .replace(/\/app\/projects\/archive\//g, '$WORKSPACE_ROOT/projects/archive/')
         .replace(/\/app\/projects\//g, '$WORKSPACE_ROOT/projects/')
         // Redact API key / token literals
         .replace(/(?:sk-ant-[A-Za-z0-9_-]{16,}|sk-proj-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|AIzaSy[A-Za-z0-9_-]{33}|ghp_[A-Za-z0-9]{20,})/g, 'REDACTED_API_KEY')
-        // Generalize private LAN, 10GbE, and Tailscale IPs
-        .replace(/\b(?:192\.168\.\d+\.\d+|10\.10\.10\.\d+|10\.0\.0\.\d+|100\.(?:65|106|105|98|124|92|94|69)\.\d+\.\d+)\b/g, '127.0.0.1')
+        // Generalize private LAN, 10GbE, RFC1918, and Tailscale CGNAT (100.64.0.0/10) IPs
+        .replace(/\b(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)\b/g, '127.0.0.1')
         // Generalize internal fleet hostnames
         .replace(/\bkruschdev\b/gi, 'compute-node')
         .replace(/\bkruschserv\b/gi, 'db-node')
@@ -568,6 +570,7 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
                     {
                         returnFullResponse: true,
                         complexityScore: diffMeta.complexityScore,
+                        verifyResult: verifySynthesisOutput,
                         messages: sanitizeMessagesForOllama([
                             { role: 'system', content: personaSystemPrompt },
                             { role: 'user', content: fallbackPruned }
@@ -830,13 +833,24 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
                 const fnName = toolCall.function.name;
                 console.log(`[Executor Tool Call] Executing ${fnName}...`);
                 
-                let fnArgs = {};
+                let fnArgs = null;
                 try {
-                    fnArgs = typeof toolCall.function.arguments === 'string'
+                    const parsed = typeof toolCall.function.arguments === 'string'
                         ? JSON.parse(toolCall.function.arguments)
-                        : toolCall.function.arguments;
+                        : (toolCall.function.arguments ?? {});
+                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                        fnArgs = parsed;
+                    }
                 } catch(e) {
                     console.error(`[Executor] Failed to parse tool arguments for ${fnName}: ${e.message}`);
+                }
+                if (!fnArgs || (fnName === 'create_background_intent' && (!fnArgs.task || typeof fnArgs.task !== 'string' || !fnArgs.task.trim()))) {
+                    messages.push({
+                        role: 'tool',
+                        tool_call_id: toolCall.id,
+                        content: `[TOOL ERROR]: Invalid or missing JSON object arguments for ${fnName}.`
+                    });
+                    continue;
                 }
 
                 let resultText = '';
@@ -875,10 +889,11 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
                 
                 console.log(`[Executor Tool Result] ${fnName} returned ${resultText.length} characters.`);
 
+                const boundedResult = resultText.slice(0, 2000);
                 messages.push({
                     role: 'tool',
                     tool_call_id: toolCall.id,
-                    content: resultText.slice(0, 2000)
+                    content: typeof boundedResult.toWellFormed === 'function' ? boundedResult.toWellFormed() : boundedResult
                 });
             }
         } else {
@@ -917,8 +932,8 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
     const personaTarget = await resolveOpportunisticPersonaConfig({ isSweepPrompt: false });
     console.log(`[Persona] Requesting final synthesis (${synthDiff.difficultyBand}=${synthDiff.complexityScore})${personaTarget.isColabBurst ? ' [⚡ COLAB G4]' : ''}...`);
     
-    // Create a synthesis prompt
-    let synthesisMessages = [...messages];
+    // Create a synthesis prompt (clone messages[0] so persisted conversation history is never mutated in-place)
+    let synthesisMessages = messages.map((m, idx) => (idx === 0 ? { ...m } : m));
     
     synthesisMessages.push({
         role: 'user',
@@ -959,7 +974,7 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
                 {
                     ...PERSONA_CONFIG,
                     temperature: 0.2,
-                    maxTokens: 4096
+                    maxTokens: 6144
                 },
                 {
                     returnFullResponse: true,
@@ -1053,7 +1068,9 @@ if (isMainModule) {
                 const token = authHeader.startsWith('Bearer ')
                     ? authHeader.slice(7).trim()
                     : String(req.headers['x-api-key'] || '').trim();
-                if (token !== configuredKey) {
+                const a = Buffer.from(token, 'utf8');
+                const b = Buffer.from(configuredKey, 'utf8');
+                if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
                     return res.status(401).json({ error: 'Unauthorized: Valid JEAN_API_KEY required.' });
                 }
             }
@@ -1129,7 +1146,7 @@ if (isMainModule) {
                     if (fs.existsSync(pidFile)) {
                         const pidStr = fs.readFileSync(pidFile, 'utf8');
                         const pid = parseInt(pidStr.trim(), 10);
-                        if (pid) {
+                        if (Number.isInteger(pid) && pid > 0) {
                             process.kill(pid, 'SIGUSR1');
                             console.log(`[Trigger] Sent SIGUSR1 to jean-sweep PID ${pid}`);
                             signaled = true;
@@ -1155,7 +1172,21 @@ if (isMainModule) {
 
         app.get('/health', async (req, res) => {
             const servers = getConnectedServers();
-            const forceRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+            const wantsRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
+            let forceRefresh = false;
+            if (wantsRefresh) {
+                const remoteIp = req.socket?.remoteAddress || req.ip || '';
+                const configuredKey = process.env.JEAN_API_KEY;
+                const authHeader = req.headers.authorization || '';
+                const token = authHeader.startsWith('Bearer ')
+                    ? authHeader.slice(7).trim()
+                    : String(req.headers['x-api-key'] || '').trim();
+                const keyOk = !configuredKey || (
+                    Buffer.byteLength(token, 'utf8') === Buffer.byteLength(configuredKey, 'utf8') &&
+                    crypto.timingSafeEqual(Buffer.from(token, 'utf8'), Buffer.from(configuredKey, 'utf8'))
+                );
+                forceRefresh = isTrustedFleetIp(remoteIp) && keyOk && !req.headers.origin;
+            }
             const personaTarget = await resolveOpportunisticPersonaConfig({ isSweepPrompt: false, forceRefresh });
             let sweepSignaled = false;
             if (forceRefresh && personaTarget.isColabBurst) {
@@ -1163,7 +1194,7 @@ if (isMainModule) {
                     const pidFile = join(projectRoot, 'jean_sweep.pid');
                     if (fs.existsSync(pidFile)) {
                         const pid = parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
-                        if (pid) {
+                        if (Number.isInteger(pid) && pid > 0) {
                             process.kill(pid, 'SIGUSR1');
                             sweepSignaled = true;
                             console.log(`[Health] ?refresh=1 activated Colab G4 Burst (${personaTarget.model} @ ${personaTarget.baseUrl}) and woke jean-sweep PID ${pid}`);
