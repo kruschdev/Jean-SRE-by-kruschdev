@@ -559,12 +559,12 @@ async function fetchIntentResults(inflightBlock) {
 
 /**
  * Fetch recent completed Jean SRE intent commands from the DBOS queue for drift detection.
- * Filters strictly to completed jean_sre_investigation jobs from the last 2 hours.
+ * Filters strictly to completed jean_sre_investigation jobs from the last 4 hours (covers a full 10-phase sweep).
  */
-async function fetchRecentIntentInstructions(limit = 15, projectPath = null) {
+async function fetchRecentIntentInstructions(limit = 25, projectPath = null) {
     if (!dbPool) return [];
     try {
-        const cutoffMs = Date.now() - (2 * 60 * 60 * 1000);
+        const cutoffMs = Date.now() - (4 * 60 * 60 * 1000);
         const normProj = projectPath ? String(projectPath).trim().replace(/\/+$/, '') : '';
         const projBase = normProj ? basename(normProj) : '';
         const query = normProj
@@ -614,10 +614,13 @@ async function fetchRecentIntentInstructions(limit = 15, projectPath = null) {
 async function fetchJeanSwarmStats() {
     if (!dbPool) return '{}';
     try {
+        const activeCutoffMs = Date.now() - (30 * 60 * 1000);
         const res = await dbPool.query(`
             SELECT
                 COUNT(*) FILTER (WHERE job_type = 'intent' AND status = 'pending') as intent_pending,
                 COUNT(*) FILTER (WHERE job_type = 'intent' AND status = 'running') as intent_running,
+                COUNT(*) FILTER (WHERE job_type = 'intent' AND status = 'pending' AND COALESCE(started_at_ms, 0) > $1) as active_intent_pending,
+                COUNT(*) FILTER (WHERE job_type = 'intent' AND status = 'running' AND COALESCE(started_at_ms, 0) > $1) as active_intent_running,
                 COUNT(*) FILTER (WHERE job_type = 'intent' AND status = 'completed') as intent_completed,
                 COUNT(*) FILTER (WHERE job_type = 'intent' AND status = 'failed') as intent_failed,
                 COUNT(*) FILTER (WHERE job_type IN ('debate_proposal', 'debate_rebuttal') AND status = 'running') as debate_running,
@@ -627,7 +630,7 @@ async function fetchJeanSwarmStats() {
                 COUNT(*) FILTER (WHERE status = 'completed') as total_completed,
                 COUNT(*) FILTER (WHERE status = 'failed') as total_failed
             FROM agent_execution_queue
-        `);
+        `, [activeCutoffMs]);
         return JSON.stringify(res.rows[0] || {});
     } catch (e) {
         console.error(`[SwarmStats] Direct DB query failed:`, e.message);
@@ -677,6 +680,49 @@ async function checkIntentDrift(intentTask, recentInstructions, projectPath = HO
     }
 
     return { isDrift: false, reason: 'Novel investigation command.' };
+}
+
+function isContextRetrieveAction(taskStr, projectPath = HOMELAB_ROOT) {
+    const parsed = parseExecutableAction(String(taskStr || ''), projectPath);
+    return parsed?.kind === 'mcp_tool' && parsed.toolName === 'krusch-context-krusch-context-retrieve';
+}
+
+/**
+ * Filter a cycle's parsed intents against both prior-cycle recentInstructions and
+ * earlier novel intents within the same cycle (including duplicate krusch_context_retrieve calls).
+ */
+async function filterIntraCycleAndDriftIntents(parsedIntents, recentInstructions = [], projectPath = HOMELAB_ROOT) {
+    const effectiveRecent = Array.isArray(recentInstructions) ? [...recentInstructions] : [];
+    const driftResults = [];
+    const novelIntents = [];
+    let seenInPriorCycle = effectiveRecent.some((prev) => isContextRetrieveAction(prev, projectPath));
+    let seenContextRetrieveInCycle = false;
+
+    for (const intent of parsedIntents || []) {
+        const taskStr = String(intent?.task || '');
+        const isContextRetrieve = isContextRetrieveAction(taskStr, projectPath);
+        let driftResult;
+        if (isContextRetrieve && (seenContextRetrieveInCycle || seenInPriorCycle)) {
+            driftResult = {
+                isDrift: true,
+                reason: seenContextRetrieveInCycle
+                    ? 'Duplicate krusch_context_retrieve in same cycle plan'
+                    : 'krusch_context_retrieve already executed in earlier phase',
+            };
+        } else {
+            driftResult = await checkIntentDrift(taskStr, effectiveRecent, projectPath);
+        }
+        driftResults.push({ intent, driftResult });
+        if (!driftResult.isDrift) {
+            novelIntents.push(intent);
+            effectiveRecent.push(taskStr);
+            if (isContextRetrieve) {
+                seenContextRetrieveInCycle = true;
+            }
+        }
+    }
+
+    return { driftResults, novelIntents };
 }
 
 async function loadContext(inflightBlock = '', targetProject = null) {
@@ -1306,7 +1352,7 @@ function parseMcpToolAction(rawAction, projectPath, reasonText) {
     // Anchor MCP tool detection to the action verb head so symbol/grep queries referencing MCP tool names
     // (e.g. `search_symbols krusch_git_read_blob` or `run_shell_command grep ... krusch_git_read_blob`)
     // are never misparsed as direct MCP invocations with empty required arguments.
-    const mcpRegex = /^(?:\s*(?:[-*]|\d+\.)\s*)?(?:\*\*\s*(?:Action|Tool)\s*\*\*\s*:?\s*|(?:Action|Tool)\s*:\s*)?(?:tool\s+call\s+)?[\[`'"*\s]*(krusch_context_retrieve|krusch_context_nudge|krusch_context_health|krusch_fs_search|krusch_fs_locate|krusch_fs_page_tree|krusch_fs_read_page|krusch_git_semantic_search|krusch_git_file_symbols|krusch_git_read_blob|krusch_git_read_tree|krusch_git_list_repos|query_design_rules|analyze_layout_structure|get_canonical_template|list_canonical_templates)\b/i;
+    const mcpRegex = /^(?:\s*(?:[-*]|\d+\.)\s*)?(?:\*\*\s*(?:Action|Tool)\s*\*\*\s*:?\s*|(?:Action|Tool)\s*:\s*)?[\[`'"*\s]*(?:(?:mcp_tool|tool\s+call)[\[\]`'"*:\s]+)?[\[`'"*\s]*(krusch_context_retrieve|krusch_context_nudge|krusch_context_health|krusch_fs_search|krusch_fs_locate|krusch_fs_page_tree|krusch_fs_read_page|krusch_git_semantic_search|krusch_git_file_symbols|krusch_git_read_blob|krusch_git_read_tree|krusch_git_list_repos|query_design_rules|analyze_layout_structure|get_canonical_template|list_canonical_templates)\b/i;
     const match = rawAction.match(mcpRegex);
     if (!match) return null;
 
@@ -1406,11 +1452,24 @@ function parseMcpToolAction(rawAction, projectPath, reasonText) {
 function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
     const parts = String(taskStr || '').split(/\*\*Reason\*\*\s*:|\bReason\s*:/i);
     const nodeHintMatch = parts[0].match(/\bnode\s*["']?\s*:\s*["']([a-zA-Z0-9_-]+)["']/i);
-    const rawAction = normalizeHomelabPath(parts[0].trim(), nodeHintMatch?.[1] || null);
+    let rawAction = normalizeHomelabPath(parts[0].trim(), nodeHintMatch?.[1] || null);
     const reasonText = (parts[1] || '').trim();
 
+    // Strip negative-echo preambles like "`dependency_graph` `src/harness.js` is already traced — instead use `read_file src/harness.js:120-260`"
+    const isExplicitShell = /^(?:\s*(?:[-*]|\d+\.)\s*)?(?:\*\*\s*(?:Action|Tool)\s*\*\*\s*:?\s*|(?:Action|Tool)\s*:\s*)?[\[`'"*\s]*run_shell_command\b/i.test(rawAction);
+    const insteadMatch = !isExplicitShell
+        ? rawAction.match(
+              /\b(?:is|are)\s+already\s+(?:traced|queried|inspected|read|hydrated|executed)\b[\s\S]*?\binstead\b(?:\s+of\b[\s\S]*?(?:,\s*|\s+(?=use|run|call|dispatch|inspect|read|trace|query)\b))?(?:\s*(?:use|run|call|dispatch|inspect|read|trace|query)\b)?\s*:?\s*([\[`'"*\s]*(?:read_file|search_symbols|dependency_graph|run_shell_command|mcp_tool|krusch_(?:git|fs|context)_[a-z_]+|query_design_rules|analyze_layout_structure|grep|wc|find|cat|head|ls)\b[\s\S]+)$/i
+          )
+        : null;
+    if (insteadMatch) {
+        rawAction = normalizeHomelabPath(insteadMatch[1].trim(), nodeHintMatch?.[1] || null);
+    }
+
     // 1. Sentinel tool call in Infra Mode (including real FRAXIS self-state security tools)
-    const sentinelMatch = rawAction.match(/(get_system_stats|get_disk_usage|get_docker_containers|list_docker_images|list_docker_volumes|find_large_files|read_remote_file|list_systemd_services|get_gpu_stats|get_sysctl_params|get_mount_options|get_docker_daemon_config|get_cpu_governor|get_network_tuning|get_process_health|get_service_logs|audit_agent_self_state|detect_memory_anomaly|verify_state_integrity)\s*\(\s*(\{[\s\S]*?\})?\s*\)/i);
+    const sentinelMatch = !isExplicitShell
+        ? rawAction.match(/(get_system_stats|get_disk_usage|get_docker_containers|list_docker_images|list_docker_volumes|find_large_files|read_remote_file|list_systemd_services|get_gpu_stats|get_sysctl_params|get_mount_options|get_docker_daemon_config|get_cpu_governor|get_network_tuning|get_process_health|get_service_logs|audit_agent_self_state|detect_memory_anomaly|verify_state_integrity)\s*\(\s*(\{[\s\S]*?\})?\s*\)/i)
+        : null;
     if (sentinelMatch) {
         const baseName = sentinelMatch[1].toLowerCase();
         const toolName = `sentinel-${baseName.replace(/_/g, '-')}`;
@@ -1425,14 +1484,14 @@ function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
     }
 
     // 1b. Direct MCP tools (krusch-fs, krusch-frontend)
-    const mcpAction = parseMcpToolAction(rawAction, projectPath, reasonText);
+    const mcpAction = !isExplicitShell ? parseMcpToolAction(rawAction, projectPath, reasonText) : null;
     if (mcpAction) {
         return mcpAction;
     }
 
     // 2. Tier 2 AST Symbol Search (search_symbols / krusch_git_search_symbols)
-    if (/\b(?:krusch_git_)?search_symbols\b/i.test(rawAction)) {
-        const afterSym = rawAction.replace(/^[\s\S]*?\b(?:krusch_git_)?search_symbols\b[\]\s`':()*]*/i, '').replace(/\)\s*$/, '').trim();
+    if (!isExplicitShell && /\b(?:krusch_git_)?search_symbols\b/i.test(rawAction)) {
+        const afterSym = rawAction.replace(/^[\s\S]*?\b(?:krusch_git_)?search_symbols\b[\]`'"*]*[\s:(]*/i, '').replace(/\)\s*$/, '').trim();
         const m = afterSym.match(/^`([^`]+)`|^"([^"]+)"|^'([^']+)'|^(\{[\s\S]*?\})|^([^\s`*]+)/);
         let query = (m ? (m[1] || m[2] || m[3] || m[4] || m[5]) : afterSym).trim().replace(/^[`' "*]+|[`' "*]+$/g, '');
         if (query.startsWith('{')) {
@@ -1448,8 +1507,8 @@ function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
     }
 
     // 3. Tier 2 AST Dependency Graph (dependency_graph / krusch_git_dependency_graph)
-    if (/\b(?:krusch_git_)?dependency_graph\b/i.test(rawAction)) {
-        const afterDep = rawAction.replace(/^[\s\S]*?\b(?:krusch_git_)?dependency_graph\b[\]\s`':()*]*/i, '').replace(/\)\s*$/, '').trim();
+    if (!isExplicitShell && /\b(?:krusch_git_)?dependency_graph\b/i.test(rawAction)) {
+        const afterDep = rawAction.replace(/^[\s\S]*?\b(?:krusch_git_)?dependency_graph\b[\]`'"*]*[\s:(]*/i, '').replace(/\)\s*$/, '').trim();
         const m = afterDep.match(/^`([^`]+)`|^"([^"]+)"|^'([^']+)'|^(\{[\s\S]*?\})|^([^\s`*]+)/);
         let target = (m ? (m[1] || m[2] || m[3] || m[4] || m[5]) : afterDep).trim().replace(/^[`' "*]+|[`' "*]+$/g, '');
         if (target.startsWith('{')) {
@@ -1465,8 +1524,8 @@ function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
     }
 
     // 4. Explicit read_file action (supports optional :start-end line range)
-    if (/\bread_file\b/i.test(rawAction)) {
-        let afterRead = rawAction.replace(/^[\s\S]*?\bread_file\b[\]\s`':()*]*/i, '').trim();
+    if (!isExplicitShell && /\bread_file\b/i.test(rawAction)) {
+        let afterRead = rawAction.replace(/^[\s\S]*?\bread_file\b[\]`'"*]*[\s:(]*/i, '').trim();
         const m = afterRead.match(/^`([^`]+)`|^"([^"]+)"|^'([^']+)'|^([^\s`*]+)/);
         let rawTarget = (m ? (m[1] || m[2] || m[3] || m[4]) : afterRead).trim().replace(/^[`' "*]+|[`' "*]+$/g, '');
         let startLine = 1;
@@ -3002,6 +3061,10 @@ function buildLegoScoutContextBrief(homelabRoot = HOMELAB_ROOT, options = {}) {
                     `  - \`${c.id}\` (\`${c.projectCount}\` repo(s) < ${d.ruleOfThreeThreshold}) → \`${c.proposedBrickImport}\` (repos: ${c.projects.join(', ')}) — keep project-local.`
                 );
             }
+        } else {
+            lines.push(
+                `- **4. Anti-Bloat Rejected Patterns (\`BELOW_THRESHOLD_DO_NOT_EXTRACT\`):** \`0\` sub-threshold clusters (\`< ${d.ruleOfThreeThreshold}\` repos)`
+            );
         }
         return lines.join('\n').slice(0, options.maxChars ?? 4800);
     } catch {
@@ -4019,16 +4082,16 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                 const infraParsedIntents = parseThinkerPlan(infraThinkerReply);
                 let infraDispatched = [];
                 
-                // ── Backlog Gate ──
+                // ── Backlog Gate (fresh <30m active worker backlog only) ──
                 const MAX_PENDING_INTENTS = 8;
                 let backlogBlocked = false;
                 try {
                     const stats = JSON.parse(await fetchJeanSwarmStats());
-                    const pendingCount = parseInt(stats.intent_pending || '0', 10);
-                    const runningCount = parseInt(stats.intent_running || '0', 10);
+                    const pendingCount = parseInt(stats.active_intent_pending ?? stats.intent_pending ?? '0', 10);
+                    const runningCount = parseInt(stats.active_intent_running ?? stats.intent_running ?? '0', 10);
                     if (pendingCount + runningCount >= MAX_PENDING_INTENTS) {
                         backlogBlocked = true;
-                        console.log(`[Backlog] Skipping dispatch - ${pendingCount} pending + ${runningCount} running >= ${MAX_PENDING_INTENTS} limit.`);
+                        console.log(`[Backlog] Skipping dispatch - ${pendingCount} active pending + ${runningCount} active running >= ${MAX_PENDING_INTENTS} limit.`);
                     }
                 } catch (e) {
                     console.warn(`[Backlog] Stats check failed, proceeding with dispatch:`, e.message);
@@ -4038,19 +4101,16 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                     console.log(`[Sweep ${cycle}] Dispatched 0/${infraParsedIntents.length} jobs (backlog gate)`);
                 } else if (infraParsedIntents.length > 0) {
                     const recentInstructions = await fetchRecentIntentInstructions(15);
-                    const driftResults = [];
-                    for (const intent of infraParsedIntents) {
-                        const driftResult = await checkIntentDrift(intent.task, recentInstructions);
-                        driftResults.push({ intent, driftResult });
-                    }
+                    const { driftResults, novelIntents } = await filterIntraCycleAndDriftIntents(
+                        infraParsedIntents,
+                        recentInstructions
+                    );
 
-                    const novelIntents = [];
                     for (const { intent, driftResult } of driftResults) {
                         if (driftResult.isDrift) {
                             console.log(`[Drift] BLOCKED: ${intent.task.slice(0, 80)}... -> ${driftResult.reason}`);
                         } else {
                             console.log(`[Drift] NOVEL: ${intent.task.slice(0, 80)}...`);
-                            novelIntents.push(intent);
                         }
                     }
 
@@ -4217,7 +4277,9 @@ function getPhaseScopedChecklist(fullText, phase) {
 
             const groundTruthVerification = buildPendingIssueCodeEvidence(inflight.block, projectPath, phase);
             const isSynthesisPhase = getCurrentPhase() === '2_MASTER_BACKLOG' || (currentPhaseIndex === AUDIT_PHASES.length - 1);
-            const recentInstructions = isSynthesisPhase ? [] : await fetchRecentIntentInstructions(15, projectPath);
+            const recentInstructions = (isSynthesisPhase || phase === '0_ORIENTATION')
+                ? []
+                : await fetchRecentIntentInstructions(25, projectPath);
             let localExtContext = '';
             const localSweepExt = await loadLocalSweepExtension();
             if (localSweepExt && typeof localSweepExt.beforeThinker === 'function') {
@@ -4244,7 +4306,7 @@ function getPhaseScopedChecklist(fullText, phase) {
             });
             const enrichedCycleContext = [cycleContext, projectAuditContext, localExtContext].filter(Boolean).join('\n\n');
 
-            const thinkerPrompt = buildThinkerPrompt(enrichedCycleContext, inflight.block, inflight.goal, workflow, driftWarning, targetProject, projectPath, phase, phaseNum, totalPhases, sessionInputDocument);
+            const thinkerPrompt = buildThinkerPrompt(enrichedCycleContext, inflight.block, inflight.goal, workflow, driftWarning, targetProject, projectPath, phase, phaseNum, totalPhases, sessionInputDocument, recentInstructions);
             const thinkerReply = await sendToAgent(thinkerPrompt, { noTools: true });
             console.log(`[Sweep ${cycle}] Thinker produced ${thinkerReply.length} chars`);
 
@@ -4270,16 +4332,20 @@ function getPhaseScopedChecklist(fullText, phase) {
             const parsedIntents = isSynthesisPhase ? [] : parseThinkerPlan(thinkerReply);
             console.log(`[Sweep ${cycle}] ${isSynthesisPhase ? 'Skipped' : 'Parsed'} ${parsedIntents.length} intents from thinker`);
 
-            // ── Backlog Gate: skip dispatch if workers are overwhelmed ──
+            // ── Backlog Gate (fresh <30m active worker backlog only; never wedge on stale zombie rows) ──
             const MAX_PENDING_INTENTS = 8;
             let backlogBlocked = false;
             try {
                 const stats = JSON.parse(await fetchJeanSwarmStats());
-                const pendingCount = parseInt(stats.intent_pending || '0', 10);
-                const runningCount = parseInt(stats.intent_running || '0', 10);
+                const pendingCount = parseInt(stats.active_intent_pending ?? stats.intent_pending ?? '0', 10);
+                const runningCount = parseInt(stats.active_intent_running ?? stats.intent_running ?? '0', 10);
+                const totalStalePending = parseInt(stats.intent_pending || '0', 10) - pendingCount;
+                if (totalStalePending > 0) {
+                    console.warn(`[Backlog] Ignoring ${totalStalePending} stale (>30m) pending intent row(s) in queue; inline L2 audit continues.`);
+                }
                 if (pendingCount + runningCount >= MAX_PENDING_INTENTS) {
                     backlogBlocked = true;
-                    console.log(`[Backlog] Skipping dispatch - ${pendingCount} pending + ${runningCount} running >= ${MAX_PENDING_INTENTS} limit.`);
+                    console.log(`[Backlog] Skipping dispatch - ${pendingCount} active pending + ${runningCount} active running >= ${MAX_PENDING_INTENTS} limit.`);
                 }
             } catch (e) {
                 console.warn(`[Backlog] Stats check failed, proceeding with dispatch:`, e.message);
@@ -4290,19 +4356,17 @@ function getPhaseScopedChecklist(fullText, phase) {
             if (backlogBlocked) {
                 console.log(`[Sweep ${cycle}] Dispatched 0/${parsedIntents.length} jobs (backlog gate)`);
             } else {
-                const driftResults = [];
-                for (const intent of parsedIntents) {
-                    const driftResult = await checkIntentDrift(intent.task, recentInstructions, projectPath);
-                    driftResults.push({ intent, driftResult });
-                }
+                const { driftResults, novelIntents } = await filterIntraCycleAndDriftIntents(
+                    parsedIntents,
+                    recentInstructions,
+                    projectPath
+                );
 
-                const novelIntents = [];
                 for (const { intent, driftResult } of driftResults) {
                     if (driftResult.isDrift) {
                         console.log(`[Drift] BLOCKED: ${intent.task.slice(0, 80)}... -> ${driftResult.reason}`);
                     } else {
                         console.log(`[Drift] NOVEL: ${intent.task.slice(0, 80)}...`);
-                        novelIntents.push(intent);
                     }
                 }
 
@@ -4475,6 +4539,7 @@ export {
     executeSafeIntentInline,
     classifyIntentRisk,
     checkIntentDrift,
+    filterIntraCycleAndDriftIntents,
     parseMasterBacklogCards,
     isCleanPassBacklog,
     extractStaleCleanupCards,

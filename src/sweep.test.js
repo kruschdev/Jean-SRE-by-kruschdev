@@ -25,6 +25,7 @@ import {
     resetGitRepoIndexCache,
     discoverUncuratedProjects
 } from './jean_sre_sweep.js';
+import { buildThinkerPrompt, formatAlreadyExecutedBlock } from './prompts.js';
 
 test('Sweep Unit Tests - parseExecutableAction', async (t) => {
     await t.test('parses read_file action (including **read_file** bold formatting) and resolves relative paths', () => {
@@ -446,6 +447,237 @@ test('Sweep Unit Tests - Python AST Indexing, Spec Brief & Cross-Project Refutat
         }
     });
 
+    await t.test('buildThinkerPrompt places recency-anchored ALREADY EXECUTED block right before INVESTIGATION PLAN', () => {
+        const projPath = '/home/agent/homelab/lib-py';
+        const recent = [
+            'search_symbols main',
+            'read_file /home/agent/homelab/lib-py/README.md:1-100',
+            'krusch_git_file_symbols({"repo":"lib-py","file_path":"krusch_toolkit/cli.py"})',
+            'run_shell_command grep -rn "krusch_toolkit" /home/agent/homelab/lib-py',
+            'search_symbols main',
+        ];
+        const block = formatAlreadyExecutedBlock(recent, '@homelab/lib-py', projPath);
+        assert.ok(block.includes('- `search_symbols main`'));
+        assert.ok(block.includes('- `read_file README.md:1-100`'));
+        assert.ok(block.includes('- `krusch_git_file_symbols krusch_toolkit/cli.py`'));
+        assert.ok(block.includes('- `grep -rn "krusch_toolkit" .`'));
+        assert.equal(block.split('search_symbols main').length - 1, 1, 'Expected duplicate command deduplicated');
+
+        const prompt = buildThinkerPrompt(
+            'ctx',
+            'inflight',
+            'goal',
+            'CODE_AUDIT',
+            '',
+            '@homelab/lib-py',
+            projPath,
+            '1.2_COMPLIANCE_MATRIX',
+            2,
+            11,
+            'checklist-marker',
+            recent
+        );
+        const checklistIdx = prompt.indexOf('checklist-marker');
+        const alreadyIdx = prompt.indexOf('### ⛔ ALREADY EXECUTED IN THIS AUDIT');
+        const planIdx = prompt.indexOf('### INVESTIGATION PLAN');
+        assert.ok(checklistIdx >= 0 && alreadyIdx > checklistIdx && planIdx > alreadyIdx, 'Expected ALREADY EXECUTED block after checklist and immediately before INVESTIGATION PLAN');
+
+        // Omitted in 0_ORIENTATION and when empty
+        const p0 = buildThinkerPrompt('ctx', 'inflight', 'goal', 'CODE_AUDIT', '', '@homelab/lib-py', projPath, '0_ORIENTATION', 0, 11, 'checklist', recent);
+        assert.ok(!p0.includes('ALREADY EXECUTED IN THIS AUDIT'));
+        const emptyPrompt = buildThinkerPrompt('ctx', 'inflight', 'goal', 'CODE_AUDIT', '', '@homelab/lib-py', projPath, '1.2_COMPLIANCE_MATRIX', 2, 11, 'checklist', []);
+        assert.ok(!emptyPrompt.includes('ALREADY EXECUTED IN THIS AUDIT'));
+
+        // Suppresses krusch_context_retrieve guidance once already executed and annotates already-inspected symbol files
+        const withCtx = [
+            ...recent,
+            'krusch_context_retrieve({"query":"lib-py","include_state":true,"limit_tokens":2000})',
+        ];
+        const filteredPrompt = buildThinkerPrompt('ctx', 'inflight', 'goal', 'CODE_AUDIT', '', '@homelab/lib-py', projPath, '1.2_COMPLIANCE_MATRIX', 2, 11, 'checklist', withCtx);
+        assert.ok(!filteredPrompt.includes('- **krusch_context_retrieve**'), 'Expected krusch_context_retrieve guidance omitted once already run');
+        assert.ok(filteredPrompt.includes('already hydrated for `lib-py` — do NOT re-call it'), 'Expected explicit non-priming context_retrieve note once already run');
+        assert.ok(filteredPrompt.includes('ALREADY INSPECTED — DO NOT re-call on: `krusch_toolkit/cli.py`'), 'Expected already-inspected file_symbols hint');
+        assert.ok(emptyPrompt.includes('- **krusch_context_retrieve**'), 'Expected krusch_context_retrieve guidance shown when not yet run');
+
+        // Strips --exclude-dir boilerplate from grep entries and retains 15+ prior commands under 1250c cap
+        const longHistory = [
+            'krusch_git_semantic_search({"repo":"deadbolt","query":"import validation error handling"})',
+            'run_shell_command grep -rn "createCompositeReadinessCheck|@krusch/toolkit" /home/agent/homelab/lib-py --exclude-dir=node_modules --exclude-dir=.git -A 2',
+            'krusch_git_file_symbols({"repo":"deadbolt","file_path":"src/orchestrator.js"})',
+            'read_file /home/agent/homelab/lib-py/src/orchestrator.js',
+            'search_symbols createApiServer',
+            'dependency_graph createCompositeReadinessCheck',
+            'run_shell_command grep -rn "createCompositeReadinessCheck" /home/agent/homelab/lib-py --exclude-dir=node_modules --exclude-dir=.git',
+            'search_symbols createCompositeReadinessCheck',
+            'read_file /home/agent/homelab/lib-py/AGENTS.md',
+            'krusch_git_file_symbols({"repo":"deadbolt","file_path":"src/server.js"})',
+            'run_shell_command grep -rn "krusch/toolkit" /home/agent/homelab/lib-py --exclude-dir=node_modules --exclude-dir=.git',
+            'read_file /home/agent/homelab/lib-py/package.json',
+            'read_file /home/agent/homelab/lib-py/README.md:1-100',
+            'krusch_context_retrieve({"query":"deadbolt","include_state":true,"limit_tokens":2000})',
+            'krusch_git_file_symbols({"repo":"deadbolt","file_path":"package.json"})',
+        ];
+        const expandedBlock = formatAlreadyExecutedBlock(longHistory, 'deadbolt', projPath);
+        assert.ok(!expandedBlock.includes('--exclude-dir='), 'Expected --exclude-dir boilerplate stripped');
+        assert.ok(expandedBlock.includes('- `krusch_context_retrieve deadbolt`'), 'Expected early krusch_context_retrieve retained');
+        assert.ok(expandedBlock.includes('- `krusch_git_file_symbols package.json`'), 'Expected item #15 retained under 1250c budget');
+
+        // Mid-phases 1.3 and 1.4 omit krusch_git_file_symbols template priming once files are already inspected
+        const p13 = buildThinkerPrompt('ctx', 'inflight', 'goal', 'CODE_AUDIT', '', 'deadbolt', projPath, '1.3_CRITICAL_PATH', 3, 11, 'checklist', longHistory);
+        const p14 = buildThinkerPrompt('ctx', 'inflight', 'goal', 'CODE_AUDIT', '', 'deadbolt', projPath, '1.4_BOUNDARY_AUDIT', 4, 11, 'checklist', longHistory);
+        const p16 = buildThinkerPrompt('ctx', 'inflight', 'goal', 'CODE_AUDIT', '', 'deadbolt', projPath, '1.6_STRUCTURAL_STRESS_TEST', 6, 11, 'checklist', longHistory);
+        const p19 = buildThinkerPrompt('ctx', 'inflight', 'goal', 'CODE_AUDIT', '', 'deadbolt', projPath, '1.9_ADVERSARIAL_REVIEW', 9, 11, 'checklist', longHistory);
+        const p14Empty = buildThinkerPrompt('ctx', 'inflight', 'goal', 'CODE_AUDIT', '', 'deadbolt', projPath, '1.4_BOUNDARY_AUDIT', 4, 11, 'checklist', []);
+        assert.ok(!p13.includes('- **krusch_git_file_symbols**'), 'Expected 1.3 to omit krusch_git_file_symbols template once inspected');
+        assert.ok(!p14.includes('- **krusch_git_file_symbols**'), 'Expected 1.4 to omit krusch_git_file_symbols template once inspected');
+        assert.ok(!p16.includes('- **krusch_git_file_symbols**'), 'Expected 1.6 to omit krusch_git_file_symbols template once inspected');
+        assert.ok(!p19.includes('- **krusch_git_file_symbols**'), 'Expected 1.9 to omit krusch_git_file_symbols template once inspected');
+        assert.ok(p14.includes('File symbols already inspected for'), 'Expected non-priming already-inspected note in 1.4');
+        assert.ok(p14.includes('(ALREADY QUERIED — DO NOT RE-CALL on: `createApiServer`, `createCompositeReadinessCheck`)'), 'Expected search_symbols already-queried note in 1.4');
+        assert.ok(p14.includes('(ALREADY TRACED — DO NOT RE-CALL on: `createCompositeReadinessCheck`)'), 'Expected dependency_graph already-traced note in 1.4');
+        assert.ok(!p0.includes('ALREADY QUERIED'), 'Expected 0_ORIENTATION to omit ALREADY QUERIED note');
+        assert.ok(p14Empty.includes('- **krusch_git_file_symbols**'), 'Expected 1.4 to keep krusch_git_file_symbols template when none inspected yet');
+    });
+
+    await t.test('filterIntraCycleAndDriftIntents deduplicates duplicate krusch_context_retrieve and repeated intra-cycle commands', async () => {
+        const { filterIntraCycleAndDriftIntents } = await import('./jean_sre_sweep.js');
+        const projPath = '/home/agent/homelab/lib-py';
+        const intents = [
+            { task: '1. **Action**: `krusch_context_retrieve({"query":"@homelab/lib-py","include_state":true,"limit_tokens":2000})` **Reason**: Hydrate state' },
+            { task: '2. **Action**: `read_file README.md:1-100` **Reason**: Inspect docs' },
+            { task: '3. **Action**: `read_file README.md:1-100` **Reason**: Re-inspect docs' },
+            { task: '4. **Action**: `krusch_context_retrieve({"query":"architectural rules","include_state":true,"limit_tokens":1000})` **Reason**: Hydrate rules' },
+        ];
+        const { driftResults, novelIntents } = await filterIntraCycleAndDriftIntents(intents, [], projPath);
+        assert.equal(driftResults.length, 4);
+        assert.equal(novelIntents.length, 2, 'Expected exact duplicate read_file and second krusch_context_retrieve blocked intra-cycle');
+        assert.equal(driftResults[0].driftResult.isDrift, false);
+        assert.equal(driftResults[1].driftResult.isDrift, false);
+        assert.equal(driftResults[2].driftResult.isDrift, true);
+        assert.equal(driftResults[3].driftResult.isDrift, true);
+        assert.match(driftResults[3].driftResult.reason, /Duplicate krusch_context_retrieve/i);
+    });
+
+    await t.test('AF-01..08: Reason prose, glob preservation, mcp_tool prefix, negative-echo preamble, read_file notes, and 0_ORIENTATION isolation', async () => {
+        const { filterIntraCycleAndDriftIntents, buildLegoScoutContextBrief } = await import('./jean_sre_sweep.js');
+        const projPath = '/home/agent/homelab/projects/jean-sre';
+
+        // AF-02: Reason prose or grep referencing krusch_context_retrieve must NOT trigger false intra-cycle or prompt suppression,
+        // while cross-cycle krusch_context_retrieve with tweaked JSON args IS blocked and mcp_tool prefix is parsed.
+        const mcpPrefixed = parseExecutableAction(
+            '1. **Action**: mcp_tool `krusch_git_file_symbols({"repo":"jean-sre","file_path":"src/harness.js"})` **Reason**: Map symbols',
+            projPath
+        );
+        assert.equal(mcpPrefixed.kind, 'mcp_tool');
+        assert.equal(mcpPrefixed.toolName, 'krusch-git-krusch-git-file-symbols');
+        assert.equal(mcpPrefixed.toolArgs.file_path, 'src/harness.js');
+
+        const reasonSafePlan = [
+            { task: '1. **Action**: `krusch_context_retrieve({"query":"jean-sre","include_state":true,"limit_tokens":2000})` **Reason**: Hydrate invariants' },
+            { task: '2. **Action**: `read_file src/index.js:1-120` **Reason**: Verify entrypoint against invariants from krusch_context_retrieve' },
+            { task: '3. **Action**: `run_shell_command` `grep -rn "krusch_context_retrieve" src` **Reason**: Check retrieval call sites' },
+        ];
+        const reasonRes = await filterIntraCycleAndDriftIntents(reasonSafePlan, [], projPath);
+        assert.equal(reasonRes.novelIntents.length, 3, 'Reason prose and grep arg must not be misclassified as duplicate krusch_context_retrieve');
+
+        const crossCycleRes = await filterIntraCycleAndDriftIntents(
+            [{ task: '1. **Action**: `krusch_context_retrieve({"query":"different-query","limit_tokens":1000})` **Reason**: Re-hydrate' }],
+            ['krusch_context_retrieve({"query":"jean-sre","include_state":true,"limit_tokens":2000})'],
+            projPath
+        );
+        assert.equal(crossCycleRes.novelIntents.length, 0, 'Cross-cycle krusch_context_retrieve with tweaked compact JSON args must be blocked');
+        assert.match(crossCycleRes.driftResults[0].driftResult.reason, /already executed in earlier phase/i);
+
+        // AF-04: Negative-echo preamble advances to the intended replacement tool action instead of re-running the forbidden target
+        const echoed = parseExecutableAction(
+            '3. **Action**: `dependency_graph` `src/harness.js` is already traced — instead use `read_file src/harness.js:120-260` **Reason**: Inspect deeper span',
+            projPath
+        );
+        assert.equal(echoed.kind, 'read_file');
+        assert.equal(echoed.command, `read_file ${projPath}/src/harness.js:120-260`);
+
+        const echoedInsteadOf = parseExecutableAction(
+            '1. **Action**: `dependency_graph` `src/harness.js` is already traced — instead of `dependency_graph src/harness.js`, use `read_file src/harness.js:120-260`',
+            projPath
+        );
+        assert.equal(echoedInsteadOf.kind, 'read_file');
+        assert.equal(echoedInsteadOf.command, `read_file ${projPath}/src/harness.js:120-260`);
+
+        const grepWithEchoPhrase = parseExecutableAction(
+            '1. **Action**: `run_shell_command` `grep -rn "is already traced — instead" /home/agent/homelab/projects/jean-sre/src/read_file.js`',
+            projPath
+        );
+        assert.equal(grepWithEchoPhrase.kind, 'run_shell_command');
+        assert.match(grepWithEchoPhrase.command, /^grep -rn "is already traced/);
+
+        // Backtick/bold-wrapped `mcp_tool` prefix is parsed and enforced in drift + prompt suppression
+        const backtickedMcp = parseExecutableAction(
+            '1. **Action**: `mcp_tool` `krusch_context_retrieve({"query":"jean-sre"})` **Reason**: Hydrate',
+            projPath
+        );
+        assert.equal(backtickedMcp.kind, 'mcp_tool');
+        assert.equal(backtickedMcp.toolName, 'krusch-context-krusch-context-retrieve');
+        const backtickedDup = await filterIntraCycleAndDriftIntents(
+            [
+                { task: '1. **Action**: `mcp_tool` `krusch_context_retrieve({"query":"jean-sre"})`' },
+                { task: '2. **Action**: **mcp_tool**: `krusch_context_retrieve({"query":"other"})`' },
+            ],
+            [],
+            projPath
+        );
+        assert.equal(backtickedDup.novelIntents.length, 1);
+
+        // AF-03 & AF-07: Preserves *.env* / *test* globs, strips bullet + mcp_tool:, preserves page_number, and annotates read_file + Markdown-wrapped tools
+        const richRecent = [
+            'run_shell_command `grep -rn "krusch_context_retrieve" /home/agent/homelab/projects/jean-sre`',
+            '- **Action**: `mcp_tool`: `krusch_fs_locate({"pattern":"*.env*","node":"all","category":"env"})` **Reason**: Check env',
+            'krusch_fs_locate({"pattern":"*test*","node":"kruschdev"})',
+            'krusch_fs_read_page({"path":"/home/agent/homelab/projects/jean-sre/README.md","page_number":2})',
+            '1. **Action**: `search_symbols` `{"name":"createApiServer"}`',
+            '2. **Action**: **dependency_graph** `{"target":"src/harness.js"}`',
+            '3. **Action**: `read_file` `/home/agent/homelab/projects/jean-sre/src/mcp-client.js:1-120`',
+        ];
+        const block = formatAlreadyExecutedBlock(richRecent, 'jean-sre', projPath);
+        assert.ok(block.includes('- `krusch_fs_locate *.env*`'), `Expected *.env* preserved, got:\n${block}`);
+        assert.ok(block.includes('- `krusch_fs_locate *test*`'), 'Expected *test* preserved');
+        assert.ok(block.includes('- `krusch_fs_read_page README.md (page 2)`'), 'Expected page_number preserved');
+
+        const p12 = buildThinkerPrompt('ctx', 'inflight', 'goal', 'CODE_AUDIT', '', 'jean-sre', projPath, '1.2_COMPLIANCE_MATRIX', 2, 11, 'checklist', richRecent);
+        assert.ok(p12.includes('- **krusch_context_retrieve**'), 'grep mentioning krusch_context_retrieve must NOT suppress krusch_context_retrieve guidance');
+        assert.ok(p12.includes('(ALREADY READ — DO NOT RE-CALL same span on: `src/mcp-client.js:1-120`)'), 'Expected read_file inline note');
+        assert.ok(p12.includes('(ALREADY QUERIED — DO NOT RE-CALL on: `createApiServer`)'), 'Expected Markdown-wrapped + name JSON search_symbols tracked');
+        assert.ok(p12.includes('(ALREADY TRACED — DO NOT RE-CALL on: `src/harness.js`)'), 'Expected bold-wrapped + target JSON dependency_graph tracked');
+
+        // AF-08: 0_ORIENTATION ignores prior-sweep recentCommands in getPhaseScopedMcpGuidance too
+        const p0WithPriorCtx = buildThinkerPrompt(
+            'ctx',
+            'inflight',
+            'goal',
+            'CODE_AUDIT',
+            '',
+            'jean-sre',
+            projPath,
+            '0_ORIENTATION',
+            0,
+            11,
+            'checklist',
+            ['krusch_context_retrieve({"query":"jean-sre","include_state":true})', 'krusch_git_file_symbols({"repo":"jean-sre","file_path":"src/db.js"})']
+        );
+        assert.ok(p0WithPriorCtx.includes('- **krusch_context_retrieve**'), '0_ORIENTATION must not suppress krusch_context_retrieve from prior <4h sweep');
+        assert.ok(!p0WithPriorCtx.includes('ALREADY INSPECTED'), '0_ORIENTATION must not carry ALREADY INSPECTED notes from prior <4h sweep');
+
+        // AF-01: buildLegoScoutContextBrief always includes BELOW_THRESHOLD_DO_NOT_EXTRACT even when 0 clusters are sub-threshold
+        const emptyTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-scout-empty-'));
+        try {
+            fs.mkdirSync(path.join(emptyTmp, 'projects', 'tiny-proj', 'src'), { recursive: true });
+            fs.writeFileSync(path.join(emptyTmp, 'projects', 'tiny-proj', 'src', 'index.js'), 'export const x = 1;\n', 'utf8');
+            const brief = buildLegoScoutContextBrief(emptyTmp);
+            assert.match(brief, /BELOW_THRESHOLD_DO_NOT_EXTRACT/);
+        } finally {
+            fs.rmSync(emptyTmp, { recursive: true, force: true });
+        }
+    });
+
     await t.test('discoverUncuratedProjects excludes .jean-ignore repos and JEAN_IGNORED_PROJECTS entries', () => {
         const tmpProjects = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-discover-'));
         try {
@@ -468,4 +700,73 @@ test('Sweep Unit Tests - Python AST Indexing, Spec Brief & Cross-Project Refutat
             fs.rmSync(tmpProjects, { recursive: true, force: true });
         }
     });
+
+    await t.test('parseExecutableAction preserves quoted multi-word search_symbols and dependency_graph targets', () => {
+        const projPath = '/home/agent/homelab/projects/symwal';
+        const symBacktick = parseExecutableAction(
+            '3. **Action**: `search_symbols` `def test_` **Reason**: Locate test symbol ranges',
+            projPath
+        );
+        assert.equal(symBacktick.kind, 'search_symbols');
+        assert.equal(symBacktick.query, 'def test_');
+        assert.equal(symBacktick.command, 'search_symbols def test_');
+
+        const symSingle = parseExecutableAction(
+            "2. **Action**: search_symbols('class Store') **Reason**: Locate Store class",
+            projPath
+        );
+        assert.equal(symSingle.kind, 'search_symbols');
+        assert.equal(symSingle.query, 'class Store');
+
+        const depBacktick = parseExecutableAction(
+            '1. **Action**: `dependency_graph` `query_bundle` **Reason**: Trace callers',
+            projPath
+        );
+        assert.equal(depBacktick.kind, 'dependency_graph');
+        assert.equal(depBacktick.target, 'query_bundle');
+    });
+
+    await t.test('buildThinkerPrompt surfaces queriedSymbols, queriedGraphs, and readFiles in phase MCP guidance', () => {
+        const projPath = '/home/agent/homelab/projects/symwal';
+        const recent = [
+            '1. **Action**: `search_symbols` `def test_` **Reason**: Find tests',
+            '2. **Action**: `dependency_graph` `query_bundle` **Reason**: Trace callers',
+            '3. **Action**: `read_file` `symwal/store.py:520-780` **Reason**: Inspect store',
+        ];
+        const p13 = buildThinkerPrompt(
+            'ctx',
+            'inflight',
+            'goal',
+            'CODE_AUDIT',
+            '',
+            'symwal',
+            projPath,
+            '1.3_CRITICAL_PATH',
+            3,
+            11,
+            'checklist',
+            recent
+        );
+        assert.ok(p13.includes('Already ran `search_symbols` for `def test_`'), 'Expected search_symbols target suppression');
+        assert.ok(p13.includes('Already traced `dependency_graph` for `query_bundle`'), 'Expected dependency_graph target suppression');
+        assert.ok(p13.includes('Already read `read_file` spans: `symwal/store.py:520-780`'), 'Expected read_file span suppression');
+
+        const p0 = buildThinkerPrompt(
+            'ctx',
+            'inflight',
+            'goal',
+            'CODE_AUDIT',
+            '',
+            'symwal',
+            projPath,
+            '0_ORIENTATION',
+            0,
+            11,
+            'checklist',
+            recent
+        );
+        assert.ok(!p0.includes('Already ran `search_symbols`'), '0_ORIENTATION must ignore prior-sweep recentCommands');
+        assert.ok(!p0.includes('Already read `read_file` spans'), '0_ORIENTATION must ignore prior-sweep read_file spans');
+    });
 });
+

@@ -126,46 +126,222 @@ End with exactly:
 - **Pending Issues:** [concerns]`;
 }
 
-function getPhaseScopedMcpGuidance(phase, projectPath) {
+function extractRecentToolTargets(recentCommands = [], projectPath = '') {
+    const recentList = Array.isArray(recentCommands) ? recentCommands : [];
+    const normProj = String(projectPath || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    let alreadyRanContextRetrieve = false;
+    const inspectedSymbolFiles = [];
+    const queriedSymbols = [];
+    const queriedGraphs = [];
+    const readFiles = [];
+
+    const stripProjPrefix = (val) => {
+        const s = String(val || '').trim();
+        if (normProj && s.startsWith(`${normProj}/`)) {
+            return s.slice(normProj.length + 1);
+        }
+        return s;
+    };
+
+    const pushUniqueCi = (arr, val, cap = 8) => {
+        const cleaned = stripProjPrefix(
+            String(val || '').replace(/^[`'"{}[\]()]+|[`'"{}[\](),:;]+$/g, '').trim()
+        );
+        if (!cleaned || arr.length >= cap) return;
+        const low = cleaned.toLowerCase();
+        if (!arr.some((x) => x.toLowerCase() === low)) {
+            arr.push(cleaned);
+        }
+    };
+
+    for (const raw of recentList) {
+        const head = String(raw || '').split(/\*\*Reason\*\*\s*:|\bReason\s*:/i)[0].trim();
+        if (!head) continue;
+        const s = head.replace(
+            /^(?:\s*(?:[-*]|\d+\.)\s*)?(?:\*\*\s*(?:Action|Tool)\s*\*\*\s*:?\s*|(?:Action|Tool)\s*:\s*)?[\[`'"*\s]*(?:(?:mcp_tool|tool\s+call)[\[\]`'"*:\s]+)?[\[`'"*\s]*/i,
+            ''
+        );
+        if (!s) continue;
+
+        if (/^krusch[-_]context[-_]retrieve\b/i.test(s)) {
+            alreadyRanContextRetrieve = true;
+            continue;
+        }
+
+        if (/^krusch_git_file_symbols\b/i.test(s)) {
+            const mJson = s.match(/"(?:file_path|path|filePath)"\s*:\s*"([^"]+)"/i);
+            const mArg = !mJson ? s.match(/^krusch_git_file_symbols[`'"*\]:]*\s+[`'"]*([^\s`'"{}()]+)/i) : null;
+            pushUniqueCi(inspectedSymbolFiles, mJson ? mJson[1] : (mArg ? mArg[1] : ''), 8);
+            continue;
+        }
+
+        if (/^(?:krusch_git_)?search_symbols\b/i.test(s)) {
+            const mJson = s.match(/"(?:query|symbol|name|target)"\s*:\s*"([^"]+)"/i);
+            const mArg = !mJson
+                ? s.match(/^(?:krusch_git_)?search_symbols[\]`'"*]*[\s:(]*(?:`([^`]+)`|"([^"]+)"|'([^']+)'|([^\s`'"[\](){},]+))/i)
+                : null;
+            pushUniqueCi(queriedSymbols, mJson ? mJson[1] : (mArg ? (mArg[1] || mArg[2] || mArg[3] || mArg[4]) : ''), 8);
+            continue;
+        }
+
+        if (/^(?:krusch_git_)?dependency_graph\b/i.test(s)) {
+            const mJson = s.match(/"(?:symbol|target|file_path|query)"\s*:\s*"([^"]+)"/i);
+            const mArg = !mJson
+                ? s.match(/^(?:krusch_git_)?dependency_graph[\]`'"*]*[\s:(]*(?:`([^`]+)`|"([^"]+)"|'([^']+)'|([^\s`'"[\](){},]+))/i)
+                : null;
+            pushUniqueCi(queriedGraphs, mJson ? mJson[1] : (mArg ? (mArg[1] || mArg[2] || mArg[3] || mArg[4]) : ''), 8);
+            continue;
+        }
+
+        const readCandidate = s.replace(/^run_shell_command[`'"*\]:]*\s+[`'"]*/i, '');
+        if (/^read_file\b/i.test(readCandidate)) {
+            const mArg = readCandidate.match(/^read_file[\]`'"*]*[\s:(]*(?:`([^`]+)`|"([^"]+)"|'([^']+)'|([^\s`'"[\](){},]+))/i);
+            if (mArg) {
+                pushUniqueCi(readFiles, mArg[1] || mArg[2] || mArg[3] || mArg[4], 8);
+            }
+        }
+    }
+
+    return { alreadyRanContextRetrieve, inspectedSymbolFiles, queriedSymbols, queriedGraphs, readFiles };
+}
+
+function getPhaseScopedMcpGuidance(phase, projectPath, recentCommands = []) {
     const repoName = projectPath.split('/').filter(Boolean).pop();
-    const coreTools = `- **krusch_git_file_symbols** \`({ "repo": "${repoName}", "file_path": "<rel_path>" })\` — (Tier 2A / krusch-git) List every declared function, class, method, and route in \`<rel_path>\` with exact \`startLine-endLine\` ranges and body previews BEFORE reading or judging a file.`;
+    const {
+        alreadyRanContextRetrieve,
+        inspectedSymbolFiles,
+        queriedSymbols,
+        queriedGraphs,
+        readFiles,
+    } = extractRecentToolTargets(recentCommands, projectPath);
+    const inspectedNote = inspectedSymbolFiles.length > 0
+        ? ` (ALREADY INSPECTED — DO NOT re-call on: ${inspectedSymbolFiles.slice(0, 5).map((f) => `\`${f}\``).join(', ')})`
+        : '';
+    const recentTargetNotes = [];
+    if (queriedSymbols.length > 0) {
+        recentTargetNotes.push(`- *(Already ran \`search_symbols\` for ${queriedSymbols.slice(0, 5).map((q) => `\`${q}\``).join(', ')} — DO NOT re-query these.)*`);
+    }
+    if (queriedGraphs.length > 0) {
+        recentTargetNotes.push(`- *(Already traced \`dependency_graph\` for ${queriedGraphs.slice(0, 5).map((g) => `\`${g}\``).join(', ')} — DO NOT re-trace these.)*`);
+    }
+    if (readFiles.length > 0) {
+        recentTargetNotes.push(`- *(Already read \`read_file\` spans: ${readFiles.slice(0, 5).map((r) => `\`${r}\``).join(', ')} — target uninspected files or deeper line ranges.)*`);
+    }
+    const recentTargetSuffix = recentTargetNotes.length > 0 ? `\n${recentTargetNotes.join('\n')}` : '';
+    const coreTools = `- **krusch_git_file_symbols** \`({ "repo": "${repoName}", "file_path": "<rel_path>" })\` — (Tier 2A / krusch-git) List every declared function, class, method, and route in \`<rel_path>\` with exact \`startLine-endLine\` ranges and body previews BEFORE reading or judging a file.${inspectedNote}`;
+    const midPhaseCoreTools = inspectedSymbolFiles.length > 0
+        ? `- *(File symbols already inspected for ${inspectedSymbolFiles.slice(0, 5).map((f) => `\`${f}\``).join(', ')} — prefer \`read_file path:start-end\`, \`dependency_graph\`, or \`search_symbols\` on uninspected files/symbols instead of re-calling \`krusch_git_file_symbols\`.)*`
+        : coreTools;
+    let body;
     switch (phase) {
         case '0_ORIENTATION':
         case '1.1_STANDARD_MAPPING':
         case '1.2_COMPLIANCE_MATRIX':
-            return `${coreTools}
-- **krusch_context_retrieve** \`({ "query": "${repoName}", "include_state": true, "limit_tokens": 2000 })\` — (Tier 1 / krusch-context) Hydrate active project invariants (\`INV-*\`), architectural decisions, and open blockers.
+            body = `${coreTools}${alreadyRanContextRetrieve ? `\n- *(Tier-1 \`krusch_context_retrieve\` already hydrated for \`${repoName}\` — do NOT re-call it.)*` : `\n- **krusch_context_retrieve** \`({ "query": "${repoName}", "include_state": true, "limit_tokens": 2000 })\` — (Tier 1 / krusch-context) Hydrate active project invariants (\`INV-*\`), architectural decisions, and open blockers.`}
 - **krusch_context_nudge** \`({ "trigger": "pre_commit", "code": "<snippet>", "file_path": "<rel_path>" })\` — (Tier 1 / krusch-context) Audit code snippets against recorded project invariants.
 - **krusch_fs_page_tree** \`({ "path": "${projectPath}/README.md", "node": "kruschdev" })\` — (Tier 2B / krusch-fs) Inspect structural headings, line ranges, and page memory counts for project docs/specs.
 - **krusch_fs_read_page** \`({ "path": "${projectPath}/README.md", "page_number": 1, "node": "kruschdev" })\` — (Tier 2B / krusch-fs) Read a specific logical page along with anchored \`page_memories\` and SHA-256 drift status.
 - **krusch_git_semantic_search** \`({ "repo": "${repoName}", "query": "architecture entrypoints invariants" })\` — (Tier 2A / krusch-git) Hybrid BM25 + pgvector semantic code search across the repository.`;
+            break;
         case '1.3_CRITICAL_PATH':
         case '1.6_STRUCTURAL_STRESS_TEST':
         case '1.7_VERIFICATION_AUDIT':
-            return `${coreTools}
+            body = `${midPhaseCoreTools}
 - **krusch_git_semantic_search** \`({ "repo": "${repoName}", "query": "request handler database transaction error" })\` — (Tier 2A / krusch-git) Locate critical-path code blobs by concept using Hybrid RRF search.
 - **krusch_fs_locate** \`({ "pattern": "*test*", "node": "kruschdev" })\` — (Tier 2B / krusch-fs) Fast metadata/glob lookup for test suites, fixtures, and migration files.
 - **krusch_fs_page_tree** \`({ "path": "${projectPath}/<large_file>", "node": "kruschdev" })\` — (Tier 2B / krusch-fs) Map logical pages and sections of high-LOC modules.`;
+            break;
         case '1.4_BOUNDARY_AUDIT':
         case '1.5_ANTI_PATTERN':
-            return `${coreTools}
+            body = `${midPhaseCoreTools}
 - **krusch_git_semantic_search** \`({ "repo": "${repoName}", "query": "try catch process.env validation sql" })\` — (Tier 2A / krusch-git) Hybrid semantic + keyword search for boundary validation and error handling patterns.
 - **krusch_fs_locate** \`({ "pattern": "*.env*", "node": "all", "category": "env" })\` — (Tier 2B / krusch-fs) Locate \`.env\` and config files across the fleet with \`KEYS_ONLY\` indexing (secrets redacted).
 - **krusch_fs_search** \`({ "query": "${repoName} config port timeout", "node": "all", "category": "all" })\` — (Tier 2B / krusch-fs) Hybrid BM25 + semantic search across OS configs and page-anchored warnings.`;
+            break;
         case '1.8_RISK_MAP':
         case '1.9_ADVERSARIAL_REVIEW':
         case '1.8_OPTIMIZATION_HUNT':
         case '2_ADVERSARIAL':
-            return `${coreTools}
+            body = `${midPhaseCoreTools}
 - **krusch_git_semantic_search** \`({ "repo": "${repoName}", "query": "security auth race condition transaction timeout" })\` — (Tier 2A / krusch-git) Search for high-risk or adversarial code paths across the repository.
 - **krusch_fs_search** \`({ "query": "${repoName} warning todo bug", "node": "all" })\` — (Tier 2B / krusch-fs) Check page-anchored operational warnings and cross-node references.
 - **query_design_rules** \`({ "queryStr": "layout spacing contrast" })\` / **analyze_layout_structure** \`({ "htmlString": "<jsx_or_html>" })\` — (Tier 2C / krusch-frontend) Retrieve canonical frontend design/accessibility rules when auditing UI components.`;
+            break;
         default:
-            return coreTools;
+            body = coreTools;
+            break;
     }
+    return `${body}${recentTargetSuffix}`;
 }
 
-export function buildThinkerPrompt(contextSummary, inflightBlock, nextCycleGoal, workflow, driftWarning, targetProject, projectPath, phase, phaseNum, totalPhases, sessionInputDocument) {
+export function formatAlreadyExecutedBlock(recentCommands = [], targetProject = '', projectPath = '', maxItems = 25, maxChars = 1750) {
+    if (!Array.isArray(recentCommands) || recentCommands.length === 0) return '';
+    const normProj = String(projectPath || '').replace(/\\/g, '/').replace(/\/+$/, '');
+    const escapedProj = normProj ? normProj.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') : '';
+    const cap = Math.max(1, parseInt(maxItems, 10) || 25);
+    const items = [];
+    const seen = new Set();
+
+    for (const raw of recentCommands) {
+        let cmd = String(raw || '').split(/\*\*Reason\*\*\s*:|\bReason\s*:/i)[0].replace(/\s+/g, ' ').trim();
+        if (!cmd || cmd.length < 4) continue;
+        cmd = cmd
+            .replace(/^(?:(?:[-*]|\d+\.)\s*)?(?:\*\*\s*(?:Action|Tool)\s*\*\*\s*:?\s*|(?:Action|Tool)\s*:\s*)/i, '')
+            .replace(/`/g, '')
+            .replace(/\*{2,}(?!\/)/g, '')
+            .replace(/^\*([A-Za-z0-9_.-]+)\*(?=\s|\(|:|$)/, '$1')
+            .replace(/^(?:run_shell_command|mcp_tool|tool\s+call):?\s+/i, '')
+            .replace(/^\*([A-Za-z0-9_.-]+)\*(?=\s|\(|:|$)/, '$1')
+            .replace(/\s+--exclude-dir=\S+/g, '')
+            .trim();
+        if (normProj) {
+            cmd = cmd
+                .replaceAll(`${normProj}/`, '')
+                .replace(new RegExp(`${escapedProj}(?=$|[\\s"'\`)},:])`, 'g'), '.');
+        }
+        const mcpJson = cmd.match(/^(krusch_(?:git|fs|context)_[a-z_]+)\s*\(?\s*(\{[\s\S]*\})\s*\)?$/i);
+        if (mcpJson) {
+            try {
+                const parsed = JSON.parse(mcpJson[2]);
+                let target = String(
+                    parsed.file_path || parsed.path || parsed.pattern || parsed.query || parsed.symbol || parsed.target || parsed.name || ''
+                ).trim();
+                if (normProj && target.startsWith(`${normProj}/`)) {
+                    target = target.slice(normProj.length + 1);
+                }
+                if (mcpJson[1].toLowerCase() === 'krusch_fs_read_page' && parsed.page_number != null) {
+                    target = target ? `${target} (page ${parsed.page_number})` : `page ${parsed.page_number}`;
+                }
+                cmd = target ? `${mcpJson[1]} ${target}` : mcpJson[1];
+            } catch {
+                // Keep raw cmd
+            }
+        }
+        cmd = cmd.replace(/\s+/g, ' ').trim();
+        if (cmd.length > 76) {
+            cmd = `${cmd.slice(0, 75).trimEnd()}…`;
+        }
+        const dedupKey = cmd.toLowerCase();
+        if (!dedupKey || seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+        items.push(cmd);
+        if (items.length >= cap) break;
+    }
+
+    if (items.length === 0) return '';
+    const header = `### ⛔ ALREADY EXECUTED IN THIS AUDIT (DO NOT REPEAT — DRIFT GATE WILL BLOCK)\nThe commands below ALREADY ran for **${targetProject || 'this project'}** in earlier phases. Repeating any of them will be automatically blocked — pick NEW files, deeper \`:start-end\` line ranges, or distinct symbols instead:`;
+    const lines = [header];
+    let totalLen = header.length;
+    for (const item of items) {
+        const line = `- \`${item}\``;
+        if (lines.length > 1 && totalLen + 1 + line.length > maxChars) break;
+        lines.push(line);
+        totalLen += 1 + line.length;
+    }
+    return `\n${lines.join('\n')}\n`;
+}
+
+export function buildThinkerPrompt(contextSummary, inflightBlock, nextCycleGoal, workflow, driftWarning, targetProject, projectPath, phase, phaseNum, totalPhases, sessionInputDocument, recentCommands = []) {
     if (phase === '2_MASTER_BACKLOG' || phase === 'SYNTHESIS') {
         return `## JEAN: CODEBASE AUDIT — Phase ${phaseNum + 1}/${totalPhases}: ${phase}
 
@@ -202,7 +378,21 @@ Compile ONLY the verified, evidence-backed findings from Phases 1.1–1.9 into a
 DO NOT output an INVESTIGATION PLAN for this phase. Output the MASTER BACKLOG instead.`;
     }
 
-    const phaseMcpTools = getPhaseScopedMcpGuidance(phase, projectPath);
+    const effectiveRecent = phase === '0_ORIENTATION' ? [] : recentCommands;
+    const phaseMcpTools = getPhaseScopedMcpGuidance(phase, projectPath, effectiveRecent);
+    const { queriedSymbols, queriedGraphs, readFiles } = extractRecentToolTargets(effectiveRecent, projectPath);
+    const readFilesNote = readFiles.length > 0
+        ? ` (ALREADY READ — DO NOT RE-CALL same span on: ${readFiles.slice(0, 6).map((f) => `\`${f}\``).join(', ')})`
+        : '';
+    const queriedSymbolsNote = queriedSymbols.length > 0
+        ? ` (ALREADY QUERIED — DO NOT RE-CALL on: ${queriedSymbols.slice(0, 6).map((s) => `\`${s}\``).join(', ')})`
+        : '';
+    const queriedGraphsNote = queriedGraphs.length > 0
+        ? ` (ALREADY TRACED — DO NOT RE-CALL on: ${queriedGraphs.slice(0, 6).map((s) => `\`${s}\``).join(', ')})`
+        : '';
+    const alreadyExecutedBlock = phase === '0_ORIENTATION'
+        ? ''
+        : formatAlreadyExecutedBlock(effectiveRecent, targetProject, projectPath, 25, 1750);
 
     return `## JEAN: CODEBASE AUDIT — Phase ${phaseNum + 1}/${totalPhases}: ${phase}
 
@@ -210,9 +400,9 @@ DO NOT output an INVESTIGATION PLAN for this phase. Output the MASTER BACKLOG in
 AVAILABLE TOOLS & COMMANDS (for inline L2 execution)
 ═══════════════════════════════════════════════════
 You can dispatch these read-only diagnostic commands. You MUST select from these to build your plan:
-- **read_file** \`[file_path]\` or \`[file_path:startLine-endLine]\` — Reads line-numbered contents of a file (up to 180 lines per call; pass \`:start-end\` e.g. \`server/git-engine.js:140-310\` to inspect deeper functions).
-- **search_symbols** \`[symbol_or_keyword]\` — (Tier 2A AST / krusch-git) Searches functions, classes, methods, and routes across the project with exact \`file:start-end\` line ranges and signatures.
-- **dependency_graph** \`[symbol_or_file_path]\` — (Tier 2A AST / krusch-git) Traces outbound imports, declared symbols, and inbound callers/dependents across the project for a symbol or file.
+- **read_file** \`[file_path]\` or \`[file_path:startLine-endLine]\` — Reads line-numbered contents of a file (up to 180 lines per call; pass \`:start-end\` e.g. \`server/git-engine.js:140-310\` to inspect deeper functions).${readFilesNote}
+- **search_symbols** \`[symbol_or_keyword]\` — (Tier 2A AST / krusch-git) Searches functions, classes, methods, and routes across the project with exact \`file:start-end\` line ranges and signatures.${queriedSymbolsNote}
+- **dependency_graph** \`[symbol_or_file_path]\` — (Tier 2A AST / krusch-git) Traces outbound imports, declared symbols, and inbound callers/dependents across the project for a symbol or file.${queriedGraphsNote}
 - **run_shell_command** \`[command]\` — Runs read-only commands (e.g. grep, npm test, node --test, pytest, git diff, find, wc -l).
   *Note on grep*: Always search from the project root (\`${projectPath}\`), exclude node_modules/git (e.g., \`grep -rn "pattern" ${projectPath} --exclude-dir=node_modules --exclude-dir=.git\`), and use \`-A 2\` when grepping for \`catch\` or multi-line blocks so you see the block body.
 ${phaseMcpTools ? `${phaseMcpTools}\n` : ''}
@@ -247,7 +437,7 @@ THIS CYCLE'S MISSION: ${phase}
 ═══════════════════════════════════════════════════
 Your task is to identify the prompts/requirements from the Session Input Document that correspond to the current phase (${phase}).
 Then, break those requirements down into 2-4 concrete inspection actions.
-
+${alreadyExecutedBlock}
 ═══════════════════════════════════════════════════
 TASK: Output EXACTLY this format
 ═══════════════════════════════════════════════════
