@@ -237,7 +237,7 @@ function getPhaseScopedMcpGuidance(phase, projectPath, recentCommands = []) {
         case '0_ORIENTATION':
         case '1.1_STANDARD_MAPPING':
         case '1.2_COMPLIANCE_MATRIX':
-            body = `${coreTools}${alreadyRanContextRetrieve ? `\n- *(Tier-1 \`krusch_context_retrieve\` already hydrated for \`${repoName}\` — do NOT re-call it.)*` : `\n- **krusch_context_retrieve** \`({ "query": "${repoName}", "include_state": true, "limit_tokens": 2000 })\` — (Tier 1 / krusch-context) Hydrate active project invariants (\`INV-*\`), architectural decisions, and open blockers.`}
+            body = `${coreTools}${alreadyRanContextRetrieve ? `\n- *(Tier-1 \`krusch_context_retrieve\` already hydrated for \`${repoName}\` — do NOT re-call it.)*` : `\n- **krusch_context_retrieve** \`({ "query": "${repoName}", "include_state": true, "limit_tokens": 2000 })\` — (Tier 1 / krusch-context; call at most ONCE per plan — never repeat in a second slot) Hydrate active project invariants (\`INV-*\`), architectural decisions, and open blockers.`}
 - **krusch_context_nudge** \`({ "trigger": "pre_commit", "code": "<snippet>", "file_path": "<rel_path>" })\` — (Tier 1 / krusch-context) Audit code snippets against recorded project invariants.
 - **krusch_fs_page_tree** \`({ "path": "${projectPath}/README.md", "node": "kruschdev" })\` — (Tier 2B / krusch-fs) Inspect structural headings, line ranges, and page memory counts for project docs/specs.
 - **krusch_fs_read_page** \`({ "path": "${projectPath}/README.md", "page_number": 1, "node": "kruschdev" })\` — (Tier 2B / krusch-fs) Read a specific logical page along with anchored \`page_memories\` and SHA-256 drift status.
