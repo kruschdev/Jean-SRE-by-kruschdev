@@ -1,0 +1,1357 @@
+#!/usr/bin/env node
+/**
+ * @module pr-reviewer
+ * @description Local Sovereign GitHub PR Review & Commit-Status Bot powered by Jean SRE +
+ * 2nd Chair Qwen 4 (`qwen4-35b-a3b:arete-wave82`) with conditional 1st Chair Inkling 2 Mini
+ * (`inkling-2-mini:ud-iq4_xs-dspark`) referee verification.
+ *
+ * Operates via 100% outbound ETag-cached GitHub API polling (zero inbound ports, zero webhooks,
+ * zero third-party SaaS code egress). Supports both:
+ *   1. Private GitHub App authentication (`<slug>[bot]` badge + formal APPROVE / REQUEST_CHANGES)
+ *   2. Immediate `gh` CLI / PAT token fallback (`COMMENT` on self-authored PRs, `APPROVE` /
+ *      `REQUEST_CHANGES` on peer/bot PRs, plus `jean-sre/qwen4-review` commit status checks).
+ */
+
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+
+import { envOr, envInt } from '@krusch/toolkit/config';
+import { withSingleInstanceLock, attachDaemonSignals } from '@krusch/toolkit/cli';
+import { createApiServer, okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
+import { chatJson } from '@krusch/toolkit/llm';
+import { safeFetch, scrubSensitiveText, readJsonWithTimeout, readTextWithTimeout } from '@krusch/toolkit/security';
+import { openSqliteDb } from '@krusch/toolkit/sqlite';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+export const STATUS_CONTEXT = 'jean-sre/qwen4-review';
+export const REVIEW_MARKER = '<!-- jean-sre-qwen4-review -->';
+
+const GITHUB_API_BASE = 'https://api.github.com';
+const GITHUB_API_VERSION = '2022-11-28';
+const USER_AGENT = 'jean-sre-pr-reviewer/1.1';
+const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const APP_SLUG_RE = /^[A-Za-z0-9-]+$/;
+const SECRET_ADDITION_RE =
+    /(?:AIzaSy[A-Za-z0-9_-]{33}|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----)/;
+
+const DEFAULT_PRIMARY_MODEL = 'qwen4-35b-a3b:arete-wave82';
+const DEFAULT_REFEREE_MODEL = 'inkling-2-mini:ud-iq4_xs-dspark';
+const DEFAULT_PROTECTED_PATTERNS = Object.freeze(['**/SHA256SUMS']);
+const MAX_DIFF_CHARS = 28_000;
+const MAX_GOVERNANCE_CHARS = 10_000;
+const MAX_PULL_PAGES = 5;
+
+function base64UrlEncode(input) {
+    const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
+    return buf.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+export function escapeHtml(raw) {
+    return String(raw ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+/**
+ * Slice a UTF-16 string without leaving an orphaned trailing high surrogate (`0xD800..0xDBFF`).
+ *
+ * @param {string} raw
+ * @param {number} maxChars
+ * @returns {string}
+ */
+export function sliceUtf16Safe(raw, maxChars) {
+    const str = String(raw ?? '');
+    if (!Number.isInteger(maxChars) || maxChars <= 0) return '';
+    if (str.length <= maxChars) return str;
+    let end = maxChars;
+    const code = str.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+        end -= 1;
+    }
+    return str.slice(0, end);
+}
+
+function buildGitHubHeaders(token = null, extra = {}) {
+    return {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': USER_AGENT,
+        'X-GitHub-Api-Version': GITHUB_API_VERSION,
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...extra,
+    };
+}
+
+function normalizeCompletionsUrl(rawUrl) {
+    const trimmed = String(rawUrl || 'http://127.0.0.1:18080').trim().replace(/\/+$/, '');
+    return trimmed.endsWith('/v1/chat/completions') ? trimmed : `${trimmed}/v1/chat/completions`;
+}
+
+export function resolveProtectedPatterns(rawEnv = envOr('JEAN_PR_PROTECTED_PATHS', '')) {
+    const custom = String(rawEnv || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    return custom.length > 0 ? custom : [...DEFAULT_PROTECTED_PATTERNS];
+}
+
+function globToRegExp(pattern) {
+    const escaped = String(pattern)
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*\*\//g, '\u0001')
+        .replace(/\*\*/g, '\u0000')
+        .replace(/\*/g, '[^/]*')
+        .replace(/\u0001/g, '(?:.*/)?')
+        .replace(/\u0000/g, '.*');
+    return new RegExp(`^${escaped}$`);
+}
+
+function matchesProtectedPath(filePath, compiledMatchers) {
+    if (!filePath || filePath === '/dev/null') return false;
+    return compiledMatchers.some((re) => re.test(filePath));
+}
+
+function unquoteGitDiffPath(rawToken) {
+    let token = String(rawToken || '').trim();
+    const tabIdx = token.indexOf('\t');
+    if (tabIdx !== -1) {
+        token = token.slice(0, tabIdx).trim();
+    }
+    if (token.startsWith('"') && token.endsWith('"') && token.length >= 2) {
+        token = token
+            .slice(1, -1)
+            .replace(/\\([\\"])/g, '$1')
+            .replace(/\\t/g, '\t')
+            .replace(/\\n/g, '\n');
+    }
+    if (token === '/dev/null') return '/dev/null';
+    if (token.startsWith('a/') || token.startsWith('b/')) {
+        return token.slice(2);
+    }
+    return token;
+}
+
+function parseDiffGitHeaderPaths(line) {
+    const rest = line.slice('diff --git '.length).trim();
+    const quoted = rest.match(/^("(?:[^"\\]|\\.)*"|\S+)\s+("(?:[^"\\]|\\.)*")$/) || rest.match(/^("(?:[^"\\]|\\.)*")\s+(\S+)$/);
+    if (quoted) {
+        return [unquoteGitDiffPath(quoted[1]), unquoteGitDiffPath(quoted[2])];
+    }
+    // Unquoted "a/<path> b/<path>": split where both halves are equal (handles spaces in identical paths)
+    if (rest.startsWith('a/') && rest.length % 2 === 1) {
+        const mid = (rest.length - 1) / 2;
+        if (rest.slice(mid, mid + 3) === ' b/' && rest.slice(2, mid) === rest.slice(mid + 3)) {
+            return [rest.slice(2, mid)];
+        }
+    }
+    const parts = rest.split(/\s+/);
+    return parts.length === 2 ? parts.map(unquoteGitDiffPath) : [];
+}
+
+/**
+ * Validate `owner/repo` slug strictly to block path traversal, single-dot normalization, or URL injection.
+ *
+ * @param {string} slug
+ * @returns {{ owner: string, repo: string, fullName: string }}
+ */
+export function parseRepoSlug(slug) {
+    const trimmed = String(slug || '').trim();
+    if (!REPO_SLUG_RE.test(trimmed) || trimmed.includes('..')) {
+        throw new Error(`Invalid GitHub repository slug: "${trimmed}"`);
+    }
+    const [owner, repo] = trimmed.split('/');
+    if (owner === '.' || repo === '.' || owner === '..' || repo === '..') {
+        throw new Error(`Invalid GitHub repository slug: "${trimmed}"`);
+    }
+    return { owner, repo, fullName: `${owner}/${repo}` };
+}
+
+/**
+ * Mint an RS256 GitHub App JWT valid for 9 minutes (with 60s clock-skew leeway).
+ *
+ * @param {{ appId: string|number, privateKeyPem: string, nowSec?: number }} params
+ * @returns {string}
+ */
+export function mintGitHubAppJwt({ appId, privateKeyPem, nowSec = Math.floor(Date.now() / 1000) }) {
+    if (!appId || !privateKeyPem) {
+        throw new Error('mintGitHubAppJwt requires appId and privateKeyPem');
+    }
+    const header = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const payload = base64UrlEncode(
+        JSON.stringify({
+            iat: nowSec - 60,
+            exp: nowSec + 540,
+            iss: String(appId),
+        })
+    );
+    const signingInput = `${header}.${payload}`;
+    const signer = crypto.createSign('RSA-SHA256');
+    signer.update(signingInput);
+    signer.end();
+    const signature = base64UrlEncode(signer.sign(privateKeyPem));
+    return `${signingInput}.${signature}`;
+}
+
+/**
+ * Open and initialize the SQLite WAL review & ETag state database.
+ *
+ * @param {string} [dbPath]
+ */
+export function openReviewStateDb(dbPath = path.join(PROJECT_ROOT, 'data', 'pr-reviewer.sqlite')) {
+    const handle = openSqliteDb(dbPath, { wal: true, busyTimeout: 5000 });
+    handle.exec(`
+        CREATE TABLE IF NOT EXISTS http_etags (
+            cache_key TEXT PRIMARY KEY,
+            etag TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pr_reviews (
+            repo TEXT NOT NULL,
+            pr_number INTEGER NOT NULL,
+            head_sha TEXT NOT NULL,
+            verdict TEXT NOT NULL,
+            status_state TEXT NOT NULL,
+            findings_count INTEGER NOT NULL,
+            review_id INTEGER,
+            auth_mode TEXT NOT NULL,
+            model_chain TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            reviewed_at INTEGER NOT NULL,
+            PRIMARY KEY (repo, pr_number, head_sha)
+        );
+    `);
+    return handle;
+}
+
+/**
+ * Create a GitHub API client supporting either GitHub App credentials or `gh` CLI / PAT fallback.
+ *
+ * @param {object} [options={}]
+ * @param {string} [options.appCredsFile]
+ * @param {string|null} [options.fallbackToken]
+ * @param {Function} [options.fetchImpl]
+ */
+export function createGitHubAuthProvider({
+    appCredsFile = envOr('JEAN_GITHUB_APP_CREDS_FILE', path.join(PROJECT_ROOT, 'data', 'github-app.json')),
+    fallbackToken = envOr('JEAN_GITHUB_TOKEN', null),
+    fetchImpl = safeFetch,
+} = {}) {
+    const installationCache = new Map();
+    let cachedAppCreds = null;
+    let cachedAppCredsMtimeMs = -1;
+    let cachedCliToken = null;
+    let cachedCliTokenAt = 0;
+    let cachedViewerLogin = null;
+    let cachedViewerToken = null;
+
+    function loadParsedAppCreds() {
+        if (!appCredsFile) return null;
+        let stat;
+        try {
+            stat = fs.statSync(appCredsFile);
+        } catch {
+            cachedAppCreds = null;
+            cachedAppCredsMtimeMs = -1;
+            installationCache.clear();
+            return null;
+        }
+        if (cachedAppCreds && stat.mtimeMs === cachedAppCredsMtimeMs) {
+            return cachedAppCreds;
+        }
+        const raw = JSON.parse(fs.readFileSync(appCredsFile, 'utf8'));
+        const appId = raw.id || raw.app_id || raw.appId;
+        const pem = raw.pem || raw.private_key || raw.privateKeyPem;
+        const slug = raw.slug || 'jean-sre';
+        if (!appId || !pem) {
+            throw new Error(`GitHub App credentials file ${appCredsFile} is missing id or pem`);
+        }
+        cachedAppCreds = { appId, pem, slug };
+        cachedAppCredsMtimeMs = stat.mtimeMs;
+        installationCache.clear();
+        return cachedAppCreds;
+    }
+
+    async function resolveForRepo(fullName) {
+        const { owner, repo } = parseRepoSlug(fullName);
+
+        const appCreds = loadParsedAppCreds();
+        if (appCreds) {
+            const cached = installationCache.get(fullName);
+            if (cached && cached.expiresAtMs - Date.now() > 120_000) {
+                return cached;
+            }
+            const appJwt = mintGitHubAppJwt({ appId: appCreds.appId, privateKeyPem: appCreds.pem });
+            const instRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/installation`, {
+                method: 'GET',
+                headers: buildGitHubHeaders(appJwt),
+            });
+            if (instRes.ok) {
+                const instData = await readJsonWithTimeout(instRes, 10_000);
+                const tokRes = await fetchImpl(
+                    `${GITHUB_API_BASE}/app/installations/${encodeURIComponent(String(instData.id))}/access_tokens`,
+                    {
+                        method: 'POST',
+                        headers: buildGitHubHeaders(appJwt),
+                    }
+                );
+                if (!tokRes.ok) {
+                    const errBody = await readTextWithTimeout(tokRes, 5_000);
+                    throw new Error(`GitHub App token exchange failed (${tokRes.status}): ${errBody}`);
+                }
+                const tokData = await readJsonWithTimeout(tokRes, 10_000);
+                const entry = {
+                    token: tokData.token,
+                    mode: 'github-app',
+                    actorLogin: `${appCreds.slug}[bot]`,
+                    expiresAtMs: Date.parse(tokData.expires_at) || Date.now() + 3_000_000,
+                };
+                installationCache.set(fullName, entry);
+                return entry;
+            }
+            if (instRes.status !== 404) {
+                const errBody = await readTextWithTimeout(instRes, 5_000);
+                throw new Error(`GitHub App installation lookup failed (${instRes.status}): ${errBody}`);
+            }
+        }
+
+        let token = fallbackToken || process.env.GH_TOKEN || process.env.GITHUB_TOKEN || null;
+        if (!token) {
+            if (cachedCliToken && Date.now() - cachedCliTokenAt < 600_000) {
+                token = cachedCliToken;
+            } else {
+                token = execFileSync('gh', ['auth', 'token'], {
+                    encoding: 'utf8',
+                    timeout: 5_000,
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                }).trim();
+                cachedCliToken = token;
+                cachedCliTokenAt = Date.now();
+            }
+        }
+        if (!token) {
+            throw new Error('No GitHub App credentials or gh/GITHUB_TOKEN available for PR reviewer');
+        }
+
+        if (cachedViewerToken !== token) {
+            cachedViewerLogin = null;
+            cachedViewerToken = token;
+            const userRes = await fetchImpl(`${GITHUB_API_BASE}/user`, {
+                method: 'GET',
+                headers: buildGitHubHeaders(token),
+            });
+            if (userRes.ok) {
+                const userJson = await readJsonWithTimeout(userRes, 5_000);
+                cachedViewerLogin = userJson?.login || null;
+            }
+        }
+
+        return {
+            token,
+            mode: 'token',
+            actorLogin: cachedViewerLogin,
+            expiresAtMs: Date.now() + 600_000,
+        };
+    }
+
+    return { resolveForRepo };
+}
+
+/**
+ * Deterministic $0 static guard over the complete untruncated unified diff text.
+ * Checks added/removed lines for leaked credentials, private-repo manifest downgrades/removals,
+ * and edits/deletions/renames of protected baseline files.
+ *
+ * @param {string} diffText
+ * @param {{ isPrivateRepo?: boolean, protectedPatterns?: string[] }} [options={}]
+ * @returns {Array<{ severity: 'CRITICAL'|'WARNING'|'NIT', file: string, rule: string, description: string }>}
+ */
+export function runDeterministicDiffGuards(
+    diffText,
+    { isPrivateRepo = true, protectedPatterns = resolveProtectedPatterns() } = {}
+) {
+    const findings = [];
+    const lines = String(diffText || '').split('\n');
+    const compiledProtected = protectedPatterns.map(globToRegExp);
+    const touchedProtectedFiles = new Set();
+    const manifestMutations = new Map();
+
+    let currentFile = null;
+
+    function getManifestState(filePath) {
+        if (!manifestMutations.has(filePath)) {
+            manifestMutations.set(filePath, {
+                removedPrivateTrue: false,
+                addedPrivateTrue: false,
+                addedPrivateFalse: false,
+                removedUnlicensed: false,
+                addedUnlicensed: false,
+                addedNonUnlicensed: false,
+            });
+        }
+        return manifestMutations.get(filePath);
+    }
+
+    for (const line of lines) {
+        if (line.startsWith('diff --git ')) {
+            currentFile = null;
+            for (const p of parseDiffGitHeaderPaths(line)) {
+                if (matchesProtectedPath(p, compiledProtected)) touchedProtectedFiles.add(p);
+            }
+            continue;
+        }
+        if (line.startsWith('rename from ') || line.startsWith('copy from ')) {
+            const oldPath = unquoteGitDiffPath(line.replace(/^(?:rename|copy) from /, ''));
+            if (matchesProtectedPath(oldPath, compiledProtected)) {
+                touchedProtectedFiles.add(oldPath);
+            }
+            continue;
+        }
+        if (line.startsWith('rename to ') || line.startsWith('copy to ')) {
+            const newPath = unquoteGitDiffPath(line.replace(/^(?:rename|copy) to /, ''));
+            currentFile = newPath === '/dev/null' ? null : newPath;
+            if (matchesProtectedPath(newPath, compiledProtected)) {
+                touchedProtectedFiles.add(newPath);
+            }
+            continue;
+        }
+        if (line.startsWith('--- ')) {
+            const oldPath = unquoteGitDiffPath(line.slice(4));
+            if (matchesProtectedPath(oldPath, compiledProtected)) {
+                touchedProtectedFiles.add(oldPath);
+            }
+            continue;
+        }
+        if (line.startsWith('+++ ')) {
+            const newPath = unquoteGitDiffPath(line.slice(4));
+            currentFile = newPath === '/dev/null' ? null : newPath;
+            if (matchesProtectedPath(newPath, compiledProtected)) {
+                touchedProtectedFiles.add(newPath);
+            }
+            continue;
+        }
+
+        if (!currentFile) continue;
+
+        if (isPrivateRepo && currentFile.endsWith('package.json') && line.startsWith('-') && !line.startsWith('---')) {
+            const removed = line.slice(1);
+            const st = getManifestState(currentFile);
+            if (/"private"\s*:\s*true\b/.test(removed)) st.removedPrivateTrue = true;
+            if (/"license"\s*:\s*"UNLICENSED"/.test(removed)) st.removedUnlicensed = true;
+            continue;
+        }
+
+        if (!line.startsWith('+') || line.startsWith('+++')) continue;
+        const added = line.slice(1);
+
+        if (SECRET_ADDITION_RE.test(added)) {
+            findings.push({
+                severity: 'CRITICAL',
+                file: currentFile,
+                rule: 'ZERO-LEAK-SECRET',
+                description: 'Added line matches a secret token or private key signature.',
+            });
+        }
+        if (isPrivateRepo && currentFile.endsWith('package.json')) {
+            const st = getManifestState(currentFile);
+            if (/"private"\s*:\s*true\b/.test(added)) st.addedPrivateTrue = true;
+            if (/"private"\s*:\s*false\b/.test(added)) st.addedPrivateFalse = true;
+            if (/"license"\s*:\s*"UNLICENSED"/.test(added)) st.addedUnlicensed = true;
+            if (/"license"\s*:\s*"(?!UNLICENSED")[^"]+"/.test(added)) st.addedNonUnlicensed = true;
+        }
+    }
+
+    if (isPrivateRepo) {
+        for (const [pkgFile, st] of manifestMutations.entries()) {
+            if (st.addedPrivateFalse || (st.removedPrivateTrue && !st.addedPrivateTrue)) {
+                findings.push({
+                    severity: 'CRITICAL',
+                    file: pkgFile,
+                    rule: 'MANIFEST-PRIVATE-GUARD',
+                    description: 'package.json removes or disables "private": true in a private repository.',
+                });
+            }
+            if (st.addedNonUnlicensed || (st.removedUnlicensed && !st.addedUnlicensed)) {
+                findings.push({
+                    severity: 'CRITICAL',
+                    file: pkgFile,
+                    rule: 'MANIFEST-LICENSE-GUARD',
+                    description: 'package.json removes or modifies "license": "UNLICENSED" in a private repository.',
+                });
+            }
+        }
+    }
+
+    for (const protectedPath of touchedProtectedFiles) {
+        findings.push({
+            severity: 'CRITICAL',
+            file: protectedPath,
+            rule: 'SEALED-BASELINE-IMMUTABILITY',
+            description: `Modified, renamed, or deleted protected baseline file (${protectedPath}).`,
+        });
+    }
+
+    return findings;
+}
+
+function normalizeFindingList(rawFindings) {
+    if (!Array.isArray(rawFindings)) return [];
+    const validSeverities = new Set(['CRITICAL', 'WARNING', 'NIT']);
+    return rawFindings
+        .filter((f) => f && typeof f === 'object' && typeof f.description === 'string' && f.description.trim().length > 0)
+        .map((f) => {
+            const sev = String(f.severity || 'NIT').toUpperCase();
+            return {
+                severity: validSeverities.has(sev) ? sev : 'NIT',
+                file: typeof f.file === 'string' && f.file.trim() ? f.file.trim() : 'general',
+                rule: typeof f.rule === 'string' && f.rule.trim() ? f.rule.trim() : 'CODE-REVIEW',
+                description: f.description.trim(),
+            };
+        });
+}
+
+/**
+ * Execute 2nd Chair Qwen 4 primary review + conditional fail-closed 1st Chair Inkling 2 Mini referee check.
+ */
+export async function auditPullRequestWithChairs({
+    pr,
+    diffText,
+    governanceText = '',
+    isPrivateRepo = Boolean(pr?.base?.repo?.private ?? true),
+    protectedPatterns = resolveProtectedPatterns(),
+    chatJsonFn = chatJson,
+    secondChairUrl = envOr('LLAMA_SECOND_CHAIR_URL', envOr('OLLAMA_AUDITOR_URL', 'http://127.0.0.1:18080')),
+    firstChairUrl = envOr('LLAMA_FIRST_CHAIR_URL', 'http://127.0.0.1:18080'),
+    primaryModel = envOr('JEAN_PR_PRIMARY_MODEL', DEFAULT_PRIMARY_MODEL),
+    refereeModel = envOr('JEAN_PR_REFEREE_MODEL', DEFAULT_REFEREE_MODEL),
+}) {
+    const fullDiff = String(diffText || '');
+    const staticFindings = runDeterministicDiffGuards(fullDiff, { isPrivateRepo, protectedPatterns });
+    const diffTruncated = fullDiff.length > MAX_DIFF_CHARS;
+    const truncatedDiff = diffTruncated
+        ? `${sliceUtf16Safe(fullDiff, MAX_DIFF_CHARS)}\n\n[... diff truncated at ${MAX_DIFF_CHARS} chars ...]`
+        : fullDiff;
+    const truncatedGov = sliceUtf16Safe(governanceText, MAX_GOVERNANCE_CHARS);
+    const safePrBody = sliceUtf16Safe(pr?.body || '(no description)', 2500);
+
+    const systemPrompt = `You are Jean SRE, a rigorous principal security & systems code reviewer running locally on Qwen 4.
+Audit the pull request diff against the repository's governance invariants and general correctness/security rules.
+
+Rules:
+1. Report ONLY concrete, verifiable defects introduced or exposed by the diff.
+2. NEVER invent speculative issues about files not shown, and NEVER put passing checks into "findings".
+3. Classify each finding strictly as:
+   - "CRITICAL": Security vulnerability, secret/IP leak, tenant/RBAC bypass, data corruption, broken build/CI syntax, or violation of a mandatory repository invariant.
+   - "WARNING": Real logic bug, unhandled edge case, race condition, or missing error handling in changed code.
+   - "NIT": Minor clarity or maintainability suggestion (non-blocking).
+4. If the diff is clean and safe, return "findings": [].
+
+Respond strictly in JSON:
+{
+  "summary": "1-2 sentence technical assessment of what the PR changes and its safety.",
+  "findings": [
+    {
+      "severity": "CRITICAL" | "WARNING" | "NIT",
+      "file": "path/from/diff",
+      "rule": "Short rule or invariant tag",
+      "description": "Concise explanation of the concrete defect and how to fix it"
+    }
+  ]
+}`;
+
+    const userPrompt = `## Pull Request #${pr.number}: ${pr.title}
+Author: ${pr.user?.login || 'unknown'} (${pr.head?.ref || ''} -> ${pr.base?.ref || 'main'})
+
+Description:
+${safePrBody}
+
+## Repository Governance & Security Context
+${truncatedGov || '(standard security & correctness rules)'}
+
+## Unified Diff
+\`\`\`diff
+${truncatedDiff}
+\`\`\``;
+
+    const primaryRes = await chatJsonFn(systemPrompt, userPrompt, {
+        provider: 'ollama',
+        model: primaryModel,
+        apiUrl: normalizeCompletionsUrl(secondChairUrl),
+        temperature: 0.2,
+        maxTokens: 3072,
+    });
+
+    if (!primaryRes || typeof primaryRes !== 'object' || !Array.isArray(primaryRes.findings)) {
+        throw new Error('Primary reviewer LLM response missing required "findings" array');
+    }
+    let llmFindings = normalizeFindingList(primaryRes.findings);
+    const modelsUsed = [primaryModel];
+
+    const blockingCandidates = llmFindings.filter((f) => f.severity === 'CRITICAL' || f.severity === 'WARNING');
+    if (blockingCandidates.length > 0 && refereeModel) {
+        modelsUsed.push(refereeModel);
+        const refereeSystem = `You are an Independent Verification Referee (1st Chair Inkling 2).
+You receive candidate CRITICAL/WARNING code-review findings proposed against a PR diff.
+Verify each candidate directly against the diff and repository governance context.
+Keep a candidate as CRITICAL or WARNING ONLY if it is genuinely present and broken in the diff.
+If a candidate is a false positive, speculative, or benign, either drop it or downgrade it to "NIT".
+
+Respond strictly in JSON:
+{
+  "verifiedFindings": [
+    {
+      "severity": "CRITICAL" | "WARNING" | "NIT",
+      "file": "path/from/diff",
+      "rule": "Short rule tag",
+      "description": "Verified defect description"
+    }
+  ]
+}`;
+        const refereeUser = `## Candidate Findings to Verify
+${JSON.stringify(blockingCandidates, null, 2)}
+
+## Repository Governance Context
+${truncatedGov || '(none)'}
+
+## Unified Diff
+\`\`\`diff
+${truncatedDiff}
+\`\`\``;
+
+        // Fail closed: retain primary blockingCandidates if referee throws or omits verifiedFindings array
+        let verifiedBlocking = blockingCandidates;
+        try {
+            const refRes = await chatJsonFn(refereeSystem, refereeUser, {
+                provider: 'ollama',
+                model: refereeModel,
+                apiUrl: normalizeCompletionsUrl(firstChairUrl),
+                temperature: 0.4,
+                maxTokens: 4096,
+            });
+            if (Array.isArray(refRes?.verifiedFindings)) {
+                verifiedBlocking = normalizeFindingList(refRes.verifiedFindings);
+            }
+        } catch {
+            verifiedBlocking = blockingCandidates;
+        }
+
+        const nits = llmFindings.filter((f) => f.severity === 'NIT');
+        llmFindings = [...verifiedBlocking, ...nits];
+    }
+
+    const allFindings = [...staticFindings, ...llmFindings];
+    const hasBlocking = allFindings.some((f) => f.severity === 'CRITICAL' || f.severity === 'WARNING');
+
+    return {
+        verdict: hasBlocking ? 'CHANGES_REQUESTED' : 'APPROVED',
+        statusState: hasBlocking ? 'failure' : 'success',
+        diffTruncated,
+        summary:
+            typeof primaryRes?.summary === 'string' && primaryRes.summary.trim()
+                ? primaryRes.summary.trim()
+                : hasBlocking
+                  ? 'Blocking findings detected during local Jean SRE review.'
+                  : 'Diff verified clean against repository governance and security invariants.',
+        findings: allFindings,
+        modelChain: modelsUsed.join(' -> '),
+    };
+}
+
+/**
+ * Format the GitHub PR Review markdown comment body, scrubbed against private network leaks.
+ */
+export function formatReviewMarkdown({ audit, headSha }) {
+    const shortSha = String(headSha || '').slice(0, 7);
+    const badge =
+        audit.verdict === 'APPROVED'
+            ? audit.diffTruncated
+                ? '**Verdict:** `PASS (PARTIAL LLM WINDOW)` (0 blocking findings; full static scan clean)'
+                : '**Verdict:** `PASS` (0 blocking findings)'
+            : '**Verdict:** `ACTION REQUIRED` (blocking findings detected)';
+
+    const lines = [
+        REVIEW_MARKER,
+        `### Jean SRE Local Review (\`${shortSha}\`)`,
+        '',
+        `${badge} · **Local GPU Chain:** \`${audit.modelChain}\``,
+        '',
+        audit.summary,
+    ];
+
+    if (audit.diffTruncated) {
+        lines.push(
+            '',
+            `> **Note:** Full static secret/manifest/baseline guards ran across 100% of the diff, while LLM semantic context was bounded to the first ${MAX_DIFF_CHARS.toLocaleString()} characters. Review posted as \`COMMENT\` rather than automatic approval.`
+        );
+    }
+
+    if (audit.findings.length > 0) {
+        lines.push('', '#### Findings', '');
+        for (const f of audit.findings) {
+            lines.push(`- **[${f.severity}]** \`${f.file}\` (\`${f.rule}\`): ${f.description}`);
+        }
+    }
+
+    return scrubSensitiveText(lines.join('\n'));
+}
+
+/**
+ * Fetch base-branch governance files (`SECURITY.md`, `CONTRIBUTING.md`, `.github/PULL_REQUEST_TEMPLATE.md`)
+ * from GitHub so repo-specific rules stay zero-leak and always in sync with `main`.
+ */
+async function fetchRepoGovernanceText({ owner, repo, baseRef, token, fetchImpl = safeFetch }) {
+    const candidates = ['SECURITY.md', 'CONTRIBUTING.md', '.github/PULL_REQUEST_TEMPLATE.md'];
+    const sections = [];
+
+    for (const relPath of candidates) {
+        const url = `${GITHUB_API_BASE}/repos/${owner}/${repo}/contents/${relPath}?ref=${encodeURIComponent(baseRef)}`;
+        const res = await fetchImpl(url, {
+            method: 'GET',
+            headers: buildGitHubHeaders(token, { Accept: 'application/vnd.github.raw+json' }),
+        });
+        if (res.ok) {
+            const text = await readTextWithTimeout(res, 8_000);
+            sections.push(`### ${relPath}\n${sliceUtf16Safe(text, 4000)}`);
+        }
+    }
+    return sections.join('\n\n');
+}
+
+async function postCommitStatus({ owner, repo, sha, state, description, targetUrl, token, fetchImpl = safeFetch }) {
+    const body = {
+        state,
+        context: STATUS_CONTEXT,
+        description: sliceUtf16Safe(description || '', 135),
+        ...(targetUrl ? { target_url: targetUrl } : {}),
+    };
+    const res = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/statuses/${encodeURIComponent(sha)}`, {
+        method: 'POST',
+        headers: buildGitHubHeaders(token, { 'Content-Type': 'application/json' }),
+        body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+        const errText = await readTextWithTimeout(res, 5_000);
+        throw new Error(`Failed to set commit status (${res.status}): ${errText}`);
+    }
+}
+
+export function parseNextLinkHeader(linkHeader) {
+    if (!linkHeader || typeof linkHeader !== 'string') return null;
+    for (const part of linkHeader.split(',')) {
+        const match = part.match(/<([^>]+)>;\s*rel="next"/);
+        if (match && match[1]) {
+            try {
+                return new URL(match[1]).origin === GITHUB_API_BASE ? match[1] : null;
+            } catch {
+                return null;
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * Review a single PR end-to-end: set pending status, fetch diff + governance, audit on 2nd/1st Chair,
+ * submit GitHub PR review (`APPROVE`/`REQUEST_CHANGES` or `COMMENT` on self-PRs / truncated diffs),
+ * set final commit status (clearing `pending` to `error` on unexpected failure), and record idempotency row.
+ */
+export async function reviewPullRequest({
+    repoSlug,
+    prNumber,
+    stateDb,
+    authProvider,
+    force = false,
+    dryRun = false,
+    protectedPatterns = resolveProtectedPatterns(),
+    fetchImpl = safeFetch,
+    chatJsonFn = chatJson,
+}) {
+    const prNum = Number(prNumber);
+    if (!Number.isInteger(prNum) || prNum <= 0) {
+        throw new Error(`Invalid pull request number: "${String(prNumber)}"`);
+    }
+
+    const { owner, repo, fullName } = parseRepoSlug(repoSlug);
+    const auth = await authProvider.resolveForRepo(fullName);
+
+    const prRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}`, {
+        method: 'GET',
+        headers: buildGitHubHeaders(auth.token),
+    });
+    if (!prRes.ok) {
+        const errText = await readTextWithTimeout(prRes, 5_000);
+        throw new Error(`Failed to fetch PR ${fullName}#${prNum} (${prRes.status}): ${errText}`);
+    }
+    const pr = await readJsonWithTimeout(prRes, 10_000);
+    const headSha = pr.head?.sha;
+    if (!headSha) {
+        throw new Error(`PR ${fullName}#${prNum} missing head.sha`);
+    }
+
+    if (!force && stateDb) {
+        const existing = stateDb.queryOne(
+            'SELECT verdict, review_id FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?',
+            [fullName, prNum, headSha]
+        );
+        if (existing) {
+            return okEnvelope('jean.pr_review', `Skipped already-reviewed ${fullName}#${prNum} @ ${headSha.slice(0, 7)}`, {
+                skipped: true,
+                repo: fullName,
+                prNumber: prNum,
+                headSha,
+                verdict: existing.verdict,
+                reviewId: existing.review_id,
+            });
+        }
+    }
+
+    if (!dryRun) {
+        await postCommitStatus({
+            owner,
+            repo,
+            sha: headSha,
+            state: 'pending',
+            description: 'Jean SRE (Qwen 4) local review in progress...',
+            targetUrl: pr.html_url,
+            token: auth.token,
+            fetchImpl,
+        });
+    }
+
+    try {
+        const diffRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}`, {
+            method: 'GET',
+            headers: buildGitHubHeaders(auth.token, { Accept: 'application/vnd.github.v3.diff' }),
+        });
+        if (!diffRes.ok) {
+            throw new Error(`Failed to fetch diff for ${fullName}#${prNum} (${diffRes.status})`);
+        }
+        const diffText = await readTextWithTimeout(diffRes, 20_000);
+        const governanceText = await fetchRepoGovernanceText({
+            owner,
+            repo,
+            baseRef: pr.base?.ref || 'main',
+            token: auth.token,
+            fetchImpl,
+        });
+
+        const isPrivateRepo = Boolean(pr.base?.repo?.private ?? true);
+        const audit = await auditPullRequestWithChairs({
+            pr,
+            diffText,
+            governanceText,
+            isPrivateRepo,
+            protectedPatterns,
+            chatJsonFn,
+        });
+
+        const body = formatReviewMarkdown({ audit, headSha });
+        const isSelfAuthorInTokenMode =
+            auth.mode === 'token' &&
+            auth.actorLogin &&
+            pr.user?.login &&
+            auth.actorLogin.toLowerCase() === pr.user.login.toLowerCase();
+
+        let reviewEvent = audit.verdict === 'APPROVED' ? 'APPROVE' : 'REQUEST_CHANGES';
+        if (isSelfAuthorInTokenMode || (audit.diffTruncated && reviewEvent === 'APPROVE')) {
+            reviewEvent = 'COMMENT';
+        }
+
+        let reviewId = null;
+        let reviewUrl = pr.html_url;
+        if (!dryRun) {
+            let revRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}/reviews`, {
+                method: 'POST',
+                headers: buildGitHubHeaders(auth.token, { 'Content-Type': 'application/json' }),
+                body: JSON.stringify({
+                    commit_id: headSha,
+                    event: reviewEvent,
+                    body,
+                }),
+            });
+
+            // Fallback to COMMENT if token mode lacks viewer identity and hits GitHub 422 self-review block
+            if (revRes.status === 422 && auth.mode === 'token' && reviewEvent !== 'COMMENT') {
+                reviewEvent = 'COMMENT';
+                revRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}/reviews`, {
+                    method: 'POST',
+                    headers: buildGitHubHeaders(auth.token, { 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                        commit_id: headSha,
+                        event: 'COMMENT',
+                        body,
+                    }),
+                });
+            }
+
+            if (!revRes.ok) {
+                const errText = await readTextWithTimeout(revRes, 5_000);
+                throw new Error(`Failed to post PR review on ${fullName}#${prNum} (${revRes.status}): ${errText}`);
+            }
+            const revJson = await readJsonWithTimeout(revRes, 10_000);
+            reviewId = revJson?.id ?? null;
+            reviewUrl = revJson?.html_url || pr.html_url;
+
+            const blockingCount = audit.findings.filter((f) => f.severity === 'CRITICAL' || f.severity === 'WARNING').length;
+            await postCommitStatus({
+                owner,
+                repo,
+                sha: headSha,
+                state: audit.statusState,
+                description:
+                    audit.statusState === 'success'
+                        ? `Passed local Jean SRE (${audit.modelChain}) review`
+                        : `Jean SRE flagged ${blockingCount} blocking finding(s)`,
+                targetUrl: reviewUrl,
+                token: auth.token,
+                fetchImpl,
+            });
+
+            if (stateDb) {
+                stateDb.run(
+                    `INSERT OR REPLACE INTO pr_reviews
+                     (repo, pr_number, head_sha, verdict, status_state, findings_count, review_id, auth_mode, model_chain, summary, reviewed_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                    [
+                        fullName,
+                        prNum,
+                        headSha,
+                        audit.verdict,
+                        audit.statusState,
+                        audit.findings.length,
+                        reviewId,
+                        auth.mode,
+                        audit.modelChain,
+                        audit.summary,
+                        Date.now(),
+                    ]
+                );
+            }
+        }
+
+        return okEnvelope('jean.pr_review', `Reviewed ${fullName}#${prNum} @ ${headSha.slice(0, 7)} -> ${audit.verdict}`, {
+            skipped: false,
+            dryRun,
+            repo: fullName,
+            prNumber: prNum,
+            headSha,
+            authMode: auth.mode,
+            reviewEvent,
+            reviewId,
+            verdict: audit.verdict,
+            statusState: audit.statusState,
+            diffTruncated: audit.diffTruncated,
+            modelChain: audit.modelChain,
+            findings: audit.findings,
+            summary: audit.summary,
+        });
+    } catch (err) {
+        if (!dryRun) {
+            await postCommitStatus({
+                owner,
+                repo,
+                sha: headSha,
+                state: 'error',
+                description: 'Jean SRE local review encountered an error; check daemon logs.',
+                targetUrl: pr.html_url,
+                token: auth.token,
+                fetchImpl,
+            }).catch(() => {});
+        }
+        throw err;
+    }
+}
+
+/**
+ * Poll open pull requests across configured repositories using `If-None-Match` ETags and bounded pagination.
+ */
+export async function sweepOpenPullRequests({
+    repos,
+    stateDb,
+    authProvider,
+    force = false,
+    dryRun = false,
+    protectedPatterns = resolveProtectedPatterns(),
+    fetchImpl = safeFetch,
+    chatJsonFn = chatJson,
+}) {
+    const results = [];
+    for (const slug of repos) {
+        let parsedRepo;
+        try {
+            parsedRepo = parseRepoSlug(slug);
+        } catch (err) {
+            results.push(errorEnvelope('INVALID_REPO_SLUG', err.message, null, 'jean.pr_review'));
+            continue;
+        }
+        const { owner, repo, fullName } = parsedRepo;
+
+        let auth;
+        try {
+            auth = await authProvider.resolveForRepo(fullName);
+        } catch (err) {
+            results.push(errorEnvelope('GITHUB_AUTH_FAILED', `Auth failed for ${fullName}: ${err.message}`, null, 'jean.pr_review'));
+            continue;
+        }
+
+        const cacheKey = `pulls:${fullName}`;
+        const cached = stateDb?.queryOne('SELECT etag, payload_json FROM http_etags WHERE cache_key = ?', [cacheKey]);
+
+        const firstPageHeaders = buildGitHubHeaders(
+            auth.token,
+            cached?.etag && !force ? { 'If-None-Match': cached.etag } : {}
+        );
+
+        const listRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls?state=open&per_page=100`, {
+            method: 'GET',
+            headers: firstPageHeaders,
+        });
+
+        let openPrs = [];
+        if (listRes.status === 304 && cached?.payload_json) {
+            openPrs = JSON.parse(cached.payload_json);
+        } else if (listRes.ok) {
+            openPrs = await readJsonWithTimeout(listRes, 10_000);
+            let nextUrl = parseNextLinkHeader(listRes.headers?.get?.('link'));
+            let pageCount = 1;
+            while (nextUrl && pageCount < MAX_PULL_PAGES) {
+                const nextRes = await fetchImpl(nextUrl, {
+                    method: 'GET',
+                    headers: buildGitHubHeaders(auth.token),
+                });
+                if (!nextRes.ok) break;
+                const morePrs = await readJsonWithTimeout(nextRes, 10_000);
+                if (Array.isArray(morePrs)) openPrs.push(...morePrs);
+                nextUrl = parseNextLinkHeader(nextRes.headers?.get?.('link'));
+                pageCount++;
+            }
+            const newEtag = listRes.headers?.get?.('etag');
+            if (newEtag && stateDb && pageCount === 1) {
+                stateDb.run(
+                    'INSERT OR REPLACE INTO http_etags (cache_key, etag, payload_json, updated_at) VALUES (?, ?, ?, ?)',
+                    [cacheKey, newEtag, JSON.stringify(openPrs), Date.now()]
+                );
+            } else if (stateDb && pageCount > 1) {
+                stateDb.run('DELETE FROM http_etags WHERE cache_key = ?', [cacheKey]);
+            }
+        } else {
+            const errText = await readTextWithTimeout(listRes, 5_000);
+            results.push(errorEnvelope('GITHUB_LIST_FAILED', `Failed listing PRs for ${fullName}: ${errText}`, null, 'jean.pr_review'));
+            continue;
+        }
+
+        for (const prItem of openPrs) {
+            if (prItem.draft) continue;
+            const headSha = prItem.head?.sha;
+            if (!force && stateDb && headSha) {
+                const already = stateDb.queryOne(
+                    'SELECT 1 FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?',
+                    [fullName, Number(prItem.number), headSha]
+                );
+                if (already) continue;
+            }
+            try {
+                const res = await reviewPullRequest({
+                    repoSlug: fullName,
+                    prNumber: prItem.number,
+                    stateDb,
+                    authProvider,
+                    force,
+                    dryRun,
+                    protectedPatterns,
+                    fetchImpl,
+                    chatJsonFn,
+                });
+                results.push(res);
+            } catch (err) {
+                results.push(
+                    errorEnvelope(
+                        'PR_REVIEW_FAILED',
+                        `Failed reviewing ${fullName}#${prItem.number}: ${err?.message || err}`,
+                        { repo: fullName, prNumber: prItem.number },
+                        'jean.pr_review'
+                    )
+                );
+            }
+        }
+    }
+
+    return okEnvelope('jean.pr_sweep', `Completed PR review sweep (${results.length} review action(s))`, {
+        repos,
+        actionsCount: results.length,
+        results,
+    });
+}
+
+/**
+ * One-shot local GitHub App Manifest registration helper (`127.0.0.1` only, zero webhooks).
+ */
+export async function runGitHubAppManifestBootstrap({
+    org,
+    appName = 'Jean SRE',
+    port = 4199,
+    credsOutFile = envOr('JEAN_GITHUB_APP_CREDS_FILE', path.join(PROJECT_ROOT, 'data', 'github-app.json')),
+    fetchImpl = safeFetch,
+}) {
+    const stateNonce = crypto.randomBytes(16).toString('hex');
+    const redirectUrl = `http://127.0.0.1:${port}/callback`;
+    const actionUrl = org
+        ? `https://github.com/organizations/${encodeURIComponent(org)}/settings/apps/new?state=${stateNonce}`
+        : `https://github.com/settings/apps/new?state=${stateNonce}`;
+
+    const manifest = {
+        name: appName,
+        url: org ? `https://github.com/${encodeURIComponent(org)}` : 'https://github.com',
+        hook_attributes: { url: 'https://example.invalid/no-webhook', active: false },
+        redirect_url: redirectUrl,
+        public: false,
+        default_permissions: {
+            contents: 'read',
+            metadata: 'read',
+            pull_requests: 'write',
+            statuses: 'write',
+            checks: 'write',
+        },
+        default_events: [],
+    };
+
+    const safeAppName = escapeHtml(appName);
+    const safeActionUrl = escapeHtml(actionUrl);
+    const escapedManifest = escapeHtml(JSON.stringify(manifest));
+
+    return new Promise((resolve, reject) => {
+        let server = null;
+        const timeout = setTimeout(() => {
+            server?.close?.();
+            reject(new Error('Timed out after 5 minutes waiting for GitHub App Manifest browser callback'));
+        }, 300_000);
+        timeout.unref?.();
+
+        server = createApiServer({
+            serviceName: 'jean-github-app-bootstrap',
+            routes: {
+                'GET /': (_req, res) => {
+                    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+                    res.end(`<!doctype html>
+<html><body style="font-family:system-ui;background:#0f172a;color:#f8fafc;padding:2rem">
+<h2>Register ${safeAppName} GitHub App</h2>
+<p>Redirecting to GitHub to create the private webhook-free App...</p>
+<form id="f" action="${safeActionUrl}" method="post">
+  <input type="hidden" name="manifest" value="${escapedManifest}">
+  <button type="submit" style="padding:0.6rem 1.2rem;font-size:1rem;cursor:pointer">Continue to GitHub</button>
+</form>
+<script>document.getElementById('f').submit();</script>
+</body></html>`);
+                },
+                'GET /callback': async (req, res) => {
+                    try {
+                        const parsed = new URL(req.url || '/', `http://127.0.0.1:${port}`);
+                        const code = parsed.searchParams.get('code');
+                        const state = parsed.searchParams.get('state');
+                        if (!code || state !== stateNonce) {
+                            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+                            res.end('Invalid OAuth state or missing manifest code.');
+                            return;
+                        }
+                        const convRes = await fetchImpl(
+                            `${GITHUB_API_BASE}/app-manifests/${encodeURIComponent(code)}/conversions`,
+                            {
+                                method: 'POST',
+                                headers: buildGitHubHeaders(),
+                            }
+                        );
+                        if (!convRes.ok) {
+                            const errText = await readTextWithTimeout(convRes, 5_000);
+                            throw new Error(`Manifest conversion failed (${convRes.status}): ${errText}`);
+                        }
+                        const appCreds = await readJsonWithTimeout(convRes, 10_000);
+                        if (!APP_SLUG_RE.test(String(appCreds?.slug || ''))) {
+                            throw new Error('Invalid GitHub App slug returned by manifest conversion');
+                        }
+                        fs.mkdirSync(path.dirname(credsOutFile), { recursive: true });
+                        fs.writeFileSync(credsOutFile, JSON.stringify(appCreds, null, 2), { mode: 0o600 });
+                        fs.chmodSync(credsOutFile, 0o600);
+
+                        const ownerId = Number.isInteger(appCreds.owner?.id) ? String(appCreds.owner.id) : '';
+                        const installUrl =
+                            org && ownerId
+                                ? `https://github.com/apps/${encodeURIComponent(appCreds.slug)}/installations/new/permissions?target_id=${encodeURIComponent(ownerId)}`
+                                : `https://github.com/apps/${encodeURIComponent(appCreds.slug)}/installations/new`;
+
+                        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+                        res.end(`<!doctype html>
+<html><body style="font-family:system-ui;background:#0f172a;color:#f8fafc;padding:2rem">
+<h2>Created ${escapeHtml(appCreds.slug)}[bot] (App ID ${escapeHtml(String(appCreds.id))})</h2>
+<p>Saved private credentials (mode 0600). Final step: install the App onto your organization repositories:</p>
+<p><a href="${escapeHtml(installUrl)}" style="color:#38bdf8;font-size:1.1rem">Install ${escapeHtml(appCreds.slug)} on ${escapeHtml(org || 'GitHub')} &rarr;</a></p>
+</body></html>`);
+
+                        clearTimeout(timeout);
+                        setTimeout(() => server?.close?.(), 250);
+                        resolve({
+                            appId: appCreds.id,
+                            slug: appCreds.slug,
+                            credsOutFile,
+                            installUrl,
+                        });
+                    } catch (err) {
+                        clearTimeout(timeout);
+                        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+                        res.end(`Bootstrap error: ${err.message}`);
+                        setTimeout(() => server?.close?.(), 250);
+                        reject(err);
+                    }
+                },
+            },
+        });
+
+        server.once('error', (err) => {
+            clearTimeout(timeout);
+            reject(err);
+        });
+
+        server.listen(port, '127.0.0.1', () => {
+            console.log(`[jean-pr-reviewer] Open http://127.0.0.1:${port} in your browser to register "${appName}"`);
+        });
+    });
+}
+
+export function resolvePollSeconds(rawInterval, envDefault = envInt('JEAN_PR_POLL_SECONDS', 45)) {
+    const candidate = rawInterval !== undefined ? Number(rawInterval) : Number(envDefault);
+    return Math.min(86_400, Math.max(15, Number.isFinite(candidate) ? candidate : 45));
+}
+
+export function parseReviewerCliArgs(argv = process.argv.slice(2)) {
+    const { values } = parseArgs({
+        args: argv,
+        options: {
+            daemon: { type: 'boolean', default: false },
+            sweep: { type: 'boolean', default: false },
+            repo: { type: 'string' },
+            pr: { type: 'string' },
+            force: { type: 'boolean', default: false },
+            'dry-run': { type: 'boolean', default: false },
+            'setup-app': { type: 'boolean', default: false },
+            org: { type: 'string' },
+            'app-name': { type: 'string' },
+            interval: { type: 'string' },
+        },
+        strict: true,
+    });
+    return values;
+}
+
+async function runCli() {
+    const values = parseReviewerCliArgs();
+
+    if (values['setup-app']) {
+        const info = await runGitHubAppManifestBootstrap({
+            org: values.org || envOr('JEAN_GITHUB_ORG', ''),
+            appName: values['app-name'] || 'Jean SRE',
+        });
+        console.log(JSON.stringify(okEnvelope('jean.github_app_setup', `Registered ${info.slug}[bot]`, info), null, 2));
+        return;
+    }
+
+    const reposEnv = typeof values.repo === 'string' ? values.repo : envOr('JEAN_PR_REPOS', '');
+    const repos = reposEnv
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+    if (repos.length === 0) {
+        console.error('Specify --repo <owner/repo> or set JEAN_PR_REPOS="owner/repo"');
+        process.exit(1);
+    }
+
+    const dryRun = Boolean(values['dry-run']);
+    const force = Boolean(values.force);
+    const stateDb = openReviewStateDb(envOr('JEAN_PR_DB_PATH', path.join(PROJECT_ROOT, 'data', 'pr-reviewer.sqlite')));
+    const authProvider = createGitHubAuthProvider();
+
+    try {
+        if (values.pr !== undefined) {
+            const out = await reviewPullRequest({
+                repoSlug: repos[0],
+                prNumber: values.pr,
+                stateDb,
+                authProvider,
+                force,
+                dryRun,
+            });
+            console.log(JSON.stringify(out, null, 2));
+            return;
+        }
+
+        if (values.sweep || !values.daemon) {
+            const out = await sweepOpenPullRequests({
+                repos,
+                stateDb,
+                authProvider,
+                force,
+                dryRun,
+            });
+            console.log(JSON.stringify(out, null, 2));
+            return;
+        }
+
+        const lockFile = envOr('JEAN_PR_LOCK_FILE', path.join(PROJECT_ROOT, 'data', 'pr-reviewer.lock'));
+        const pollSeconds = resolvePollSeconds(values.interval);
+
+        await withSingleInstanceLock(lockFile, async () => {
+            const signals = attachDaemonSignals();
+            console.log(
+                `[jean-pr-reviewer] Daemon watching ${repos.join(', ')} every ${pollSeconds}s (primary=${envOr(
+                    'JEAN_PR_PRIMARY_MODEL',
+                    DEFAULT_PRIMARY_MODEL
+                )}, dryRun=${dryRun})`
+            );
+
+            while (!signals.signal.aborted) {
+                try {
+                    const res = await sweepOpenPullRequests({
+                        repos,
+                        stateDb,
+                        authProvider,
+                        dryRun,
+                    });
+                    if (res.data?.actionsCount > 0) {
+                        console.log(`[jean-pr-reviewer] ${res.summary}`);
+                    }
+                } catch (err) {
+                    console.error(`[jean-pr-reviewer] Sweep error: ${err?.message || err}`);
+                }
+
+                await new Promise((resolve) => {
+                    const timer = setTimeout(resolve, pollSeconds * 1000);
+                    signals.signal.addEventListener(
+                        'abort',
+                        () => {
+                            clearTimeout(timer);
+                            resolve();
+                        },
+                        { once: true }
+                    );
+                });
+            }
+        });
+    } finally {
+        stateDb.close();
+    }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+    runCli().catch((err) => {
+        console.error(`[jean-pr-reviewer] Fatal: ${err?.message || err}`);
+        process.exit(1);
+    });
+}

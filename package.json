@@ -8,6 +8,7 @@
     "test": "node --test tests/*.test.js src/sweep.test.js",
     "start": "node src/harness.js",
     "sweep": "node src/jean_sre_sweep.js",
+    "pr-review": "node src/pr-reviewer.js",
     "quantcheck": "node scripts/quantcheck.js",
     "optimize": "node scripts/optimize_jean_daily.js",
     "harvest-sft": "node scripts/harvest_lego_and_referee_calibration.js",
