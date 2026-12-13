@@ -587,7 +587,7 @@ ${truncatedDiff}
         model: primaryModel,
         apiUrl: normalizeCompletionsUrl(secondChairUrl),
         temperature: 0.2,
-        maxTokens: 3072,
+        maxTokens: 6144,
     });
 
     if (!primaryRes || typeof primaryRes !== 'object' || !Array.isArray(primaryRes.findings)) {
