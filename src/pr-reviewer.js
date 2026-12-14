@@ -13,6 +13,7 @@
  */
 
 import { changedLine, planReview, installerCandidates, createEvidenceReader } from './pr-review-evidence.js';
+import { arithmeticContradiction } from './pr-review-math.js';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -747,6 +748,16 @@ async function runChairAudit({
         }
     }
 
+    // Apply the same final check to fresh and resumed model decisions. Static
+    // policy failures returned before inference and cannot be downgraded here.
+    const additions = new Map(plan.files.map(file => [file.file, file.added]));
+    for (const [index, finding] of findings.entries()) {
+        if (!isBlocker(finding)) continue;
+        const conflict = arithmeticContradiction(finding, additions.get(finding.file));
+        if (conflict) {
+            findings[index] = { ...finding, severity: 'ADVISORY', reason: `Arithmetic check found a contradiction. ${conflict}` };
+        }
+    }
     const blocking = findings.some(isBlocker);
     const partial = plan.omitted > 0 || failedWindows > 0;
     const advisory = findings.some(f => f.severity === 'ADVISORY');
