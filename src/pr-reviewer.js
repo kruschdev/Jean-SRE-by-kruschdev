@@ -12,7 +12,7 @@
  *      `REQUEST_CHANGES` on peer/bot PRs, plus `jean-sre/qwen4-review` commit status checks).
  */
 
-import { changedLine, planReview, createEvidenceReader } from './pr-review-evidence.js';
+import { changedLine, planReview, installerCandidates, createEvidenceReader } from './pr-review-evidence.js';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -521,6 +521,25 @@ function normalizeFindingList(rawFindings) {
         });
 }
 
+// The toolkit accepts partially parsed JSON. Never use a length-limited answer,
+// even when its prefix looks like a clean review. Reject it before parsing.
+async function fetchReviewCompletion(url, init) {
+    const response = await fetch(url, init);
+    if (response.ok) {
+        const payload = await response.clone().json();
+        const choice = payload.choices?.[0];
+        if (choice?.finish_reason === 'length' || !(choice?.message ?? payload.message)?.content?.trim()) {
+            throw new Error('Empty or truncated review completion');
+        }
+    }
+    return response;
+}
+
+function retryableReviewError(error) {
+    return /empty or truncated review completion|parseAIJson: input must be a non-empty string|timed?\s*out|timeout/i
+        .test(error?.name + ' ' + error?.message);
+}
+
 /**
  * Run unconditional static guards, then verify model warnings individually
  * against the changed line and source read from the reviewed commit.
@@ -533,7 +552,7 @@ export async function auditPullRequestWithChairs({
     protectedPatterns = resolveProtectedPatterns(),
     chatJsonFn = chatJson,
     readSource = async () => null,
-    maxWindows = envInt('JEAN_PR_MAX_WINDOWS', 4),
+    maxWindows = envInt('JEAN_PR_MAX_WINDOWS', 8),
     secondChairUrl = envOr('LLAMA_SECOND_CHAIR_URL', envOr('OLLAMA_AUDITOR_URL', 'http://127.0.0.1:18080')),
     firstChairUrl = envOr('LLAMA_FIRST_CHAIR_URL', 'http://127.0.0.1:18080'),
     primaryModel = envOr('JEAN_PR_PRIMARY_MODEL', DEFAULT_PRIMARY_MODEL),
@@ -547,22 +566,49 @@ export async function auditPullRequestWithChairs({
             diffTruncated: false, summary: 'Full-diff policy checks failed. Model review skipped.' };
     }
 
-    const limit = Number.isInteger(maxWindows) ? Math.min(32, Math.max(1, maxWindows)) : 4;
+    const limit = Number.isInteger(maxWindows) ? Math.min(32, Math.max(1, maxWindows)) : 8;
     const plan = planReview(fullDiff, unquoteGitDiffPath, limit);
     const evidenceFor = createEvidenceReader(plan, readSource);
     const governance = sliceUtf16Safe(governanceText, MAX_GOVERNANCE_CHARS);
     const models = new Set();
-    const candidates = [];
+    const candidates = installerCandidates(plan);
+    const installerLocations = new Map(candidates.map(({ finding }) => [finding.file + ':' + finding.line, finding]));
     const summaries = [];
+    const incomplete = new Set();
+    const reviewed = new Set();
+    const skipped = new Set(plan.skipped);
+    let failedWindows = 0;
+    let retries = 0;
+    async function ask(system, input, config) {
+        const run = maxTokens => chatJsonFn(system, input, { ...config, maxTokens }, { fetchImpl: fetchReviewCompletion });
+        try {
+            return await run(6144);
+        } catch (error) {
+            if (!retryableReviewError(error)) throw error;
+            retries++;
+            return run(12288);
+        }
+    }
+
     for (const batch of plan.windows) {
         models.add(primaryModel);
-        const response = await chatJsonFn(PRIMARY_PROMPT, [
-            'PR #' + pr.number + ' ' + pr.title,
-            sliceUtf16Safe(pr.body, 2500), governance, batch.text,
-        ].join('\n\n'), {
-            provider: 'ollama', model: primaryModel, apiUrl: normalizeCompletionsUrl(secondChairUrl),
-            temperature: 0.2, maxTokens: 6144,
-        });
+        let response;
+        try {
+            response = await ask(PRIMARY_PROMPT, [
+                'PR #' + pr.number + ' ' + pr.title,
+                sliceUtf16Safe(pr.body, 2500), governance, batch.text,
+            ].join('\n\n'), {
+                provider: 'ollama', model: primaryModel, apiUrl: normalizeCompletionsUrl(secondChairUrl),
+                temperature: 0.2,
+            });
+        } catch (error) {
+            if (!retryableReviewError(error)) throw error;
+            failedWindows++;
+            incomplete.add('Primary review incomplete after retry');
+            for (const file of batch.files.keys()) skipped.add(file);
+            continue;
+        }
+        for (const file of batch.files.keys()) reviewed.add(file);
         if (!Array.isArray(response?.findings)) {
             throw new Error('Primary reviewer LLM response missing required "findings" array');
         }
@@ -570,12 +616,22 @@ export async function auditPullRequestWithChairs({
         const normalized = normalizeFindingList(response.findings);
         if (normalized.length !== response.findings.length) throw new Error('Invalid primary finding');
         for (const finding of normalized) {
-            if (finding.severity === 'NIT') findings.push(finding);
-            else candidates.push({ finding, addition: changedLine(plan, batch, finding) });
+            if (finding.severity === 'NIT') {
+                findings.push(finding);
+                continue;
+            }
+            const addition = changedLine(plan, batch, finding);
+            const installer = installerLocations.get(finding.file + ':' + finding.line);
+            if (installer && addition && /curl|installer|download|remote script/i.test(finding.description)) {
+                // Keep the concrete trigger from this window without spending two referee calls.
+                if (finding.trigger) installer.trigger = finding.trigger;
+                if (finding.severity === 'CRITICAL') installer.severity = 'CRITICAL';
+                continue;
+            }
+            candidates.push({ finding, addition });
         }
     }
 
-    const incomplete = new Set();
     let checked = 0;
     let attempts = 0;
     for (const { finding, addition } of candidates) {
@@ -597,10 +653,10 @@ export async function auditPullRequestWithChairs({
             stage = 'Referee';
             checked++;
             models.add(refereeModel);
-            const decision = await chatJsonFn(REFEREE_PROMPT,
+            const decision = await ask(REFEREE_PROMPT,
                 [governance, JSON.stringify(finding), scrubSensitiveText(context)].join('\n\n'), {
                     provider: 'ollama', model: refereeModel, apiUrl: normalizeCompletionsUrl(firstChairUrl),
-                    temperature: 0, maxTokens: 6144,
+                    temperature: 0,
                 });
             if (typeof decision?.reason !== 'string' || !decision.reason.trim()) {
                 throw new Error('Missing referee explanation');
@@ -628,16 +684,19 @@ export async function auditPullRequestWithChairs({
     }
 
     const blocking = findings.some(isBlocker);
-    const partial = plan.omitted > 0;
+    const partial = plan.omitted > 0 || failedWindows > 0;
     const advisory = findings.some(f => f.severity === 'ADVISORY');
     const verdict = blocking ? 'CHANGES_REQUESTED' : incomplete.size ? 'INCOMPLETE'
         : (partial || advisory) ? 'COMMENT' : 'APPROVED';
     const coverage = {
         windows: plan.windows.length,
         omitted: plan.omitted,
-        skipped: plan.skipped,
+        skipped: [...skipped],
+        failedWindows,
+        retries,
         files: plan.files.length,
-        reviewedFiles: new Set(plan.windows.flatMap(batch => [...batch.files.keys()])).size,
+        reviewedFiles: reviewed.size,
+        fullyReviewedFiles: plan.files.filter(entry => reviewed.has(entry.file) && !skipped.has(entry.file)).length,
     };
     return {
         verdict, findings, coverage, diffTruncated: partial,
@@ -692,11 +751,15 @@ export function formatReviewMarkdown({ audit, headSha }) {
     ];
 
     if (audit.coverage) {
-        const { reviewedFiles, files, windows, omitted } = audit.coverage;
+        const { reviewedFiles, fullyReviewedFiles, files, windows, omitted, failedWindows = 0, retries } = audit.coverage;
         lines.push('', 'Static checks covered the full diff. Model review included ' + reviewedFiles +
-            '/' + files + ' files in ' + windows + ' window(s).');
-        if (omitted) {
-            lines.push('**Partial coverage.** ' + omitted + ' section(s) outside the review budget.');
+            '/' + files + ' files in ' + (windows - failedWindows) + ' completed window(s).');
+        if (Number.isInteger(fullyReviewedFiles)) lines.push(fullyReviewedFiles + ' files were covered in full.');
+        if (retries) lines.push('Retried ' + retries + ' model request(s).');
+        if (omitted || failedWindows) {
+            lines.push('**Partial coverage.**');
+            if (omitted) lines.push(omitted + ' section(s) outside the review budget.');
+            if (failedWindows) lines.push(failedWindows + ' window(s) failed after retry.');
             const paths = audit.coverage.skipped.slice(0, 12).map(name => '`' + name + '`');
             lines.push('Unreviewed sections occur in ' + paths.join(', ') + (audit.coverage.skipped.length > 12 ? ', …' : ''));
         }

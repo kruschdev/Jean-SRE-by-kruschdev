@@ -651,15 +651,15 @@ test('a new commit arriving during inference cannot receive an outdated approval
 });
 
 test('an exhausted referee budget cannot turn an empty response into a confirmed defect', async () => {
-    let budget;
+    const budgets = [];
     const output = await evaluate(null, {
         chatJsonFn: async (system, _, config) => {
             if (!system.startsWith('Independently')) return { findings: [hit] };
-            budget = config.maxTokens;
+            budgets.push(config.maxTokens);
             throw new Error('parseAIJson: input must be a non-empty string');
         },
     });
-    assert.equal(budget, 6144);
+    assert.deepEqual(budgets, [6144, 12288]);
     assert.equal(output.verdict, 'INCOMPLETE');
     assert.equal(output.statusState, 'error');
     assert.equal(output.findings[0].severity, 'ADVISORY');
@@ -693,4 +693,134 @@ test('GitHub error envelopes, empty diffs and unexpected bodies cannot receive a
         assert.equal(posted, false);
         assert.deepEqual(statuses, ['pending', 'error']);
     }
+});
+
+test('a length-limited model response is retried even if its JSON looks complete', async t => {
+    const requests = [];
+    t.mock.method(globalThis, 'fetch', async (_, options) => {
+        const { max_tokens, messages } = JSON.parse(options.body);
+        requests.push({ max_tokens, messages });
+        const truncated = requests.length === 1;
+        const payload = truncated ? { findings: [] } : requests.length === 2 ? { findings: [hit] } : confirmed;
+        return Response.json({ choices: [{ finish_reason: truncated ? 'length' : 'stop',
+            message: { content: JSON.stringify(payload) } }] });
+    });
+    const output = await auditPullRequestWithChairs({
+        pr: reviewPr, diffText: patch(wall, original), readSource: async () => original,
+    });
+    assert.deepEqual(requests.map(call => call.max_tokens), [6144, 12288, 6144]);
+    assert.deepEqual(requests[0].messages, requests[1].messages);
+    assert.equal(output.coverage.retries, 1);
+    assert.equal(output.verdict, 'CHANGES_REQUESTED');
+});
+
+test('a failed primary window leaves the others intact and never receives approval', async () => {
+    const budgets = [];
+    const result = await evaluate(null, {
+        maxWindows: 2,
+        diffText: patch('a.js', 'a'.repeat(17000)) + patch('b.js', 'b'.repeat(16000)),
+        chatJsonFn: async (_, user, config) => {
+            budgets.push(config.maxTokens);
+            if (user.includes('File b.js')) throw new Error('timeout');
+            return { findings: [] };
+        },
+    });
+    assert.deepEqual(budgets, [6144, 6144, 12288]);
+    assert.equal(result.statusState, 'error');
+    assert.equal(result.verdict, 'INCOMPLETE');
+    assert.deepEqual(result.coverage.skipped, ['b.js']);
+    assert.equal(result.coverage.reviewedFiles, 1);
+    assert.equal(result.coverage.fullyReviewedFiles, 1);
+    assert.equal(result.coverage.failedWindows, 1);
+    assert.match(formatReviewMarkdown({ audit: result, headSha: reviewPr.head.sha }), /1 window\(s\) failed/);
+});
+
+test('a referee retry preserves the evidence and can dismiss a primary warning', async () => {
+    const calls = [];
+    const result = await evaluate(null, {
+        chatJsonFn: async (system, user, config) => {
+            if (!system.startsWith('Independently')) return { findings: [hit] };
+            calls.push({ user, max: config.maxTokens });
+            if (calls.length === 1) throw new Error('parseAIJson: input must be a non-empty string');
+            return { verdict: 'dismissed', reason: 'Caller validates the coordinates' };
+        },
+    });
+    assert.deepEqual(calls.map(c => c.max), [6144, 12288]);
+    assert.equal(calls[0].user, calls[1].user);
+    assert.equal(result.verdict, 'APPROVED');
+});
+
+test('build scripts take priority and partial files are counted separately', async () => {
+    const installer = 'packages/tool/scripts/build-kernel.sh';
+    const large = Array.from({ length: 1800 }, (_, i) => 'function sample' + i + '() {}').join('\n');
+    const seen = [];
+    const result = await evaluate(null, {
+        maxWindows: 1, diffText: patch('packages/a.js', large) + patch(installer, 'lake build'),
+        chatJsonFn: async (_, user) => { seen.push(user); return { findings: [] }; },
+    });
+    assert.ok(seen[0].indexOf(installer) < seen[0].indexOf('packages/a.js'));
+    assert.equal(result.coverage.reviewedFiles, 2);
+    assert.equal(result.coverage.fullyReviewedFiles, 1);
+    assert.deepEqual(result.coverage.skipped, ['packages/a.js']);
+    assert.equal(result.verdict, 'COMMENT');
+});
+
+test('an added installer outside the primary budget still requires independent confirmation', async () => {
+    const file = 'scripts/build-kernel.sh';
+    const command = 'curl -sSf https://downloads.example.org/main/install.sh | sh -s -- -y';
+    const filler = 'echo ' + 'x'.repeat(19000);
+    let checks = 0;
+    for (const verdict of ['confirmed', 'uncertain']) {
+        const result = await evaluate(null, {
+            maxWindows: 1, diffText: patch('scripts/a.sh', filler) + patch(file, filler + '\n' + command),
+            readSource: async () => filler + '\n' + command,
+            chatJsonFn: async (system, user) => {
+                if (!system.startsWith('Independently')) {
+                    assert.ok(!user.includes(command));
+                    return { findings: [] };
+                }
+                checks++;
+                assert.ok(user.includes(command));
+                return { ...confirmed, verdict, file, line: 2, quote: command,
+                    reason: 'Checked installer', failurePath: 'CI passes an unverified download directly to sh.' };
+            },
+        });
+        assert.equal(result.findings[0].rule, 'UNVERIFIED-INSTALLER');
+        assert.equal(result.verdict, verdict === 'confirmed' ? 'CHANGES_REQUESTED' : 'COMMENT');
+    }
+    assert.equal(checks, 2);
+});
+
+test('verified file downloads, removed pipelines, examples and comments are not installer candidates', async () => {
+    const command = 'curl -sSf https://downloads.example.org/main/install.sh | sh';
+    const result = await evaluate(null, {
+        diffText: patch('build.sh', '# ' + command + '\ncurl -fsSL https://downloads.example.org/1.0/tool -o tool') +
+            patch('README.md', command) + patch('old.sh', 'true').replace('+true', '-' + command + '\n+true'),
+        chatJsonFn: async () => ({ findings: [] }),
+    });
+    assert.equal(result.verdict, 'APPROVED');
+    assert.deepEqual(result.findings, []);
+});
+
+test('a workflow installer seen by both passes uses the primary trigger and one referee call', async () => {
+    const file = '.github/workflows/release.yml';
+    const source = '  - run: curl -fsSL https://downloads.example.org/setup | bash';
+    let attempts = 0;
+    const result = await evaluate(null, {
+        diffText: patch(file, source), readSource: async () => source,
+        chatJsonFn: async (system, user) => {
+            if (!system.startsWith('Independently')) {
+                return { findings: [{ ...hit, file, line: 1, description: 'Unverified installer',
+                    severity: 'CRITICAL', trigger: 'Run on a clean Linux release runner' }] };
+            }
+            attempts++;
+            assert.match(user, /clean Linux release runner/);
+            return { ...confirmed, file, line: 1, quote: source.trim(),
+                failurePath: 'Release executes the unverified installer.' };
+        },
+    });
+    assert.equal(attempts, 1);
+    assert.equal(result.findings.length, 1);
+    assert.equal(result.findings[0].severity, 'CRITICAL');
+    assert.equal(result.statusState, 'failure');
 });

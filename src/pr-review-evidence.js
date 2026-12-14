@@ -68,7 +68,14 @@ export function planReview(diff, unquote, maxWindows) {
         rank.set(root, order + 1);
         return { ...entry, parts: splitFile(entry), order };
     });
-    ordered.sort((a, b) => Number(sourceName.test(b.file)) - Number(sourceName.test(a.file)) || a.order - b.order);
+    // Review build and CI entry points before larger application changes.
+    function priority(file) {
+        if (!sourceName.test(file)) return 2;
+        if (file.startsWith('.github/workflows/') || file.endsWith('.sh')) return 0;
+        if (/^(?:Dockerfile|package\.json|(?:build|setup|install|release)[-.].+)$/i.test(path.posix.basename(file))) return 0;
+        return 1;
+    }
+    ordered.sort((a, b) => priority(a.file) - priority(b.file) || a.order - b.order);
     const skipped = new Set();
     let omitted = 0;
     const rounds = ordered.reduce((n, entry) => Math.max(n, entry.parts.length), 0);
@@ -88,6 +95,25 @@ export function planReview(diff, unquote, maxWindows) {
         }
     }
     return { windows, files, omitted, skipped: [...skipped] };
+}
+
+// A direct download-to-shell pipeline merits verification even outside the model
+// budget. This is only a candidate. The referee must establish reachability.
+export function installerCandidates(plan) {
+    const candidates = [];
+    for (const { file, added } of plan.files) {
+        if (!allowed(file) || !(/\.sh$/i.test(file) || file.startsWith('.github/workflows/'))) continue;
+        for (const [line, addition] of added) {
+            const command = addition.trim().replace(/^(?:-\s+)?run:\s+/, '');
+            if (!/^curl\s+(?:-[a-zA-Z]+\s+)*https?:\/\/[^\s|'"\x60]+\s*\|\s*(?:ba)?sh(?:\s|$)/.test(command)) continue;
+            candidates.push({ addition, finding: {
+                severity: 'WARNING', file, line, rule: 'UNVERIFIED-INSTALLER',
+                trigger: 'Run the changed script or CI step on a host that reaches this pipeline.',
+                description: 'Check whether this command executes a remote download without verifying it first.',
+            } });
+        }
+    }
+    return candidates;
 }
 
 /** Match a candidate only to an addition actually shown in this primary pass. */

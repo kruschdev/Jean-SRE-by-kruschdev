@@ -2,7 +2,11 @@
 
 Run `npm run pr-review -- --repo OWNER/REPO --pr NUMBER --dry-run --force` to review the current revision without posting a GitHub review or commit status. The command uses the GitHub account configured for Jean and the configured local reviewers. Use `--force` to recheck an already recorded revision. Omit it to respect the review cache.
 
-Jean scans the entire supplied diff for static policy violations before asking a model to review code. The model receives up to four windows of 28,000 characters each. Set `JEAN_PR_MAX_WINDOWS` between 1 and 32 to adjust that budget. Each additional window can add a model call. The report lists files with skipped sections.
+Jean scans the entire supplied diff for static policy violations before asking a model to review code. The model receives up to eight windows of 28,000 characters each. Set `JEAN_PR_MAX_WINDOWS` between 1 and 32 to adjust that budget. Each additional window can add a model call. The planner prioritizes build scripts, manifests and CI workflows. The report distinguishes files seen in part from files reviewed in full. For unusually large PRs, raise the limit for a single dry run and check the list of skipped sections.
+
+Jean retries a timed-out, empty or length-limited model response once. The retry doubles the output budget from 6,144 to 12,288 tokens and uses the same model and evidence. It repeats only the affected call. After two such failures the review stays incomplete unless another finding independently requires changes.
+
+The full diff also supplies candidate findings for simple added curl-to-shell pipelines in shell scripts and GitHub workflows. These go through the same source and referee checks even if they fall outside the primary review budget. A pattern match alone cannot block the PR.
 
 For up to six potential blockers, Jean checks that the cited addition matches the PR head and asks a second reviewer to look for guards, callers, and counterexamples. It follows relative imports with explicit file extensions where possible. A model finding must have a concrete trigger, an exact quote and a confirmed failure path to block a PR. This check cannot prove runtime behavior.
 
