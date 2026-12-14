@@ -140,88 +140,153 @@ test('runDeterministicDiffGuards catches tokens, deletions/renames of protected 
     assert.equal(runDeterministicDiffGuards(publicOssDiff, { isPrivateRepo: false }).length, 0);
 });
 
-test('auditPullRequestWithChairs fails closed when referee errors or omits verifiedFindings, and downgrades verified false positives (C1-1)', async () => {
-    const pr = {
-        number: 12,
-        title: 'chore(ci): bump checkout action',
-        body: 'Bumps actions/checkout',
-        user: { login: 'dependabot[bot]' },
-        head: { ref: 'dependabot/checkout', sha: 'abcdef1234567' },
-        base: { ref: 'main', repo: { private: true } },
-    };
+const reviewPr = {
+    number: 13, title: 'Foundation', head: { sha: 'a'.repeat(40) },
+    base: { ref: 'main', sha: 'b'.repeat(40), repo: { private: true } },
+};
 
-    // 1. Clean Qwen 4 pass skips referee
+function patch(file, text) {
+    const lines = text.split('\n');
+    return ['diff --git a/' + file + ' b/' + file, '--- a/' + file, '+++ b/' + file,
+        '@@ -0,0 +1,' + lines.length + ' @@', ...lines.map(s => '+' + s)].join('\n') + '\n';
+}
+
+const wall = 'apps/bedrock/ai/calculator.js';
+const original = 'export function move(wall) {\n  return wall.endXZ[0];\n}';
+const hit = { file: wall, line: 2, severity: 'WARNING', rule: 'coordinates',
+    description: 'Unvalidated coordinate pair', trigger: 'previousWalls contains {id: "bad"}' };
+const confirmed = { file: wall, line: 2, verdict: 'confirmed', quote: 'return wall.endXZ[0];',
+    failurePath: 'Calling move({}) reads index 0 from undefined.', reason: 'Missing field',
+    counterevidence: 'No validation precedes the read.' };
+
+function evaluate(decision, overrides = {}) {
     let calls = 0;
-    const cleanAudit = await auditPullRequestWithChairs({
-        pr,
-        diffText: '+++ b/.github/workflows/ci.yml\n+- uses: actions/checkout@v5\n',
+    return auditPullRequestWithChairs({
+        pr: reviewPr, diffText: patch(wall, original), readSource: async () => original,
         chatJsonFn: async () => {
-            calls++;
-            return { summary: 'Safe action version bump.', findings: [] };
+            if (++calls === 1) return { summary: 'unverified allegation', findings: [hit] };
+            if (decision instanceof Error) throw decision;
+            return decision;
         },
+        ...overrides,
     });
-    assert.equal(calls, 1);
-    assert.equal(cleanAudit.verdict, 'APPROVED');
+}
 
-    // 2. Referee downgrades speculative WARNING to NIT -> APPROVED
-    let step = 0;
-    const downgradedAudit = await auditPullRequestWithChairs({
-        pr,
-        diffText: '+++ b/src/app.js\n+const x = 1;\n',
-        chatJsonFn: async () => {
-            step++;
-            if (step === 1) {
-                return {
-                    summary: 'Checked app.js',
-                    findings: [{ severity: 'WARNING', file: 'src/app.js', rule: 'STYLE', description: 'Unused variable x' }],
-                };
-            }
-            return {
-                verifiedFindings: [{ severity: 'NIT', file: 'src/app.js', rule: 'STYLE', description: 'Minor unused const' }],
-            };
-        },
-    });
-    assert.equal(step, 2);
-    assert.equal(downgradedAudit.verdict, 'APPROVED');
+test('confirmed missing wall coordinates require a real changed line, a trigger and independent evidence', async () => {
+    const result = await evaluate(confirmed);
+    assert.equal(result.verdict, 'CHANGES_REQUESTED');
+    assert.equal(result.statusState, 'failure');
+    const body = formatReviewMarkdown({ audit: result, headSha: reviewPr.head.sha });
+    assert.ok(body.includes(wall + ':2'));
+    assert.ok(body.includes(confirmed.failurePath));
+    assert.ok(body.includes(confirmed.counterevidence));
+    assert.ok(!body.includes('unverified allegation'));
+    for (const bad of [{ line: 3 }, { file: 'invented.js' }, { quote: 'fabricated' },
+        { failurePath: '' }, { counterevidence: '' }]) {
+        const audit = await evaluate({ ...confirmed, ...bad });
+        assert.equal(audit.verdict, 'COMMENT');
+        assert.equal(audit.findings[0].severity, 'ADVISORY');
+    }
+});
 
-    // 3. Fail-closed: Referee returns key-drifted { findings: [...] } without verifiedFindings -> retains CRITICAL!
-    let driftStep = 0;
-    const failClosedDrift = await auditPullRequestWithChairs({
-        pr,
-        diffText: '+++ b/src/auth.js\n+bypass();\n',
-        chatJsonFn: async () => {
-            driftStep++;
-            if (driftStep === 1) {
-                return {
-                    summary: 'Auth bypass',
-                    findings: [{ severity: 'CRITICAL', file: 'src/auth.js', rule: 'AUTH', description: 'Unauthenticated bypass' }],
-                };
-            }
-            return { findings: [] };
-        },
-    });
-    assert.equal(failClosedDrift.verdict, 'CHANGES_REQUESTED');
-    assert.equal(failClosedDrift.statusState, 'failure');
-    assert.equal(failClosedDrift.findings[0].severity, 'CRITICAL');
+test('absent changed lines and missing triggers never authorize code fetches or block a review', async () => {
+    const diffText = 'diff --git a/a.js b/a.js\n--- a/a.js\n+++ b/a.js\n@@ -5,2 +5,2 @@\n guard();\n-old();\n+newFn();\n';
+    const findings = [{ file: 'a.js', line: 5 }, { file: 'a.js', line: 6, trigger: '' },
+        { file: 'missing.js', line: 6 }, { file: '../a.js', line: 6 }].map(f => ({ ...hit, ...f }));
+    let reads = 0;
+    const output = await evaluate(null, { diffText, readSource: async () => { reads++; },
+        chatJsonFn: async () => ({ findings }) });
+    assert.equal(reads, 0);
+    assert.equal(output.verdict, 'COMMENT');
+    assert.equal(output.statusState, 'success');
+    assert.ok(output.findings.every(f => f.severity === 'ADVISORY'));
+});
 
-    // 4. Fail-closed: Referee throws timeout -> retains CRITICAL!
-    let errStep = 0;
-    const failClosedErr = await auditPullRequestWithChairs({
-        pr,
-        diffText: '+++ b/src/auth.js\n+bypass();\n',
-        chatJsonFn: async () => {
-            errStep++;
-            if (errStep === 1) {
-                return {
-                    summary: 'Auth bypass',
-                    findings: [{ severity: 'CRITICAL', file: 'src/auth.js', rule: 'AUTH', description: 'Unauthenticated bypass' }],
-                };
+test('timeouts, malformed referee output and stale head evidence yield incomplete instead of a verified defect', async () => {
+    for (const answer of [new Error('timeout'), null, { findings: [] }, { verdict: 'confirmed' }]) {
+        const output = await evaluate(answer);
+        assert.equal(output.verdict, 'INCOMPLETE');
+        assert.equal(output.statusState, 'error');
+        assert.equal(output.findings[0].severity, 'ADVISORY');
+    }
+    const stale = await evaluate(confirmed, { readSource: async () => 'unrelated' });
+    assert.equal(stale.verdict, 'INCOMPLETE');
+    const uncertain = await evaluate({ verdict: 'uncertain', reason: 'missing caller' });
+    assert.equal(uncertain.verdict, 'COMMENT');
+});
+
+test('custom walls return before the generated wall division, including unchanged guards outside the hunk', async () => {
+    const source = ['function notice(walls) {', '  if (walls.length) return;', '  const width = Math.max(4, generated);',
+        '  return x / width;', '}'].join('\n');
+    const diffText = '--- a/' + wall + '\n+++ b/' + wall + '\n@@ -4 +4 @@\n-  return x;\n+  return x / width;\n';
+    let prompt;
+    const audit = await evaluate(null, { diffText, readSource: async () => source,
+        chatJsonFn: async (system, user) => {
+            if (!prompt) {
+                prompt = 'primary';
+                return { findings: [{ ...hit, line: 4, trigger: 'custom wall with zero span' }] };
             }
-            throw new Error('1st Chair timeout');
+            prompt = user;
+            return { verdict: 'dismissed', reason: 'Guard returns early and width is positive' };
+        } });
+    assert.ok(prompt.includes('if (walls.length) return;'));
+    assert.ok(prompt.includes('Math.max(4, generated)'));
+    assert.equal(audit.findings.length, 0);
+    assert.equal(audit.verdict, 'APPROVED');
+});
+
+test('photo replay supplies changed caller and unchanged middleware at the reviewed SHA to the referee', async () => {
+    const photo = 'apps/bedrock/ai/vision.js';
+    const sources = {
+        [photo]: 'export function analyzePhoto(file) {\n  return readFileSync(file);\n}',
+        'apps/bedrock/server.js': "import { createApp } from '../../lib/factory.js';\ncreateApp({analyzePhoto: (await import('./ai/vision.js')).analyzePhoto});",
+        'lib/factory.js': "import {photos} from './routes.js';\nexport function createApp({analyzePhoto}) { return photos(analyzePhoto); }",
+        'lib/routes.js': 'export function photos(analyzePhoto) {\n  limitBytes();\n  checkMagic();\n  analyzePhoto(file);\n}',
+    };
+    const diff = patch(photo, sources[photo]) + patch('apps/bedrock/server.js', sources['apps/bedrock/server.js']);
+    const urls = [];
+    let evidence = '';
+    const output = await reviewPullRequest({
+        repoSlug: 'Acme/Platform', prNumber: 13, dryRun: true,
+        authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'app' }) },
+        fetchImpl: async (url, options) => {
+            assert.equal(options.method, 'GET');
+            if (url.endsWith('/pulls/13')) return jsonResponse(200, options.headers.Accept.includes('diff') ? diff : reviewPr);
+            const file = new URL(url).pathname.split('/contents/')[1];
+            if (sources[file]) urls.push(url);
+            return jsonResponse(sources[file] ? 200 : 404, sources[file] || '');
+        },
+        chatJsonFn: async (system, user) => {
+            if (!user.includes('Source ' + photo)) return { findings: [{ ...hit, file: photo, trigger: 'oversized upload' }] };
+            evidence = user;
+            return { verdict: 'dismissed', reason: 'Middleware validates bytes and type first' };
         },
     });
-    assert.equal(failClosedErr.verdict, 'CHANGES_REQUESTED');
-    assert.equal(failClosedErr.statusState, 'failure');
+    assert.ok(evidence.includes('limitBytes();') && evidence.includes('checkMagic();'));
+    assert.equal(urls.length, 4);
+    assert.ok(urls.every(url => url.endsWith('?ref=' + reviewPr.head.sha)));
+    assert.equal(output.data.findings.length, 0);
+});
+
+test('full-diff guards block protected files even outside the model budget and with an unavailable reviewer', async () => {
+    const diffText = patch('large.js', 'x'.repeat(30_000)) + patch('SHA256SUMS', 'replaced');
+    const output = await evaluate(null, { diffText, maxWindows: 1, chatJsonFn: async () => assert.fail('must not infer') });
+    assert.equal(output.statusState, 'failure');
+    assert.equal(output.findings[0].rule, 'SEALED-BASELINE-IMMUTABILITY');
+});
+
+test('directory interleaving reaches the installer beyond a large package and reports omitted sections', async () => {
+    const diffText = patch('pkg/a.js', 'a'.repeat(17_000)) + patch('pkg/b.js', 'b'.repeat(16_000)) +
+        patch('scripts/install.js', 'verifySourceFilesMatch(data)');
+    let prompt;
+    const output = await evaluate(null, { diffText, maxWindows: 1, chatJsonFn: async (_, user) => {
+        prompt = user;
+        return { findings: [] };
+    } });
+    assert.ok(prompt.includes('+1 verifySourceFilesMatch(data)'));
+    assert.deepEqual(output.coverage.skipped, ['pkg/b.js']);
+    assert.equal(output.verdict, 'COMMENT');
+    assert.equal(output.diffTruncated, true);
 });
 
 test('sliceUtf16Safe avoids lone surrogates and truncated diffs force COMMENT instead of blind APPROVE (C1-8)', async () => {
@@ -273,7 +338,7 @@ test('sliceUtf16Safe avoids lone surrogates and truncated diffs force COMMENT in
     assert.equal(out.data.diffTruncated, true);
     assert.equal(out.data.reviewEvent, 'COMMENT');
     assert.equal(reviewsPosted[0].event, 'COMMENT');
-    assert.ok(reviewsPosted[0].body.includes('PARTIAL LLM WINDOW'));
+    assert.ok(reviewsPosted[0].body.includes('Partial coverage'));
     stateDb.close();
 });
 
@@ -485,4 +550,147 @@ test('Phase 4 delta: poll interval is bounded and Link pagination is restricted 
     );
     assert.equal(parseNextLinkHeader('<https://evil.example/steal?page=2>; rel="next"'), null);
     assert.equal(parseNextLinkHeader('<not a url>; rel="next"'), null);
+});
+
+test('a referee timeout posts an incomplete comment and error status without requesting changes', async () => {
+    const events = [];
+    const statuses = [];
+    const output = await reviewPullRequest({
+        repoSlug: 'Acme/Platform', prNumber: 13,
+        authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'app' }) },
+        fetchImpl: async (url, options) => {
+            if (url.endsWith('/pulls/13')) {
+                return jsonResponse(200, options.headers.Accept.includes('diff') ? patch(wall, original) : reviewPr);
+            }
+            if (url.includes('/contents/' + wall)) return jsonResponse(200, original);
+            if (url.includes('/contents/')) return jsonResponse(404, '');
+            if (url.includes('/statuses/')) statuses.push(JSON.parse(options.body).state);
+            else if (url.endsWith('/reviews')) events.push(JSON.parse(options.body));
+            else assert.fail('unexpected API request');
+            return jsonResponse(201, {});
+        },
+        chatJsonFn: async system => {
+            if (system.startsWith('Independently')) throw new Error('timeout');
+            return { findings: [hit] };
+        },
+    });
+    assert.deepEqual(statuses, ['pending', 'error']);
+    assert.equal(output.data.verdict, 'INCOMPLETE');
+    assert.deepEqual(events.map(e => e.event), ['COMMENT']);
+    assert.match(events[0].body, /INCOMPLETE/);
+    assert.match(events[0].body, /Referee timed out/);
+    assert.doesNotMatch(events[0].body, /ACTION REQUIRED|PASS/);
+});
+
+test('real stale artifact regression after a large file is seen in a later pass', async () => {
+    const file = 'scripts/setup.mjs';
+    const source = 'function install() {\n  useReleaseWithoutVerification();\n}';
+    let primaries = 0;
+    const output = await auditPullRequestWithChairs({
+        pr: reviewPr, maxWindows: 2,
+        diffText: patch('src/big.js', 'a'.repeat(27_850)) + patch(file, source),
+        readSource: async () => source,
+        chatJsonFn: async (system, user) => {
+            if (system.startsWith('Independently')) {
+                return { ...confirmed, file, quote: 'useReleaseWithoutVerification();',
+                    failurePath: 'A release predating the new theorem is installed without comparing its manifest.' };
+            }
+            primaries++;
+            return { findings: user.includes('+2   useReleaseWithoutVerification()')
+                ? [{ ...hit, file, trigger: 'source tree has new proofs' }] : [] };
+        },
+    });
+    assert.equal(primaries, 2);
+    assert.equal(output.statusState, 'failure');
+    assert.equal(output.coverage.omitted, 0);
+});
+
+test('build review includes the static entry and server alongside Dockerfile', async () => {
+    const src = {
+        'app/Dockerfile': 'COPY . .\nCMD ["node","server.js"]',
+        'app/public/index.html': '<h1>Application</h1>',
+        'app/server.js': 'serveStatic("public");',
+        'app/package.json': '{"private":true}',
+    };
+    const diffText = Object.entries(src).map(([file, body]) => patch(file, body)).join('');
+    let evidence = '';
+    const result = await evaluate(null, {
+        diffText,
+        readSource: async file => src[file],
+        chatJsonFn: async (system, user) => {
+            if (!system.startsWith('Independently')) return { findings: [{ ...hit, file: 'app/Dockerfile', trigger: 'Build image' }] };
+            evidence = user;
+            return { verdict: 'dismissed', reason: 'Page is served directly.' };
+        },
+    });
+    assert.ok(evidence.includes('serveStatic("public")') && evidence.includes('<h1>Application</h1>'));
+    assert.equal(result.findings.length, 0);
+});
+
+test('a new commit arriving during inference cannot receive an outdated approval', async () => {
+    let requests = 0;
+    const statuses = [];
+    let posted = false;
+    await assert.rejects(reviewPullRequest({
+        repoSlug: 'Acme/Platform', prNumber: 13,
+        authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'app' }) },
+        fetchImpl: async (url, options) => {
+            if (url.endsWith('/pulls/13')) {
+                if (options.headers.Accept.includes('diff')) return jsonResponse(200, patch(wall, original));
+                return jsonResponse(200, ++requests === 1 ? reviewPr : { ...reviewPr, head: { sha: 'c'.repeat(40) } });
+            }
+            if (url.includes('/contents/')) return jsonResponse(404, '');
+            if (url.includes('/statuses/')) statuses.push(JSON.parse(options.body).state);
+            if (url.endsWith('/reviews')) posted = true;
+            return jsonResponse(201, {});
+        },
+        chatJsonFn: async () => ({ summary: 'OK', findings: [] }),
+    }), /changed during review/);
+    assert.equal(posted, false);
+    assert.deepEqual(statuses, ['pending', 'error']);
+});
+
+test('an exhausted referee budget cannot turn an empty response into a confirmed defect', async () => {
+    let budget;
+    const output = await evaluate(null, {
+        chatJsonFn: async (system, _, config) => {
+            if (!system.startsWith('Independently')) return { findings: [hit] };
+            budget = config.maxTokens;
+            throw new Error('parseAIJson: input must be a non-empty string');
+        },
+    });
+    assert.equal(budget, 6144);
+    assert.equal(output.verdict, 'INCOMPLETE');
+    assert.equal(output.statusState, 'error');
+    assert.equal(output.findings[0].severity, 'ADVISORY');
+    assert.doesNotMatch(output.summary, /parseAIJson/);
+});
+
+test('GitHub error envelopes, empty diffs and unexpected bodies cannot receive approval', async () => {
+    for (const [status, body, pattern] of [
+        [406, 'diff too large', /Failed to fetch diff.*406/],
+        [200, '', /empty or invalid/],
+        [200, '{"message":"unavailable"}', /empty or invalid/],
+    ]) {
+        const statuses = [];
+        let inferred = false;
+        let posted = false;
+        await assert.rejects(reviewPullRequest({
+            repoSlug: 'Acme/Platform', prNumber: 13,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'app' }) },
+            fetchImpl: async (url, options) => {
+                let response = jsonResponse(201, {});
+                if (url.endsWith('/pulls/13')) {
+                    response = options.headers.Accept.includes('diff') ? jsonResponse(status, body) : jsonResponse(200, reviewPr);
+                }
+                if (url.includes('/statuses/')) statuses.push(JSON.parse(options.body).state);
+                if (url.endsWith('/reviews')) posted = true;
+                return { ok: true, data: { response } };
+            },
+            chatJsonFn: async () => { inferred = true; return { findings: [] }; },
+        }), pattern);
+        assert.equal(inferred, false);
+        assert.equal(posted, false);
+        assert.deepEqual(statuses, ['pending', 'error']);
+    }
 });
