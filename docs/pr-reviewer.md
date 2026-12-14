@@ -16,7 +16,7 @@ For up to six potential blockers per run, Jean checks that the cited addition ma
 
 ## Resume an incomplete review
 
-When the primary review finishes but verification runs out of time or checks, Jean saves progress in its local SQLite cache. Run `npm run pr-review -- --repo OWNER/REPO --pr NUMBER --resume --dry-run` to preview the next batch. Omit `--dry-run` to publish the result and save progress. Each run attempts up to six outstanding checks. A dry run leaves the saved checkpoint unchanged.
+When the primary review finishes but verification runs out of time or checks, Jean saves progress in its local SQLite cache. Run `npm run pr-review -- --repo OWNER/REPO --pr NUMBER --resume --dry-run` to preview the next batch. Omit `--dry-run` to publish the result and save progress. The default is six outstanding checks. For a single resumed PR, use `--resume-checks 11` to attempt up to eleven checks in one review. The range is 1 to 24. This option leaves the initial review budget and evidence requirements unchanged. System-1 allows up to 270 seconds per finding for four sequential questions. A dry run leaves the saved checkpoint unchanged.
 
 Jean checks the PR head, base, diff, title, description, repository rules and model settings before posting. It repeats static checks, reuses the primary findings and completed decisions, and fetches source for outstanding checks. Earlier advisories remain visible. An incomplete review still withholds approval. The daemon skips recorded revisions, so only an explicit resume continues them.
 

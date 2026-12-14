@@ -706,7 +706,7 @@ test('a length-limited model response is retried even if its JSON looks complete
             message: { content: JSON.stringify(payload) } }] });
     });
     const output = await auditPullRequestWithChairs({
-        pr: reviewPr, diffText: patch(wall, original), readSource: async () => original,
+        pr: reviewPr, diffText: patch(wall, original), readSource: async () => original, refereeMode: 'chat',
     });
     assert.deepEqual(requests.map(call => call.max_tokens), [6144, 12288, 6144]);
     assert.deepEqual(requests[0].messages, requests[1].messages);
@@ -823,6 +823,145 @@ test('a workflow installer seen by both passes uses the primary trigger and one 
     assert.equal(result.findings.length, 1);
     assert.equal(result.findings[0].severity, 'CRITICAL');
     assert.equal(result.statusState, 'failure');
+});
+
+test('System-1 (/v1/systemone) referee confirms calibrated defects, dismisses false positives, downgrades borderline to ADVISORY, and fails closed on timeout', async () => {
+    const file = 'apps/bedrock/Dockerfile';
+    const source = 'FROM node:22-alpine\nCOPY src ./src\nCMD ["node", "src/server.js"]';
+    const baseOpts = {
+        pr: reviewPr,
+        diffText: patch(file, source),
+        readSource: async () => source,
+        refereeModel: 'vllm-d3:q4_k_m',
+        refereeMode: 'systemone',
+        systemOneUrl: 'http://127.0.0.1:18080',
+        chatJsonFn: async () => ({
+            findings: [{
+                severity: 'WARNING',
+                file,
+                line: 2,
+                rule: 'MISSING-BUILD',
+                description: 'Dockerfile omits frontend build before serving ./dist.',
+                trigger: 'Start container and request /',
+            }],
+        }),
+    };
+
+    // 1. Confirmed defect with high calibrated probabilities
+    const confirmedRes = await auditPullRequestWithChairs({
+        ...baseOpts,
+        systemOneFn: async ({ state, questions, timeoutMs }) => {
+            assert.equal(timeoutMs, 270_000);
+            assert.match(state, /MISSING-BUILD/);
+            assert.ok(questions.verdict && questions.has_concrete_failure && questions.guards_prevent_failure && questions.severity);
+            return {
+                ok: true,
+                model: 'vllm-d3:q4_k_m',
+                answers: {
+                    verdict: { type: 'choice', choice: 'confirmed', probabilities: { confirmed: 0.91, dismissed: 0.02, uncertain: 0.07 }, confidence: 0.85 },
+                    has_concrete_failure: { type: 'noul', noul: 0.96 },
+                    guards_prevent_failure: { type: 'noul', noul: 0.04 },
+                    severity: { type: 'choice', choice: 'CRITICAL', probabilities: { CRITICAL: 0.72, WARNING: 0.25, NIT: 0.03 }, confidence: 0.65 },
+                },
+                usage: { input_tokens: 710, output_tokens: 0 },
+                latencyMs: 95,
+                mode: 'systemone',
+            };
+        },
+    });
+    assert.equal(confirmedRes.verdict, 'CHANGES_REQUESTED');
+    assert.equal(confirmedRes.statusState, 'failure');
+    assert.equal(confirmedRes.findings.length, 1);
+    assert.equal(confirmedRes.findings[0].severity, 'CRITICAL');
+    assert.match(confirmedRes.findings[0].reason, /System-1 \(vllm-d3:q4_k_m\): confirmed 91%/);
+    assert.match(confirmedRes.modelChain, /vllm-d3:q4_k_m/);
+
+    // 2. Dismissed false positive
+    const dismissedRes = await auditPullRequestWithChairs({
+        ...baseOpts,
+        systemOneFn: async () => ({
+            ok: true,
+            model: 'vllm-d3:q4_k_m',
+            answers: {
+                verdict: { type: 'choice', choice: 'dismissed', probabilities: { confirmed: 0.03, dismissed: 0.95, uncertain: 0.02 }, confidence: 0.90 },
+                has_concrete_failure: { type: 'noul', noul: 0.01 },
+                guards_prevent_failure: { type: 'noul', noul: 0.93 },
+                severity: { type: 'choice', choice: 'NIT', probabilities: { CRITICAL: 0.01, WARNING: 0.04, NIT: 0.95 }, confidence: 0.9 },
+            },
+            usage: { input_tokens: 710, output_tokens: 0 },
+            latencyMs: 88,
+            mode: 'systemone',
+        }),
+    });
+    assert.equal(dismissedRes.verdict, 'APPROVED');
+    assert.equal(dismissedRes.findings.length, 0);
+
+    // 3. Borderline confidence becomes non-blocking ADVISORY (COMMENT, not CHANGES_REQUESTED)
+    const borderlineRes = await auditPullRequestWithChairs({
+        ...baseOpts,
+        systemOneFn: async () => ({
+            ok: true,
+            model: 'vllm-d3:q4_k_m',
+            answers: {
+                verdict: { type: 'choice', choice: 'confirmed', probabilities: { confirmed: 0.52, dismissed: 0.28, uncertain: 0.20 }, confidence: 0.31 },
+                has_concrete_failure: { type: 'noul', noul: 0.55 },
+                guards_prevent_failure: { type: 'noul', noul: 0.38 },
+                severity: { type: 'choice', choice: 'WARNING', probabilities: { CRITICAL: 0.1, WARNING: 0.6, NIT: 0.3 }, confidence: 0.4 },
+            },
+            usage: { input_tokens: 710, output_tokens: 0 },
+            latencyMs: 91,
+            mode: 'systemone',
+        }),
+    });
+    assert.equal(borderlineRes.verdict, 'COMMENT');
+    assert.equal(borderlineRes.statusState, 'success');
+    assert.equal(borderlineRes.findings.length, 1);
+    assert.equal(borderlineRes.findings[0].severity, 'ADVISORY');
+
+    // 4. Timeout fails closed as INCOMPLETE / error status
+    const timeoutRes = await auditPullRequestWithChairs({
+        ...baseOpts,
+        systemOneFn: async () => {
+            const err = new Error('The operation was aborted due to timeout');
+            err.name = 'AbortError';
+            throw err;
+        },
+    });
+    assert.equal(timeoutRes.verdict, 'INCOMPLETE');
+    assert.equal(timeoutRes.statusState, 'error');
+    assert.match(timeoutRes.summary, /Referee timed out/);
+
+    // 5. Malformed null/boolean probabilities fail closed (INCOMPLETE / error) instead of coercing to 0/1 (W2), and sensitive strings in finding/addition are scrubbed (W6)
+    let capturedS1State = '';
+    const dummyPat = ['ghp', '1'.repeat(36)].join('_');
+    const malformedRes = await auditPullRequestWithChairs({
+        ...baseOpts,
+        chatJsonFn: async () => ({
+            findings: [{
+                severity: 'WARNING',
+                file,
+                line: 2,
+                rule: 'MISSING-BUILD',
+                description: `Leaked Authorization: Bearer ${dummyPat} in startup`,
+                trigger: 'Start container',
+            }],
+        }),
+        systemOneFn: async ({ state }) => {
+            capturedS1State = state;
+            return {
+                ok: true,
+                model: 'vllm-d3:q4_k_m',
+                answers: {
+                    verdict: { choice: 'dismissed', probabilities: { confirmed: null, dismissed: true } },
+                    has_concrete_failure: { noul: null },
+                    guards_prevent_failure: { noul: true },
+                },
+            };
+        },
+    });
+    assert.ok(!capturedS1State.includes(dummyPat), 'Candidate finding tokens must be scrubbed before sending to System-1');
+    assert.equal(malformedRes.verdict, 'INCOMPLETE');
+    assert.equal(malformedRes.statusState, 'error');
 });
 
 function verificationFixture(t, count = 11) {
@@ -1062,4 +1201,64 @@ test('resume is explicit and restricted to one PR', () => {
     assert.throws(() => parseReviewerCliArgs([...args, '--force']));
     assert.throws(() => parseReviewerCliArgs(['--resume']));
     assert.throws(() => parseReviewerCliArgs([...args, '--sweep']));
+});
+
+test('explicit resume budget completes all 11 checks after a verifier outage, including late blockers', async t => {
+    const { fixture, calls } = verificationFixture(t);
+    fixture.decide = () => { throw new Error('batch too large'); };
+    assert.equal((await fixture.run()).data.verdict, 'INCOMPLETE');
+    assert.equal(calls.triggers.length, 6);
+    fixture.decide = trigger => trigger === 'input-10' ? confirmed : { verdict: 'dismissed', reason: 'Guard' };
+    const result = await fixture.run({ resume: true, resumeChecks: 11 });
+    assert.equal(result.data.verdict, 'CHANGES_REQUESTED');
+    assert.equal(calls.primary, 1);
+    assert.deepEqual(calls.triggers.slice(6), Array.from({ length: 11 }, (_, index) => 'input-' + index));
+    assert.deepEqual(calls.events, ['COMMENT', 'REQUEST_CHANGES']);
+});
+
+test('resume budget is bounded and never increases the initial review budget', async t => {
+    const { fixture, calls } = verificationFixture(t);
+    assert.throws(() => parseReviewerCliArgs(['--resume-checks', '11']), /requires --resume/);
+    await assert.rejects(fixture.run({ resumeChecks: 11 }), /requires --resume/);
+    for (const resumeChecks of [0, -1, 1.1, 25, NaN]) {
+        await assert.rejects(fixture.run({ resume: true, resumeChecks }), /between 1 and 24/);
+    }
+    assert.deepEqual(calls.statuses, []);
+});
+
+test('resume caches confirmed System-1 findings (downgraded to NIT) without starving the remaining verification budget (W3)', async t => {
+    const { fixture, calls } = verificationFixture(t, 7);
+    const s1Triggers = [];
+    const s1Fn = async ({ state }) => {
+        const trigger = state.match(/input-\d+/)[0];
+        s1Triggers.push(trigger);
+        const isFinalBlocker = trigger === 'input-6';
+        return {
+            ok: true,
+            model: 'vllm-d3:q4_k_m',
+            answers: {
+                verdict: { choice: 'confirmed', probabilities: { confirmed: 0.92, dismissed: 0.03, uncertain: 0.05 } },
+                has_concrete_failure: { noul: 0.94 },
+                guards_prevent_failure: { noul: 0.05 },
+                severity: {
+                    choice: isFinalBlocker ? 'WARNING' : 'NIT',
+                    probabilities: isFinalBlocker
+                        ? { CRITICAL: 0.1, WARNING: 0.85, NIT: 0.05 }
+                        : { CRITICAL: 0.01, WARNING: 0.09, NIT: 0.90 },
+                },
+            },
+        };
+    };
+
+    const first = await fixture.run({ systemOneFn: s1Fn });
+    assert.equal(first.data.verdict, 'INCOMPLETE');
+    assert.equal(s1Triggers.length, 6);
+
+    const second = await fixture.run({ resume: true, systemOneFn: s1Fn });
+    assert.equal(second.data.verdict, 'CHANGES_REQUESTED');
+    assert.equal(second.data.coverage.reusedChecks, 6);
+    assert.equal(s1Triggers.length, 7, 'Resume must reuse the 6 cached confirmed findings and only adjudicate input-6');
+    assert.equal(s1Triggers[6], 'input-6');
+    assert.equal(second.data.findings.length, 7);
+    assert.equal(calls.primary, 1);
 });
