@@ -120,6 +120,80 @@ function pairedEmissions(added, line, statement, description) {
     return `The threshold skips both ${roles[0]} and ${roles[1]} in this iteration. Check whether skipping both is intended.`;
 }
 
+// This bound concerns the solver's effective stock, not the supplier's nominal
+// stock size. Require the minimum ratio, the helper and its use in this diff.
+function stockRatio(added, line) {
+    let ratio;
+    let helper = false;
+    for (let i = Math.max(1, line - 1024); i < line; i++) {
+        const row = rowAt(added, i)?.trim();
+        if (row === undefined) return;
+        const constant = row.match(/^const MIN_STOCK_TO_LAP_RATIO = (\d+(?:\.\d+)?);$/);
+        if (constant) ratio = Number(constant[1]);
+        if (row === 'const stockForLap = (lapM: number): number => Math.max(stockLenM, lapM * MIN_STOCK_TO_LAP_RATIO);') {
+            helper = true;
+        }
+        if (row === 'const footingStockM = stockForLap(lapM);' && helper && Number.isFinite(ratio)) return ratio;
+    }
+}
+
+// A nonnegative stagger can only shorten the first piece. The fallback may
+// restore it to stock length. Check these premises before using P <= S.
+function initialPieceBounded(setup) {
+    const start = setup.lastIndexOf('const usableAdvanceM = ');
+    if (start < 0) return false;
+    const statements = setup.slice(start).trimEnd().split('; ');
+    return statements.length === 8 &&
+        /^const usableAdvanceM = Math\.max\(\d+(?:\.\d+)?, footingStockM - lapM\)$/.test(statements[0]) &&
+        /^const staggerShiftM = lineIdx % 2 === 1 \? Math\.min\(usableAdvanceM \* [\d.]+, Math\.max\(lapM \* [\d.]+, [\d.]+\)\) : 0$/.test(statements[1]) &&
+        statements[2] === 'let cursorStartM = runStartM' && statements[3] === 'let pieceIdx = 0' &&
+        statements[4] === 'let firstPieceTargetLen = footingStockM - staggerShiftM' &&
+        statements[5] === 'if (firstPieceTargetLen < lapM * 2) { firstPieceTargetLen = footingStockM' &&
+        statements[6] === '} while (cursorStartM < runEndM - 1e-4) { const maxPieceLen = pieceIdx === 0 ? firstPieceTargetLen : footingStockM' &&
+        statements[7] === 'let cursorEndM = Math.min(runEndM, cursorStartM + maxPieceLen);';
+}
+
+// The loop may revisit the same branch. A later write could invalidate
+// the first-piece bound on the next iteration. Require the full loop tail.
+function stablePieceLimit(added, line) {
+    for (let i = line + 5; i <= line + 96; i++) {
+        const row = rowAt(added, i)?.trim();
+        if (row === undefined || /\bfirstPieceTargetLen\b/.test(row)) return false;
+        if (row === 'cursorStartM = cursorEndM - lapM;') {
+            const next = rowAt(added, i + 1)?.trim();
+            return rowAt(added, i + (next === 'pieceIdx += 1;' ? 2 : 1))?.trim() === '}';
+        }
+    }
+    return false;
+}
+
+function stockRedistribution(added, line, statement, description) {
+    if (statement !== 'cursorEndM = Math.max(' ||
+        !/\b(?:longer than|exceed(?:s)?)\s+`?footingStockM\b/.test(description)) return;
+    const ratio = stockRatio(added, line);
+    if (!ratio) return;
+    const rows = [];
+    for (let i = Math.max(1, line - 24); i < line - 1; i++) {
+        const row = rowAt(added, i)?.trim();
+        if (row === undefined) return;
+        if (row && !row.startsWith('//')) rows.push(row);
+    }
+    if (!initialPieceBounded(rows.join(' ')) || !stablePieceLimit(added, line)) return;
+    const guard = rowAt(added, line - 1)?.trim().match(
+        /^if \(runEndM - cursorEndM > 1e-4 && runEndM - cursorEndM < lapM \* (\d+(?:\.\d+)?)\) \{$/);
+    const first = rowAt(added, line + 1)?.trim().match(/^cursorStartM \+ lapM \* (\d+(?:\.\d+)?),$/);
+    if (!guard || !first ||
+        rowAt(added, line + 2)?.trim() !== '(cursorStartM + runEndM + lapM) * 0.5,' ||
+        rowAt(added, line + 3)?.trim() !== ');' ||
+        rowAt(added, line + 4)?.trim() !== 'cursorEndM = Math.min(runEndM, cursorEndM);') return;
+    const tailLimit = Number(guard[1]);
+    const firstArm = Number(first[1]);
+    const midpointFactor = tailLimit + 1;
+    if (!(tailLimit > 0 && firstArm > 0 && firstArm <= ratio && midpointFactor <= ratio)) return;
+    return `For effective stock S and lap L, S ≥ ${ratio}L. The first arm is ${firstArm}L. ` +
+        `The remaining run is below S + ${tailLimit}L, so the midpoint length is below (S + ${midpointFactor}L) / 2. Neither exceeds S.`;
+}
+
 /** Return an explanation only when the cited addition contradicts the claimed outcome. */
 export function arithmeticContradiction(finding, added) {
     if (!/\.[cm]?[jt]sx?$/.test(finding.file)) return;
@@ -127,5 +201,6 @@ export function arithmeticContradiction(finding, added) {
     const statement = rowAt(added, line)?.trim();
     if (!statement || typeof description !== 'string' || description.length > 4096) return;
     return numericBound(statement, description) ?? midpoint(added, line, statement, description)
-        ?? pairedEmissions(added, line, statement, description);
+        ?? pairedEmissions(added, line, statement, description)
+        ?? stockRedistribution(added, line, statement, description);
 }

@@ -561,7 +561,9 @@ function verificationCache(stateDb, key, inputs, resume) {
     return {
         progress,
         save(audit) {
-            if (audit.verdict !== 'INCOMPLETE' || audit.coverage.failedWindows) {
+            // A blocking verdict can coexist with unfinished work. Delete only
+            // after all retryable windows and decisions have been resolved.
+            if (!audit.coverage?.pendingWork) {
                 stateDb.run('DELETE FROM http_etags WHERE cache_key = ?', [key]);
                 return;
             }
@@ -625,6 +627,7 @@ async function runChairAudit({
     const reviewed = new Set();
     const skipped = new Set(plan.skipped);
     let failedWindows = 0;
+    let reusedWindows = 0;
     let retries = 0;
     async function ask(system, input, config) {
         const run = maxTokens => chatJsonFn(system, input, { ...config, maxTokens }, { fetchImpl: fetchReviewCompletion });
@@ -641,6 +644,7 @@ async function runChairAudit({
         models.add(primaryModel);
         let response;
         try {
+            if (progress?.windows[index]) reusedWindows++;
             response = progress?.windows[index] ?? await ask(PRIMARY_PROMPT, [
                 'PR #' + pr.number + ' ' + pr.title,
                 sliceUtf16Safe(pr.body, 2500), governance, batch.text,
@@ -663,7 +667,7 @@ async function runChairAudit({
         const normalized = normalizeFindingList(response.findings);
         if (normalized.length !== response.findings.length) throw new Error('Invalid primary finding');
         if (progress) progress.windows[index] = { findings: normalized };
-        for (const finding of normalized) {
+        for (const [position, finding] of normalized.entries()) {
             if (finding.severity === 'NIT') {
                 findings.push(finding);
                 continue;
@@ -676,27 +680,29 @@ async function runChairAudit({
                 if (finding.severity === 'CRITICAL') installer.severity = 'CRITICAL';
                 continue;
             }
-            candidates.push({ finding, addition });
+            candidates.push({ finding, addition, origin: [index, position] });
         }
     }
 
     let checked = 0;
     let attempts = 0;
     let reusedChecks = 0;
-    for (const [index, { finding, addition }] of candidates.entries()) {
+    for (const [index, { finding, addition, origin }] of candidates.entries()) {
         const advise = reason => findings.push({ ...finding, severity: 'ADVISORY', reason });
         if (!addition || !finding.trigger) {
             advise('Missing a changed line or concrete trigger');
             continue;
         }
-        // The ordered candidate list is rebuilt from the same normalized windows
-        // and diff. A missing result (including a timeout) still needs evidence.
-        const checkKey = progress && reviewDigest([index, finding, addition]);
-        const previous = progress?.checks[checkKey];
-        if (previous?.dismissed === true || previous?.advisory) {
+        // Recovering an earlier window can shift every subsequent candidate.
+        // Use the window and local position. Installer rules have a stable prefix.
+        const checkKey = progress && reviewDigest([origin ?? index, finding, addition]);
+        // Older complete-window checkpoints used the global position.
+        const previous = progress?.checks[checkKey] ?? progress?.checks[reviewDigest([index, finding, addition])];
+        if (previous?.dismissed === true || previous?.advisory || previous?.finding) {
             reusedChecks++;
             models.add(refereeModel);
             if (previous.advisory) advise(previous.advisory);
+            else if (previous.finding) findings.push(previous.finding);
             continue;
         }
         if (!refereeModel || attempts >= 6) {
@@ -738,7 +744,13 @@ async function runChairAudit({
                 advise(reason);
                 continue;
             }
-            findings.push({ ...finding, description: decision.failurePath.trim(), reason: decision.counterevidence.trim() });
+            const confirmedChatFinding = {
+                ...finding,
+                description: decision.failurePath.trim(),
+                reason: decision.counterevidence.trim(),
+            };
+            if (progress) progress.checks[checkKey] = { finding: confirmedChatFinding };
+            findings.push(confirmedChatFinding);
         } catch (error) {
             const timedOut = /timeout|timed out/i.test(error?.name + ' ' + error?.message);
             // Never post provider diagnostics, private paths or credentials to GitHub.
@@ -765,6 +777,8 @@ async function runChairAudit({
         : (partial || advisory) ? 'COMMENT' : 'APPROVED';
     const coverage = {
         windows: plan.windows.length,
+        pendingWork: incomplete.size > 0,
+        reusedWindows,
         reusedChecks,
         omitted: plan.omitted,
         skipped: [...skipped],
@@ -780,7 +794,7 @@ async function runChairAudit({
         modelChain: [...models].join(' -> ') || 'static guards',
         // Do not echo a primary summary that may repeat a dismissed allegation.
         summary: incomplete.size ? [...incomplete].join('. ') +
-            (progress && !failedWindows && !blocking ? '. Continue with --resume.' : '. Retry with --force.')
+            (progress ? '. Continue with --resume.' : '. Retry with --force.')
             : candidates.length ? (checked + reusedChecks) + ' of ' + candidates.length + ' candidate findings sent for verification.'
             : sliceUtf16Safe(summaries.filter(Boolean).join(' '), 1200) || 'No blocking findings in the reviewed changes.',
     };
@@ -832,6 +846,7 @@ export function formatReviewMarkdown({ audit, headSha }) {
         lines.push('', 'Static checks covered the full diff. Model review included ' + reviewedFiles +
             '/' + files + ' files in ' + (windows - failedWindows) + ' completed window(s).');
         if (Number.isInteger(fullyReviewedFiles)) lines.push(fullyReviewedFiles + ' files were covered in full.');
+        if (audit.coverage.reusedWindows) lines.push('Reused ' + audit.coverage.reusedWindows + ' completed review window(s).');
         if (audit.coverage.reusedChecks) lines.push('Reused ' + audit.coverage.reusedChecks + ' completed verification(s).');
         if (retries) lines.push('Retried ' + retries + ' model request(s).');
         if (omitted || failedWindows) {
@@ -963,7 +978,10 @@ export async function reviewPullRequest({
             'SELECT verdict, review_id FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?',
             [fullName, prNum, headSha]
         );
-        if (resume && existing?.verdict !== 'INCOMPLETE') throw new Error('No incomplete review for this PR head.');
+        // The cache also validates the PR fingerprint before posting a pending status.
+        if (resume && !['INCOMPLETE', 'CHANGES_REQUESTED'].includes(existing?.verdict)) {
+            throw new Error('No incomplete review for this PR head.');
+        }
         if (existing && !resume) {
             return okEnvelope('jean.pr_review', `Skipped already-reviewed ${fullName}#${prNum} @ ${headSha.slice(0, 7)}`, {
                 skipped: true,

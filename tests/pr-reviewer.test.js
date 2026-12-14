@@ -863,6 +863,135 @@ function verificationFixture(t, count = 11) {
     return { fixture, stateDb, calls };
 }
 
+test('a failed earlier window can resume without losing a later blocker or rechecking it', async t => {
+    const { fixture, calls, stateDb } = verificationFixture(t);
+    fixture.diff = patch('first.js', 'a'.repeat(16_000)) + patch(wall, original + '\n' + 'b'.repeat(16_000));
+    const primary = [];
+    const checks = [];
+    let offline = true;
+    const run = options => fixture.run({
+        ...options,
+        chatJsonFn: async (system, input) => {
+            if (system.startsWith('Independently')) {
+                checks.push(input.includes('new warning') ? 'early' : 'late');
+                return confirmed;
+            }
+            if (input.includes('File first.js')) {
+                primary.push('early');
+                if (offline) throw new Error('timeout');
+                return { findings: [{ ...hit, file: 'first.js', line: 1, trigger: '', description: 'new warning' }] };
+            }
+            primary.push('late');
+            return { findings: [hit] };
+        },
+    });
+    const first = await run({});
+    assert.equal(first.data.verdict, 'CHANGES_REQUESTED');
+    assert.equal(first.data.coverage.failedWindows, 1);
+    assert.match(first.data.summary, /--resume/);
+    const key = 'verification:v1:Acme/Platform#13';
+    const saved = () => stateDb.queryOne('SELECT payload_json FROM http_etags WHERE cache_key = ?', [key]);
+    assert.deepEqual(JSON.parse(saved().payload_json).windows.map(Boolean), [false, true]);
+    assert.equal((await run({})).data.skipped, true);
+    offline = false;
+    const second = await run({ resume: true });
+    assert.equal(second.data.verdict, 'CHANGES_REQUESTED');
+    assert.equal(second.data.coverage.failedWindows, 0);
+    assert.equal(second.data.coverage.reusedWindows, 1);
+    assert.equal(second.data.coverage.reusedChecks, 1);
+    assert.deepEqual(primary, ['early', 'early', 'late', 'early']);
+    assert.deepEqual(checks, ['late']);
+    assert.deepEqual(second.data.findings.map(f => f.severity), ['ADVISORY', 'WARNING']);
+    assert.deepEqual(calls.statuses, ['pending', 'failure', 'pending', 'failure']);
+    assert.ok(!saved());
+    await assert.rejects(run({ resume: true }), /checkpoint|no incomplete/i);
+    assert.equal(calls.events.length, 2);
+});
+
+test('a blocking verdict retains pending checks across a dry resume and a stale input', async t => {
+    const { fixture, calls } = verificationFixture(t, 7);
+    fixture.decide = trigger => trigger === 'input-0' ? confirmed : { verdict: 'dismissed', reason: 'Handled' };
+    const first = await fixture.run();
+    assert.equal(first.data.verdict, 'CHANGES_REQUESTED');
+    assert.match(first.data.summary, /--resume/);
+    fixture.governance += '!';
+    await assert.rejects(fixture.run({ resume: true }), /checkpoint/i);
+    fixture.governance = 'Reviewer policy';
+    const dry = await fixture.run({ resume: true, dryRun: true });
+    assert.equal(dry.data.coverage.reusedChecks, 6);
+    assert.deepEqual(calls.events, ['REQUEST_CHANGES']);
+    const final = await fixture.run({ resume: true });
+    assert.equal(final.data.verdict, 'CHANGES_REQUESTED');
+    assert.equal(final.data.findings[0].description, confirmed.failurePath);
+    assert.equal(final.data.coverage.reusedChecks, 6);
+    assert.deepEqual(calls.triggers.slice(6), ['input-6', 'input-6']);
+    assert.doesNotMatch(final.data.summary, /--resume/);
+    await assert.rejects(fixture.run({ resume: true }), /checkpoint|no incomplete/i);
+});
+
+test('a failed primary window alone is recoverable and cannot initially approve', async t => {
+    const { fixture } = verificationFixture(t);
+    const first = await fixture.run({ chatJsonFn: async () => { throw new Error('timeout'); } });
+    assert.equal(first.data.verdict, 'INCOMPLETE');
+    assert.match(first.data.summary, /--resume/);
+    const recovered = await fixture.run({ resume: true, chatJsonFn: async () => ({ findings: [] }) });
+    assert.equal(recovered.data.verdict, 'APPROVED');
+    assert.equal(recovered.data.coverage.reusedWindows, 0);
+});
+
+test('stock redistribution needs both arms and the first-piece bound before refuting an overrun', async () => {
+    const source = [
+        'const MIN_STOCK_TO_LAP_RATIO = 2.5;',
+        'const stockForLap = (lapM: number): number => Math.max(stockLenM, lapM * MIN_STOCK_TO_LAP_RATIO);',
+        'const footingStockM = stockForLap(lapM);',
+        'const usableAdvanceM = Math.max(1.0, footingStockM - lapM);',
+        'const staggerShiftM = lineIdx % 2 === 1 ? Math.min(usableAdvanceM * 0.45, Math.max(lapM * 1.5, 1.2)) : 0;',
+        'let cursorStartM = runStartM;',
+        'let pieceIdx = 0;',
+        'let firstPieceTargetLen = footingStockM - staggerShiftM;',
+        'if (firstPieceTargetLen < lapM * 2) { firstPieceTargetLen = footingStockM; }',
+        'while (cursorStartM < runEndM - 1e-4) {',
+        '  const maxPieceLen = pieceIdx === 0 ? firstPieceTargetLen : footingStockM;',
+        '  let cursorEndM = Math.min(runEndM, cursorStartM + maxPieceLen);',
+        '  if (runEndM - cursorEndM > 1e-4 && runEndM - cursorEndM < lapM * 1.25) {',
+        '    cursorEndM = Math.max(',
+        '      cursorStartM + lapM * 1.5,',
+        '      (cursorStartM + runEndM + lapM) * 0.5,',
+        '    );',
+        '    cursorEndM = Math.min(runEndM, cursorEndM);',
+        '  }',
+        '  cursorStartM = cursorEndM - lapM;',
+        '}',
+    ].join('\n');
+    const file = 'src/splice.ts';
+    async function check(text, failurePath = 'The redistributed piece can be longer than footingStockM.') {
+        const line = text.split('\n').findIndex(row => row.includes('cursorEndM = Math.max(')) + 1;
+        return evaluate(null, {
+            diffText: patch(file, text), readSource: async () => text,
+            chatJsonFn: async system => system.startsWith('Independently')
+                ? { ...confirmed, file, line, quote: 'cursorEndM = Math.max(', failurePath }
+                : { findings: [{ ...hit, file, line, description: failurePath }] },
+        });
+    }
+    const safe = await check(source);
+    assert.equal(safe.verdict, 'COMMENT');
+    assert.equal(safe.findings[0].severity, 'ADVISORY');
+    assert.match(safe.findings[0].reason, /2\.25/);
+    for (const [from, to] of [
+        ['2.5;', '2.1;'], ['1.25)', '1.75)'], ['1.5,\n', '2.6,\n'],
+        [' * 0.5,', ' * 0.75,'], [' - staggerShiftM', ' + staggerShiftM'],
+        ['usableAdvanceM * 0.45', 'usableAdvanceM * -0.45'],
+        ['stockForLap(lapM)', 'stockLenM'], ['Math.max(stockLenM', 'Math.min(stockLenM'],
+        ['cursorStartM + maxPieceLen', 'cursorStartM + maxPieceLen + lapM'],
+        ['cursorStartM = cursorEndM', 'firstPieceTargetLen *= 2; cursorStartM = cursorEndM'],
+    ]) {
+        const altered = source.replace(from, to);
+        assert.notEqual(altered, source);
+        assert.equal((await check(altered)).verdict, 'CHANGES_REQUESTED', to);
+    }
+    assert.equal((await check(source, 'The computed stock can exceed nominal stockBarLengthFt.')).verdict, 'CHANGES_REQUESTED');
+});
+
 test('resume completes 11 checks in batches of six and five, reusing only completed work', async t => {
     const { fixture, calls } = verificationFixture(t);
     const first = await fixture.run();
