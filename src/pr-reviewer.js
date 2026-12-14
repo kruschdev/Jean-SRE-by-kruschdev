@@ -540,11 +540,58 @@ function retryableReviewError(error) {
         .test(error?.name + ' ' + error?.message);
 }
 
+function reviewDigest(value) {
+    return crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+// Use a separate cache namespace from GitHub list responses. The local ETag
+// binds the checkpoint to both its contents and the exact inputs to this review.
+function verificationCache(stateDb, key, inputs, resume) {
+    const fingerprint = reviewDigest(inputs);
+    const tag = payload => reviewDigest([fingerprint, payload]);
+    let progress = { windows: [], checks: {} };
+    if (resume) {
+        const row = stateDb.queryOne('SELECT etag, payload_json FROM http_etags WHERE cache_key = ?', [key]);
+        if (!row || row.etag !== tag(row.payload_json)) {
+            throw new Error('Missing or stale verification checkpoint. Start a fresh review with --force.');
+        }
+        progress = JSON.parse(row.payload_json);
+    }
+    return {
+        progress,
+        save(audit) {
+            if (audit.verdict !== 'INCOMPLETE' || audit.coverage.failedWindows) {
+                stateDb.run('DELETE FROM http_etags WHERE cache_key = ?', [key]);
+                return;
+            }
+            const payload = JSON.stringify(progress);
+            stateDb.run('INSERT OR REPLACE INTO http_etags (cache_key, etag, payload_json, updated_at) VALUES (?, ?, ?, ?)',
+                [key, tag(payload), payload, Date.now()]);
+        },
+    };
+}
+
+function reviewSettings() {
+    return {
+        maxWindows: envInt('JEAN_PR_MAX_WINDOWS', 8),
+        secondChairUrl: envOr('LLAMA_SECOND_CHAIR_URL', envOr('OLLAMA_AUDITOR_URL', 'http://127.0.0.1:18080')),
+        firstChairUrl: envOr('LLAMA_FIRST_CHAIR_URL', 'http://127.0.0.1:18080'),
+        primaryModel: envOr('JEAN_PR_PRIMARY_MODEL', DEFAULT_PRIMARY_MODEL),
+        refereeModel: envOr('JEAN_PR_REFEREE_MODEL', DEFAULT_REFEREE_MODEL),
+    };
+}
+
 /**
  * Run unconditional static guards, then verify model warnings individually
  * against the changed line and source read from the reviewed commit.
  */
-export async function auditPullRequestWithChairs({
+export async function auditPullRequestWithChairs(options) {
+    return runChairAudit(options);
+}
+
+// Checkpoints are an internal input. Only the GitHub review path can supply them
+// after checking the saved verdict, revision and review settings.
+async function runChairAudit({
     pr,
     diffText,
     governanceText = '',
@@ -552,12 +599,11 @@ export async function auditPullRequestWithChairs({
     protectedPatterns = resolveProtectedPatterns(),
     chatJsonFn = chatJson,
     readSource = async () => null,
-    maxWindows = envInt('JEAN_PR_MAX_WINDOWS', 8),
-    secondChairUrl = envOr('LLAMA_SECOND_CHAIR_URL', envOr('OLLAMA_AUDITOR_URL', 'http://127.0.0.1:18080')),
-    firstChairUrl = envOr('LLAMA_FIRST_CHAIR_URL', 'http://127.0.0.1:18080'),
-    primaryModel = envOr('JEAN_PR_PRIMARY_MODEL', DEFAULT_PRIMARY_MODEL),
-    refereeModel = envOr('JEAN_PR_REFEREE_MODEL', DEFAULT_REFEREE_MODEL),
-}) {
+    ...options
+}, progress) {
+    const { maxWindows, secondChairUrl, firstChairUrl, primaryModel, refereeModel } = {
+        ...reviewSettings(), ...options,
+    };
     const fullDiff = String(diffText || '');
     const findings = runDeterministicDiffGuards(fullDiff, { isPrivateRepo, protectedPatterns });
     // A deterministic violation stands on its own, even if inference is offline.
@@ -590,11 +636,11 @@ export async function auditPullRequestWithChairs({
         }
     }
 
-    for (const batch of plan.windows) {
+    for (const [index, batch] of plan.windows.entries()) {
         models.add(primaryModel);
         let response;
         try {
-            response = await ask(PRIMARY_PROMPT, [
+            response = progress?.windows[index] ?? await ask(PRIMARY_PROMPT, [
                 'PR #' + pr.number + ' ' + pr.title,
                 sliceUtf16Safe(pr.body, 2500), governance, batch.text,
             ].join('\n\n'), {
@@ -615,6 +661,7 @@ export async function auditPullRequestWithChairs({
         if (typeof response.summary === 'string') summaries.push(response.summary.trim());
         const normalized = normalizeFindingList(response.findings);
         if (normalized.length !== response.findings.length) throw new Error('Invalid primary finding');
+        if (progress) progress.windows[index] = { findings: normalized };
         for (const finding of normalized) {
             if (finding.severity === 'NIT') {
                 findings.push(finding);
@@ -634,14 +681,25 @@ export async function auditPullRequestWithChairs({
 
     let checked = 0;
     let attempts = 0;
-    for (const { finding, addition } of candidates) {
+    let reusedChecks = 0;
+    for (const [index, { finding, addition }] of candidates.entries()) {
         const advise = reason => findings.push({ ...finding, severity: 'ADVISORY', reason });
         if (!addition || !finding.trigger) {
             advise('Missing a changed line or concrete trigger');
             continue;
         }
+        // The ordered candidate list is rebuilt from the same normalized windows
+        // and diff. A missing result (including a timeout) still needs evidence.
+        const checkKey = progress && reviewDigest([index, finding, addition]);
+        const previous = progress?.checks[checkKey];
+        if (previous?.dismissed === true || previous?.advisory) {
+            reusedChecks++;
+            models.add(refereeModel);
+            if (previous.advisory) advise(previous.advisory);
+            continue;
+        }
         if (!refereeModel || attempts >= 6) {
-            incomplete.add('Verification unavailable or budget exhausted');
+            incomplete.add(refereeModel ? 'Verification budget exhausted' : 'Verification unavailable');
             advise('Not verified');
             continue;
         }
@@ -661,8 +719,12 @@ export async function auditPullRequestWithChairs({
             if (typeof decision?.reason !== 'string' || !decision.reason.trim()) {
                 throw new Error('Missing referee explanation');
             }
-            if (decision.verdict === 'dismissed') continue;
+            if (decision.verdict === 'dismissed') {
+                if (progress) progress.checks[checkKey] = { dismissed: true };
+                continue;
+            }
             if (decision.verdict === 'uncertain') {
+                if (progress) progress.checks[checkKey] = { advisory: decision.reason };
                 advise(decision.reason);
                 continue;
             }
@@ -670,7 +732,9 @@ export async function auditPullRequestWithChairs({
             if (decision.file !== finding.file || decision.line !== finding.line ||
                 decision.quote?.trim() !== addition.trim() || !decision.counterevidence?.trim() ||
                 !decision.failurePath?.trim()) {
-                advise('Referee did not substantiate this changed line and failure path');
+                const reason = 'Referee did not substantiate this changed line and failure path';
+                if (progress) progress.checks[checkKey] = { advisory: reason };
+                advise(reason);
                 continue;
             }
             findings.push({ ...finding, description: decision.failurePath.trim(), reason: decision.counterevidence.trim() });
@@ -690,6 +754,7 @@ export async function auditPullRequestWithChairs({
         : (partial || advisory) ? 'COMMENT' : 'APPROVED';
     const coverage = {
         windows: plan.windows.length,
+        reusedChecks,
         omitted: plan.omitted,
         skipped: [...skipped],
         failedWindows,
@@ -703,8 +768,9 @@ export async function auditPullRequestWithChairs({
         statusState: blocking ? 'failure' : incomplete.size ? 'error' : 'success',
         modelChain: [...models].join(' -> ') || 'static guards',
         // Do not echo a primary summary that may repeat a dismissed allegation.
-        summary: incomplete.size ? [...incomplete].join('. ') + '. Retry with --force.'
-            : candidates.length ? checked + ' of ' + candidates.length + ' candidate findings sent for verification.'
+        summary: incomplete.size ? [...incomplete].join('. ') +
+            (progress && !failedWindows && !blocking ? '. Continue with --resume.' : '. Retry with --force.')
+            : candidates.length ? (checked + reusedChecks) + ' of ' + candidates.length + ' candidate findings sent for verification.'
             : sliceUtf16Safe(summaries.filter(Boolean).join(' '), 1200) || 'No blocking findings in the reviewed changes.',
     };
 }
@@ -755,6 +821,7 @@ export function formatReviewMarkdown({ audit, headSha }) {
         lines.push('', 'Static checks covered the full diff. Model review included ' + reviewedFiles +
             '/' + files + ' files in ' + (windows - failedWindows) + ' completed window(s).');
         if (Number.isInteger(fullyReviewedFiles)) lines.push(fullyReviewedFiles + ' files were covered in full.');
+        if (audit.coverage.reusedChecks) lines.push('Reused ' + audit.coverage.reusedChecks + ' completed verification(s).');
         if (retries) lines.push('Retried ' + retries + ' model request(s).');
         if (omitted || failedWindows) {
             lines.push('**Partial coverage.**');
@@ -844,6 +911,7 @@ export async function reviewPullRequest({
     stateDb,
     authProvider,
     force = false,
+    resume = false,
     dryRun = false,
     protectedPatterns = resolveProtectedPatterns(),
     fetchImpl: request = safeFetch,
@@ -878,12 +946,14 @@ export async function reviewPullRequest({
         throw new Error(`PR ${fullName}#${prNum} missing head.sha`);
     }
 
+    if (resume && (force || !stateDb)) throw new Error('Resume requires saved state and excludes --force.');
     if (!force && stateDb) {
         const existing = stateDb.queryOne(
             'SELECT verdict, review_id FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?',
             [fullName, prNum, headSha]
         );
-        if (existing) {
+        if (resume && existing?.verdict !== 'INCOMPLETE') throw new Error('No incomplete review for this PR head.');
+        if (existing && !resume) {
             return okEnvelope('jean.pr_review', `Skipped already-reviewed ${fullName}#${prNum} @ ${headSha.slice(0, 7)}`, {
                 skipped: true,
                 repo: fullName,
@@ -895,7 +965,9 @@ export async function reviewPullRequest({
         }
     }
 
-    if (!dryRun) {
+    let started = false;
+    async function pending() {
+        if (dryRun) return;
         await postCommitStatus({
             owner,
             repo,
@@ -906,7 +978,9 @@ export async function reviewPullRequest({
             token: auth.token,
             fetchImpl,
         });
+        started = true;
     }
+    if (!resume) await pending();
 
     try {
         const diffRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}`, {
@@ -929,7 +1003,15 @@ export async function reviewPullRequest({
         });
 
         const isPrivateRepo = Boolean(pr.base?.repo?.private ?? true);
-        const audit = await auditPullRequestWithChairs({
+        const settings = reviewSettings();
+        const cache = stateDb && (resume || !dryRun) && verificationCache(
+            stateDb, `verification:v1:${fullName}#${prNum}`,
+            [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText, governanceText,
+                isPrivateRepo, protectedPatterns, settings, PRIMARY_PROMPT, REFEREE_PROMPT], resume
+        );
+        if (resume) await pending();
+        const audit = await runChairAudit({
+            ...settings,
             pr,
             diffText,
             governanceText,
@@ -950,7 +1032,7 @@ export async function reviewPullRequest({
             },
             protectedPatterns,
             chatJsonFn,
-        });
+        }, cache?.progress);
 
         const body = formatReviewMarkdown({ audit, headSha });
         const isSelfAuthorInTokenMode =
@@ -1022,24 +1104,27 @@ export async function reviewPullRequest({
             });
 
             if (stateDb) {
-                stateDb.run(
-                    `INSERT OR REPLACE INTO pr_reviews
-                     (repo, pr_number, head_sha, verdict, status_state, findings_count, review_id, auth_mode, model_chain, summary, reviewed_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                    [
-                        fullName,
-                        prNum,
-                        headSha,
-                        audit.verdict,
-                        audit.statusState,
-                        audit.findings.length,
-                        reviewId,
-                        auth.mode,
-                        audit.modelChain,
-                        audit.summary,
-                        Date.now(),
-                    ]
-                );
+                stateDb.transaction(() => {
+                    cache.save(audit);
+                    stateDb.run(
+                        `INSERT OR REPLACE INTO pr_reviews
+                         (repo, pr_number, head_sha, verdict, status_state, findings_count, review_id, auth_mode, model_chain, summary, reviewed_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                        [
+                            fullName,
+                            prNum,
+                            headSha,
+                            audit.verdict,
+                            audit.statusState,
+                            audit.findings.length,
+                            reviewId,
+                            auth.mode,
+                            audit.modelChain,
+                            audit.summary,
+                            Date.now(),
+                        ]
+                    );
+                });
             }
         }
 
@@ -1061,7 +1146,7 @@ export async function reviewPullRequest({
             summary: audit.summary,
         });
     } catch (err) {
-        if (!dryRun) {
+        if (started) {
             await postCommitStatus({
                 owner,
                 repo,
@@ -1345,6 +1430,7 @@ export function parseReviewerCliArgs(argv = process.argv.slice(2)) {
             repo: { type: 'string' },
             pr: { type: 'string' },
             force: { type: 'boolean', default: false },
+            resume: { type: 'boolean', default: false },
             'dry-run': { type: 'boolean', default: false },
             'setup-app': { type: 'boolean', default: false },
             org: { type: 'string' },
@@ -1353,6 +1439,10 @@ export function parseReviewerCliArgs(argv = process.argv.slice(2)) {
         },
         strict: true,
     });
+    if (values.resume && (!values.pr || !values.repo || values.repo.includes(',') || values.force ||
+        values.daemon || values.sweep || values['setup-app'])) {
+        throw new Error('--resume requires one --repo and --pr and cannot be combined with --force or a sweep.');
+    }
     return values;
 }
 
@@ -1389,6 +1479,7 @@ async function runCli() {
             const out = await reviewPullRequest({
                 repoSlug: repos[0],
                 prNumber: values.pr,
+                resume: values.resume,
                 stateDb,
                 authProvider,
                 force,

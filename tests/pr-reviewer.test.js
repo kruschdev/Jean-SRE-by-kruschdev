@@ -824,3 +824,113 @@ test('a workflow installer seen by both passes uses the primary trigger and one 
     assert.equal(result.findings[0].severity, 'CRITICAL');
     assert.equal(result.statusState, 'failure');
 });
+
+function verificationFixture(t, count = 11) {
+    const stateDb = openReviewStateDb(':memory:');
+    t.after(() => stateDb.close());
+    const calls = { primary: 0, triggers: [], events: [], statuses: [] };
+    const warnings = Array.from({ length: count }, (_, i) => ({ ...hit, trigger: 'input-' + i }));
+    const fixture = {
+        pr: structuredClone(reviewPr), diff: patch(wall, original), governance: 'Reviewer policy',
+        decide: () => ({ verdict: 'dismissed', reason: 'Handled by caller' }),
+        run: options => reviewPullRequest({
+            repoSlug: 'Acme/Platform', prNumber: 13, stateDb,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'app' }) },
+            fetchImpl: async (url, init) => {
+                if (url.endsWith('/pulls/13')) {
+                    return jsonResponse(200, init.headers.Accept.includes('diff') ? fixture.diff : fixture.pr);
+                }
+                if (url.includes('/contents/' + wall)) return jsonResponse(200, original);
+                if (url.includes('/contents/SECURITY.md')) return jsonResponse(200, fixture.governance);
+                if (url.includes('/contents/')) return jsonResponse(404, '');
+                if (url.includes('/statuses/')) calls.statuses.push(JSON.parse(init.body).state);
+                else if (url.endsWith('/reviews')) calls.events.push(JSON.parse(init.body).event);
+                else assert.fail('Unexpected URL ' + url);
+                return jsonResponse(201, { id: 42 });
+            },
+            chatJsonFn: async (system, input) => {
+                if (!system.startsWith('Independently')) {
+                    calls.primary++;
+                    return { findings: warnings };
+                }
+                const trigger = input.match(/input-\d+/)[0];
+                calls.triggers.push(trigger);
+                return fixture.decide(trigger);
+            },
+            ...options,
+        }),
+    };
+    return { fixture, stateDb, calls };
+}
+
+test('resume completes 11 checks in batches of six and five, reusing only completed work', async t => {
+    const { fixture, calls } = verificationFixture(t);
+    const first = await fixture.run();
+    assert.equal(first.data.verdict, 'INCOMPLETE');
+    assert.equal(first.data.findings.length, 5);
+    assert.equal(calls.triggers.length, 6);
+    assert.match(first.data.summary, /--resume/);
+    assert.equal((await fixture.run()).data.skipped, true);
+    const second = await fixture.run({ resume: true });
+    assert.equal(second.data.verdict, 'APPROVED');
+    assert.equal(second.data.coverage.reusedChecks, 6);
+    assert.equal(calls.primary, 1);
+    assert.deepEqual(calls.triggers, Array.from({ length: 11 }, (_, i) => 'input-' + i));
+    assert.deepEqual(calls.events, ['COMMENT', 'APPROVE']);
+    assert.deepEqual(calls.statuses, ['pending', 'error', 'pending', 'success']);
+    await assert.rejects(fixture.run({ resume: true }), /no incomplete/i);
+});
+
+test('resume carries advisories, retries missing decisions and preserves a later blocker', async t => {
+    const { fixture, calls } = verificationFixture(t, 7);
+    fixture.decide = trigger => {
+        if (trigger === 'input-0') throw new Error('unavailable');
+        if (trigger === 'input-1') return { verdict: 'uncertain', reason: 'Unknown guard' };
+        return { verdict: 'dismissed', reason: 'Guard found' };
+    };
+    assert.equal((await fixture.run()).data.verdict, 'INCOMPLETE');
+    fixture.decide = trigger => trigger === 'input-6' ? confirmed : { verdict: 'dismissed', reason: 'Guard found' };
+    const result = await fixture.run({ resume: true });
+    assert.equal(result.data.verdict, 'CHANGES_REQUESTED');
+    assert.deepEqual(result.data.findings.map(f => f.severity), ['ADVISORY', 'WARNING']);
+    assert.deepEqual(calls.triggers.slice(6), ['input-0', 'input-6']);
+    assert.equal(calls.events.at(-1), 'REQUEST_CHANGES');
+});
+
+test('dry-run leaves the checkpoint intact, multiple resumes progress, and force starts over', async t => {
+    const { fixture, calls } = verificationFixture(t, 13);
+    await fixture.run();
+    const dry = await fixture.run({ resume: true, dryRun: true });
+    assert.equal(dry.data.findings.length, 1);
+    assert.deepEqual(calls.events, ['COMMENT']);
+    assert.equal((await fixture.run({ resume: true })).data.findings.length, 1);
+    assert.equal((await fixture.run({ resume: true })).data.verdict, 'APPROVED');
+    assert.equal(calls.primary, 1);
+    const fresh = await fixture.run({ force: true });
+    assert.equal(fresh.data.findings.length, 7);
+    assert.equal(calls.primary, 2);
+});
+
+test('resume rejects stale inputs and corrupted checkpoint data before posting anything', async t => {
+    const { fixture, stateDb, calls } = verificationFixture(t);
+    await fixture.run();
+    for (const [object, key] of [[fixture, 'diff'], [fixture, 'governance'], [fixture.pr, 'title'],
+        [fixture.pr.head, 'sha'], [fixture.pr.base, 'sha']]) {
+        const before = object[key];
+        object[key] += 'changed';
+        await assert.rejects(fixture.run({ resume: true }), /checkpoint|no incomplete/i);
+        object[key] = before;
+    }
+    stateDb.run("UPDATE http_etags SET payload_json = '{}'");
+    await assert.rejects(fixture.run({ resume: true }), /checkpoint/i);
+    assert.deepEqual(calls.statuses, ['pending', 'error']);
+    assert.equal(calls.primary, 1);
+});
+
+test('resume is explicit and restricted to one PR', () => {
+    const args = ['--repo', 'Acme/Platform', '--pr', '13', '--resume'];
+    assert.equal(parseReviewerCliArgs(args).resume, true);
+    assert.throws(() => parseReviewerCliArgs([...args, '--force']));
+    assert.throws(() => parseReviewerCliArgs(['--resume']));
+    assert.throws(() => parseReviewerCliArgs([...args, '--sweep']));
+});

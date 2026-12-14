@@ -8,11 +8,19 @@ Jean retries a timed-out, empty or length-limited model response once. The retry
 
 The full diff also supplies candidate findings for simple added curl-to-shell pipelines in shell scripts and GitHub workflows. These go through the same source and referee checks even if they fall outside the primary review budget. A pattern match alone cannot block the PR.
 
-For up to six potential blockers, Jean checks that the cited addition matches the PR head and asks a second reviewer to look for guards, callers, and counterexamples. It follows relative imports with explicit file extensions where possible. A model finding must have a concrete trigger, an exact quote and a confirmed failure path to block a PR. This check cannot prove runtime behavior.
+For up to six potential blockers per run, Jean checks that the cited addition matches the PR head and asks a second reviewer to look for guards, callers, and counterexamples. It follows relative imports with explicit file extensions where possible. A model finding must have a concrete trigger, an exact quote and a confirmed failure path to block a PR. This check cannot prove runtime behavior.
 
 - **Changes requested** means a static policy failed or a reviewer confirmed a defect with matching evidence.
 - **Comment** means no blocker was verified, but coverage was partial or advice remains unverified. Jean withholds automatic approval.
-- **Incomplete** means source retrieval or verification could not finish. Jean reports an error and withholds approval. Check the cause before retrying with `--force`.
+- **Incomplete** means source retrieval or verification could not finish. Jean reports an error and withholds approval. Use the retry option in the review summary.
+
+## Resume an incomplete review
+
+When the primary review finishes but verification runs out of time or checks, Jean saves progress in its local SQLite cache. Run `npm run pr-review -- --repo OWNER/REPO --pr NUMBER --resume --dry-run` to preview the next batch. Omit `--dry-run` to publish the result and save progress. Each run attempts up to six outstanding checks. A dry run leaves the saved checkpoint unchanged.
+
+Jean checks the PR head, base, diff, title, description, repository rules and model settings before posting. It repeats static checks, reuses the primary findings and completed decisions, and fetches source for outstanding checks. Earlier advisories remain visible. An incomplete review still withholds approval. The daemon skips recorded revisions, so only an explicit resume continues them.
+
+Use `--force` for a fresh review if the checkpoint is missing or stale, if a primary window failed, or if the review predates checkpoint support. A fresh review can replace a checkpoint. The cache keeps one checkpoint per PR and clears it when the review finishes. Treat the database as private because findings may include excerpts from the repository.
 
 ## Before enabling the reviewer
 
