@@ -50,6 +50,7 @@ const SYSTEM_ONE_MODEL_RE = /^(?:vllm-d3|clef|decision-2|openjev|gliclass)/i;
 const DEFAULT_PROTECTED_PATTERNS = Object.freeze(['**/SHA256SUMS']);
 const MAX_GOVERNANCE_CHARS = 10_000;
 const MAX_PULL_PAGES = 5;
+const MAX_PULL_FILES_PAGES = 30;
 
 function base64UrlEncode(input) {
     const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
@@ -716,6 +717,8 @@ export async function auditPullRequestWithChairs(options) {
 async function runChairAudit({
     pr,
     diffText,
+    omittedPatchEntries = [],
+    unlistedFilesCount = 0,
     governanceText = '',
     isPrivateRepo = Boolean(pr?.base?.repo?.private ?? true),
     protectedPatterns = resolveProtectedPatterns(),
@@ -729,23 +732,88 @@ async function runChairAudit({
     };
     const fullDiff = String(diffText || '');
     const findings = runDeterministicDiffGuards(fullDiff, { isPrivateRepo, protectedPatterns });
+    if (omittedPatchEntries.length > 0) {
+        const compiledProtected = protectedPatterns.map(globToRegExp);
+        const existingProtected = new Set(
+            findings.filter((f) => f.rule === 'SEALED-BASELINE-IMMUTABILITY').map((f) => f.file)
+        );
+        for (const entry of omittedPatchEntries) {
+            for (const candidatePath of [entry.previousFilename, entry.filename]) {
+                if (
+                    candidatePath &&
+                    !existingProtected.has(candidatePath) &&
+                    matchesProtectedPath(candidatePath, compiledProtected)
+                ) {
+                    existingProtected.add(candidatePath);
+                    findings.push({
+                        severity: 'CRITICAL',
+                        file: candidatePath,
+                        rule: 'SEALED-BASELINE-IMMUTABILITY',
+                        description: `Modified, renamed, or deleted protected baseline file (${candidatePath}).`,
+                    });
+                }
+            }
+        }
+    }
+    const incomplete = new Set();
+    if (isPrivateRepo && omittedPatchEntries.length > 0 && findings.length === 0) {
+        for (const entry of omittedPatchEntries) {
+            if (entry.status === 'removed' || !String(entry.filename || '').endsWith('package.json')) continue;
+            const rawManifest = await readSource(entry.filename);
+            if (typeof rawManifest !== 'string' || !rawManifest.trim()) {
+                incomplete.add('Manifest verification unavailable for omitted diff');
+                continue;
+            }
+            let parsedManifest = null;
+            try {
+                parsedManifest = JSON.parse(rawManifest);
+            } catch {
+                incomplete.add('Manifest verification unavailable for omitted diff');
+                continue;
+            }
+            if (parsedManifest?.private !== true) {
+                findings.push({
+                    severity: 'CRITICAL',
+                    file: entry.filename,
+                    rule: 'MANIFEST-PRIVATE-GUARD',
+                    description: 'package.json removes or disables "private": true in a private repository.',
+                });
+            }
+            if (parsedManifest?.license !== 'UNLICENSED') {
+                findings.push({
+                    severity: 'CRITICAL',
+                    file: entry.filename,
+                    rule: 'MANIFEST-LICENSE-GUARD',
+                    description: 'package.json removes or modifies "license": "UNLICENSED" in a private repository.',
+                });
+            }
+        }
+    }
     // A deterministic violation stands on its own, even if inference is offline.
     if (findings.length) {
         return { verdict: 'CHANGES_REQUESTED', statusState: 'failure', findings, modelChain: 'static guards',
             diffTruncated: false, summary: 'Full-diff policy checks failed. Model review skipped.' };
     }
 
+    if (unlistedFilesCount > 0) {
+        incomplete.add('Pull request exceeds 3,000-file listing limit');
+    }
+
     const limit = Number.isInteger(maxWindows) ? Math.min(32, Math.max(1, maxWindows)) : 8;
-    const plan = planReview(fullDiff, unquoteGitDiffPath, limit);
+    const plan = fullDiff.trim()
+        ? planReview(fullDiff, unquoteGitDiffPath, limit)
+        : { windows: [], files: [], omitted: 0, skipped: [] };
     const evidenceFor = createEvidenceReader(plan, readSource);
     const governance = sliceUtf16Safe(governanceText, MAX_GOVERNANCE_CHARS);
     const models = new Set();
     const candidates = installerCandidates(plan);
     const installerLocations = new Map(candidates.map(({ finding }) => [finding.file + ':' + finding.line, finding]));
     const summaries = [];
-    const incomplete = new Set();
     const reviewed = new Set();
     const skipped = new Set(plan.skipped);
+    for (const entry of omittedPatchEntries) {
+        if (entry?.filename) skipped.add(entry.filename);
+    }
     let failedWindows = 0;
     let reusedWindows = 0;
     let retries = 0;
@@ -925,7 +993,9 @@ async function runChairAudit({
         }
     }
     const blocking = findings.some(isBlocker);
-    const partial = plan.omitted > 0 || failedWindows > 0;
+    const totalOmitted = plan.omitted + omittedPatchEntries.length + unlistedFilesCount;
+    const totalFiles = plan.files.length + omittedPatchEntries.length + unlistedFilesCount;
+    const partial = totalOmitted > 0 || failedWindows > 0;
     const advisory = findings.some(f => f.severity === 'ADVISORY');
     const verdict = blocking ? 'CHANGES_REQUESTED' : incomplete.size ? 'INCOMPLETE'
         : (partial || advisory) ? 'COMMENT' : 'APPROVED';
@@ -934,11 +1004,13 @@ async function runChairAudit({
         pendingWork: incomplete.size > 0,
         reusedWindows,
         reusedChecks,
-        omitted: plan.omitted,
+        omitted: totalOmitted,
+        omittedPatches: omittedPatchEntries.length,
+        unlistedFiles: unlistedFilesCount,
         skipped: [...skipped],
         failedWindows,
         retries,
-        files: plan.files.length,
+        files: totalFiles,
         reviewedFiles: reviewed.size,
         fullyReviewedFiles: plan.files.filter(entry => reviewed.has(entry.file) && !skipped.has(entry.file)).length,
     };
@@ -996,8 +1068,23 @@ export function formatReviewMarkdown({ audit, headSha }) {
     ];
 
     if (audit.coverage) {
-        const { reviewedFiles, fullyReviewedFiles, files, windows, omitted, failedWindows = 0, retries } = audit.coverage;
-        lines.push('', 'Static checks covered the full diff. Model review included ' + reviewedFiles +
+        const {
+            reviewedFiles,
+            fullyReviewedFiles,
+            files,
+            windows,
+            omitted,
+            omittedPatches = 0,
+            unlistedFiles = 0,
+            failedWindows = 0,
+            retries,
+        } = audit.coverage;
+        const staticNote = unlistedFiles > 0
+            ? 'GitHub truncated the pull request file list; static checks covered listed paths only.'
+            : omittedPatches > 0
+                ? `GitHub omitted ${omittedPatches} file patch(es) above the 20,000-line diff cap; static path checks covered all listed files.`
+                : 'Static checks covered the full diff.';
+        lines.push('', staticNote + ' Model review included ' + reviewedFiles +
             '/' + files + ' files in ' + (windows - failedWindows) + ' completed window(s).');
         if (Number.isInteger(fullyReviewedFiles)) lines.push(fullyReviewedFiles + ' files were covered in full.');
         if (audit.coverage.reusedWindows) lines.push('Reused ' + audit.coverage.reusedWindows + ' completed review window(s).');
@@ -1080,6 +1167,98 @@ export function parseNextLinkHeader(linkHeader) {
     return null;
 }
 
+function formatGitDiffToken(prefix, filePath) {
+    const raw = `${prefix}${filePath}`;
+    if (/[\s"\\\x00-\x1f]/.test(raw)) {
+        const escaped = raw
+            .replace(/\\/g, '\\\\')
+            .replace(/"/g, '\\"')
+            .replace(/\t/g, '\\t')
+            .replace(/\n/g, '\\n');
+        return `"${escaped}"`;
+    }
+    return raw;
+}
+
+/**
+ * Fallback diff synthesizer when GitHub returns HTTP 406 (>20,000 lines) on the `.diff` media type.
+ * Paginates `/pulls/{n}/files`, emits unified diff blocks for every entry that includes `.patch`,
+ * and records any patchless/unlisted entries so protected-path checks and partial-coverage downgrades stay fail-closed.
+ */
+async function fetchPullRequestFilesDiff({ owner, repo, prNum, changedFilesCount = 0, token, fetchImpl = safeFetch }) {
+    const entries = [];
+    let nextUrl = `${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}/files?per_page=100`;
+    let pageCount = 0;
+
+    while (nextUrl && pageCount < MAX_PULL_FILES_PAGES) {
+        const res = await fetchImpl(nextUrl, {
+            method: 'GET',
+            headers: buildGitHubHeaders(token),
+        });
+        if (!res.ok) {
+            const errText = await readTextWithTimeout(res, 5_000);
+            throw new Error(`Failed to fetch diff for ${owner}/${repo}#${prNum} (406; /files ${res.status}): ${errText}`);
+        }
+        const batch = await readJsonWithTimeout(res, 15_000);
+        if (!Array.isArray(batch)) {
+            throw new Error(`Failed to fetch diff for ${owner}/${repo}#${prNum} (406): GitHub returned a non-array /files response`);
+        }
+        entries.push(...batch);
+        nextUrl = parseNextLinkHeader(res.headers?.get?.('link'));
+        pageCount++;
+    }
+
+    if (entries.length === 0) {
+        throw new Error(`Failed to fetch diff for ${owner}/${repo}#${prNum} (406): GitHub returned 0 changed files`);
+    }
+
+    const diffBlocks = [];
+    const omittedPatchEntries = [];
+
+    for (const item of entries) {
+        const currPath = typeof item?.filename === 'string' ? item.filename : '';
+        if (!currPath) continue;
+        const prevPath = typeof item?.previous_filename === 'string' && item.previous_filename ? item.previous_filename : currPath;
+        const status = typeof item?.status === 'string' ? item.status : 'modified';
+
+        if (typeof item?.patch === 'string' && item.patch.length > 0) {
+            const headerLines = [`diff --git ${formatGitDiffToken('a/', prevPath)} ${formatGitDiffToken('b/', currPath)}`];
+            if (prevPath !== currPath) {
+                headerLines.push(`rename from ${formatGitDiffToken('', prevPath)}`);
+                headerLines.push(`rename to ${formatGitDiffToken('', currPath)}`);
+            }
+            headerLines.push(status === 'added' ? '--- /dev/null' : `--- ${formatGitDiffToken('a/', prevPath)}`);
+            headerLines.push(status === 'removed' ? '+++ /dev/null' : `+++ ${formatGitDiffToken('b/', currPath)}`);
+            const normalizedPatch = item.patch.endsWith('\n') ? item.patch : `${item.patch}\n`;
+            diffBlocks.push(`${headerLines.join('\n')}\n${normalizedPatch}`);
+        } else if (status === 'renamed' && prevPath !== currPath && Number(item?.changes) === 0 && Number(item?.additions) === 0 && Number(item?.deletions) === 0) {
+            diffBlocks.push([
+                `diff --git ${formatGitDiffToken('a/', prevPath)} ${formatGitDiffToken('b/', currPath)}`,
+                `rename from ${formatGitDiffToken('', prevPath)}`,
+                `rename to ${formatGitDiffToken('', currPath)}`,
+                `--- ${formatGitDiffToken('a/', prevPath)}`,
+                `+++ ${formatGitDiffToken('b/', currPath)}`,
+                '',
+            ].join('\n'));
+        } else {
+            omittedPatchEntries.push({
+                filename: currPath,
+                previousFilename: prevPath,
+                status,
+            });
+        }
+    }
+
+    const expectedTotal = Number.isInteger(changedFilesCount) && changedFilesCount > entries.length ? changedFilesCount : entries.length;
+    const unlistedFilesCount = Math.max(0, expectedTotal - entries.length) + (nextUrl ? 1 : 0);
+
+    return {
+        diffText: diffBlocks.join(''),
+        omittedPatchEntries,
+        unlistedFilesCount,
+    };
+}
+
 /**
  * Review a single PR end-to-end: set pending status, fetch diff + governance, audit on 2nd/1st Chair,
  * submit GitHub PR review (`APPROVE`/`REQUEST_CHANGES` or `COMMENT` on self-PRs / truncated diffs),
@@ -1132,6 +1311,16 @@ export async function reviewPullRequest({
         throw new Error(`PR ${fullName}#${prNum} missing head.sha`);
     }
 
+    if (!force && !resume && typeof pr.state === 'string' && pr.state.toLowerCase() !== 'open') {
+        return okEnvelope('jean.pr_review', `Skipped non-open ${fullName}#${prNum} (${pr.state})`, {
+            skipped: true,
+            repo: fullName,
+            prNumber: prNum,
+            headSha,
+            state: pr.state,
+        });
+    }
+
     if (resume && (force || !stateDb)) throw new Error('Resume requires saved state and excludes --force.');
     if (!force && stateDb) {
         const existing = stateDb.queryOne(
@@ -1176,12 +1365,32 @@ export async function reviewPullRequest({
             method: 'GET',
             headers: buildGitHubHeaders(auth.token, { Accept: 'application/vnd.github.v3.diff' }),
         });
-        if (!diffRes.ok) {
+        let diffText = '';
+        let omittedPatchEntries = [];
+        let unlistedFilesCount = 0;
+        if (diffRes.status === 406) {
+            await diffRes.body?.cancel?.().catch?.(() => {});
+            const fallback = await fetchPullRequestFilesDiff({
+                owner,
+                repo,
+                prNum,
+                changedFilesCount: Number(pr.changed_files) || 0,
+                token: auth.token,
+                fetchImpl,
+            });
+            diffText = fallback.diffText;
+            omittedPatchEntries = fallback.omittedPatchEntries;
+            unlistedFilesCount = fallback.unlistedFilesCount;
+            if (!diffText && omittedPatchEntries.length === 0) {
+                throw new Error('GitHub returned an empty pull request file list on HTTP 406 fallback');
+            }
+        } else if (!diffRes.ok) {
             throw new Error(`Failed to fetch diff for ${fullName}#${prNum} (${diffRes.status})`);
-        }
-        const diffText = await readTextWithTimeout(diffRes, 20_000);
-        if (!/^(?:diff --git |\+\+\+ )/m.test(diffText)) {
-            throw new Error('GitHub returned an empty or invalid pull request diff');
+        } else {
+            diffText = await readTextWithTimeout(diffRes, 20_000);
+            if (!/^(?:diff --git |\+\+\+ )/m.test(diffText)) {
+                throw new Error('GitHub returned an empty or invalid pull request diff');
+            }
         }
         const governanceText = await fetchRepoGovernanceText({
             owner,
@@ -1193,16 +1402,23 @@ export async function reviewPullRequest({
 
         const isPrivateRepo = Boolean(pr.base?.repo?.private ?? true);
         const settings = reviewSettings();
+        const cacheFingerprintInputs = omittedPatchEntries.length > 0 || unlistedFilesCount > 0
+            ? [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText,
+                omittedPatchEntries, unlistedFilesCount, governanceText,
+                isPrivateRepo, protectedPatterns, settings, PRIMARY_PROMPT, REFEREE_PROMPT]
+            : [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText, governanceText,
+                isPrivateRepo, protectedPatterns, settings, PRIMARY_PROMPT, REFEREE_PROMPT];
         const cache = stateDb && (resume || !dryRun) && verificationCache(
             stateDb, `verification:v1:${fullName}#${prNum}`,
-            [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText, governanceText,
-                isPrivateRepo, protectedPatterns, settings, PRIMARY_PROMPT, REFEREE_PROMPT], resume
+            cacheFingerprintInputs, resume
         );
         if (resume) await pending();
         const audit = await runChairAudit({
             ...settings,
             pr,
             diffText,
+            omittedPatchEntries,
+            unlistedFilesCount,
             governanceText,
             isPrivateRepo,
             readSource: async file => {

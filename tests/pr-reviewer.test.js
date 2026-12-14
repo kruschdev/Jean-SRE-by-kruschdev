@@ -1262,3 +1262,170 @@ test('resume caches confirmed System-1 findings (downgraded to NIT) without star
     assert.equal(second.data.findings.length, 7);
     assert.equal(calls.primary, 1);
 });
+
+test('HTTP 406 oversized diff falls back to paginated /files, withholds auto-approve on omitted patches, and records idempotency', async t => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-pr-406-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const stateDb = openReviewStateDb(path.join(tmpDir, 'state.sqlite'));
+    t.after(() => stateDb.close());
+
+    const statuses = [];
+    const reviewEvents = [];
+    let primaryCalls = 0;
+
+    const runReview = (extra = {}) =>
+        reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 16,
+            stateDb,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'app' }) },
+            fetchImpl: async (url, options = {}) => {
+                let response = jsonResponse(201, { id: 901, html_url: 'https://github.com/Acme/Platform/pull/16#review-901' });
+                if (url.endsWith('/pulls/16')) {
+                    response = options.headers?.Accept?.includes('diff')
+                        ? jsonResponse(406, { message: 'Sorry, the diff exceeded the maximum number of lines (20000)' })
+                        : jsonResponse(200, { ...reviewPr, number: 16, state: 'open', changed_files: 3 });
+                } else if (url.includes('/pulls/16/files?per_page=100') && !url.includes('page=2')) {
+                    response = new Response(
+                        JSON.stringify([
+                            {
+                                filename: 'src/openings.ts',
+                                status: 'added',
+                                additions: 2,
+                                deletions: 0,
+                                changes: 2,
+                                patch: '@@ -0,0 +1,2 @@\n+export const ok = true;\n+export const version = 4;',
+                            },
+                        ]),
+                        {
+                            status: 200,
+                            headers: {
+                                'content-type': 'application/json',
+                                link: '<https://api.github.com/repos/Acme/Platform/pulls/16/files?per_page=100&page=2>; rel="next"',
+                            },
+                        }
+                    );
+                } else if (url.includes('/pulls/16/files?per_page=100&page=2')) {
+                    response = jsonResponse(200, [
+                        {
+                            filename: 'packages/openings/lab.ts',
+                            status: 'added',
+                            additions: 0,
+                            deletions: 0,
+                            changes: 3200,
+                        },
+                        {
+                            filename: 'packages/openings/package.json',
+                            status: 'added',
+                            additions: 0,
+                            deletions: 0,
+                            changes: 0,
+                        },
+                    ]);
+                } else if (url.includes('/contents/packages/openings/package.json')) {
+                    response = new Response(JSON.stringify({ name: '@acme/openings', private: true, license: 'UNLICENSED' }), {
+                        status: 200,
+                        headers: { 'content-type': 'text/plain' },
+                    });
+                } else if (url.includes('/contents/')) {
+                    response = jsonResponse(404, { message: 'Not Found' });
+                } else if (url.includes('/statuses/')) {
+                    statuses.push(JSON.parse(options.body).state);
+                } else if (url.endsWith('/reviews')) {
+                    const parsed = JSON.parse(options.body);
+                    reviewEvents.push(parsed.event);
+                }
+                return { ok: true, data: { response } };
+            },
+            chatJsonFn: async () => {
+                primaryCalls++;
+                return { summary: 'Reviewed openings slice.', findings: [] };
+            },
+            ...extra,
+        });
+
+    const first = await runReview();
+    assert.equal(first.data.skipped, false);
+    assert.equal(first.data.verdict, 'COMMENT');
+    assert.equal(first.data.statusState, 'success');
+    assert.equal(first.data.diffTruncated, true);
+    assert.equal(first.data.coverage.files, 3);
+    assert.equal(first.data.coverage.reviewedFiles, 1);
+    assert.equal(first.data.coverage.omittedPatches, 2);
+    assert.deepEqual(first.data.coverage.skipped, ['packages/openings/lab.ts', 'packages/openings/package.json']);
+    assert.deepEqual(reviewEvents, ['COMMENT']);
+    assert.deepEqual(statuses, ['pending', 'success']);
+    assert.equal(primaryCalls, 1);
+
+    const second = await runReview();
+    assert.equal(second.data.skipped, true);
+    assert.equal(primaryCalls, 1);
+    assert.deepEqual(statuses, ['pending', 'success']);
+});
+
+test('HTTP 406 fallback blocks protected baseline files and invalid private manifests even when GitHub omits their patch', async () => {
+    for (const [omittedFile, headContent, expectedRule] of [
+        ['SHA256SUMS', null, 'SEALED-BASELINE-IMMUTABILITY'],
+        ['packages/openings/package.json', JSON.stringify({ name: '@acme/openings', private: false, license: 'MIT' }), 'MANIFEST-PRIVATE-GUARD'],
+    ]) {
+        const res = await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 16,
+            dryRun: true,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'app' }) },
+            fetchImpl: async (url, options = {}) => {
+                let response = jsonResponse(404, {});
+                if (url.endsWith('/pulls/16')) {
+                    response = options.headers?.Accept?.includes('diff')
+                        ? jsonResponse(406, { message: 'diff too large' })
+                        : jsonResponse(200, { ...reviewPr, number: 16, state: 'open', changed_files: 2 });
+                } else if (url.includes('/pulls/16/files')) {
+                    response = jsonResponse(200, [
+                        {
+                            filename: 'src/ok.ts',
+                            status: 'modified',
+                            patch: '@@ -1 +1 @@\n-export const a = 1;\n+export const a = 2;',
+                        },
+                        {
+                            filename: omittedFile,
+                            status: 'modified',
+                            changes: 0,
+                        },
+                    ]);
+                } else if (headContent && url.includes('/contents/')) {
+                    response = new Response(headContent, { status: 200 });
+                }
+                return { ok: true, data: { response } };
+            },
+            chatJsonFn: async () => ({ findings: [] }),
+        });
+        assert.equal(res.data.verdict, 'CHANGES_REQUESTED');
+        assert.equal(res.data.statusState, 'failure');
+        assert.ok(res.data.findings.some((f) => f.rule === expectedRule), `Expected ${expectedRule}`);
+    }
+});
+
+test('non-open pull requests are skipped before posting a pending status unless --force is set', async () => {
+    const statuses = [];
+    let inferred = false;
+    const closedResult = await reviewPullRequest({
+        repoSlug: 'Acme/Platform',
+        prNumber: 27,
+        authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'app' }) },
+        fetchImpl: async (url, options = {}) => {
+            if (url.includes('/statuses/')) statuses.push(JSON.parse(options.body).state);
+            if (url.endsWith('/pulls/27')) {
+                return { ok: true, data: { response: jsonResponse(200, { ...reviewPr, number: 27, state: 'closed' }) } };
+            }
+            return { ok: true, data: { response: jsonResponse(404, {}) } };
+        },
+        chatJsonFn: async () => {
+            inferred = true;
+            return { findings: [] };
+        },
+    });
+    assert.equal(closedResult.data.skipped, true);
+    assert.equal(closedResult.data.state, 'closed');
+    assert.equal(inferred, false);
+    assert.deepEqual(statuses, []);
+});
