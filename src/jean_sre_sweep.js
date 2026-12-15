@@ -10,6 +10,7 @@ import { stageScoutCandidateSpecs, auditRepoBrickLocks } from '@krusch/toolkit/b
 import { fileURLToPath, pathToFileURL } from 'url';
 import { dirname, join, extname, basename } from 'path';
 import os from 'os';
+import { reviewActive } from './review-priority.js';
 import { createSweepShadow } from './sweep-shadow.js';
 import { extractSymbolsAndImports } from './ast-chunker.js';
 
@@ -2138,11 +2139,12 @@ async function executeSafeIntentInline(parsedAction, projectPath = HOMELAB_ROOT)
  * Execute L2 read-only intents inline and record results in agent_execution_queue,
  * while gating L0/L1 intents into human_review.
  */
-async function dispatchIntents(intents, cycle, thinkerAnalysis, projectPath = HOMELAB_ROOT) {
+async function dispatchIntents(intents, cycle, thinkerAnalysis, projectPath = HOMELAB_ROOT, checkpoint) {
     const dispatched = [];
 
     try {
         for (const intent of intents) {
+            await checkpoint?.();
             const jobId = randomUUID();
             const threadId = randomUUID();
             const parsedAction = parseExecutableAction(intent.task, projectPath);
@@ -2217,6 +2219,7 @@ async function dispatchIntents(intents, cycle, thinkerAnalysis, projectPath = HO
             }
         }
     } catch (e) {
+        if (e === PRIORITY_INTERRUPT) throw e;
         console.error(`[Dispatch] Failed:`, e.message);
         dispatched.push({ job_id: 'failed', task: 'intent execution failed', error: e.message });
     }
@@ -3717,8 +3720,9 @@ function sanitizeRepetitiveReply(rawReply) {
     return cleaned.join('\n').trim();
 }
 
-async function sendToAgent(message, { maxRetries = 2, noTools = false } = {}) {
+async function sendToAgent(message, { maxRetries = 2, noTools = false, checkpoint } = {}) {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        await checkpoint?.();
         try {
             const cid = randomUUID();
             const controller = new AbortController();
@@ -3774,6 +3778,66 @@ async function sendToAgent(message, { maxRetries = 2, noTools = false } = {}) {
 // ─────────────────────────────────────────────────────────
 
 const shutdownController = new AbortController();
+
+async function readActiveEmergency() {
+    // ── Active Emergency Check ──
+    let activeEmergency = null;
+    try {
+        const listStr = await callTool('krusch-context-krusch-context-nugget-list', {
+            kinds: ['project'],
+            active_project: 'jean-sre',
+            format: 'json'
+        }, { retries: 1, timeout: 5000 });
+
+        if (listStr && !listStr.includes('[Failed')) {
+            const trimmed = String(listStr).trim();
+            if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+                const nuggets = JSON.parse(trimmed);
+                const arr = Array.isArray(nuggets) ? nuggets : (nuggets.nuggets || []);
+                const emergencyNugget = arr.find(n => n.key === 'active-emergency');
+                if (emergencyNugget) {
+                    activeEmergency = typeof emergencyNugget.value === 'string' ? JSON.parse(emergencyNugget.value) : emergencyNugget.value;
+                    console.log(`\n[Trigger] 🚨 ACTIVE EMERGENCY DETECTED:`, activeEmergency);
+                }
+            } else {
+                const m = trimmed.match(/active-emergency[^:\n]*:\s*(\{[^\n]+\})/i);
+                if (m?.[1]) {
+                    activeEmergency = JSON.parse(m[1]);
+                    console.log(`\n[Trigger] 🚨 ACTIVE EMERGENCY DETECTED:`, activeEmergency);
+                }
+            }
+        }
+    } catch (e) {
+        console.warn(`[Trigger] Failed to check for active emergencies:`, e.message);
+    }
+    return activeEmergency;
+}
+
+const PRIORITY_INTERRUPT = Symbol('review-priority-interrupt');
+
+/** Wait at a safe boundary. Return false to let the main loop handle shutdown or an emergency. */
+export async function waitForReview({
+    busy = () => reviewActive(dbPool),
+    urgent = readActiveEmergency,
+    sleep = interruptibleSleep,
+    signal = shutdownController.signal,
+    log = console.log
+} = {}) {
+    let paused = false;
+    while (!signal.aborted && await busy()) {
+        if (!paused) log('[Priority] GitHub review active. Pausing routine sweep.');
+        paused = true;
+        if (signal.aborted || await urgent()) return false;
+        await sleep(15_000);
+    }
+    if (paused && !signal.aborted && await urgent()) return false;
+    if (paused && !signal.aborted) log('[Priority] Review cleared. Resuming routine sweep.');
+    return !signal.aborted;
+}
+
+async function yieldToReview() {
+    if (!await waitForReview()) throw PRIORITY_INTERRUPT;
+}
 
 async function runActiveSweep() {
     console.log("╔══════════════════════════════════════════════════╗");
@@ -3866,13 +3930,17 @@ async function runActiveSweep() {
 
     // Send open prompt with pre-loaded context
     try {
-        const openPrompt = buildOpenPrompt(context, inflight.block);
-        const reply = await sendToAgent(openPrompt, { noTools: true });
+        if (await reviewActive(dbPool)) {
+            console.log('[Priority] Skipping opening synthesis during GitHub review.');
+        } else {
+            const openPrompt = buildOpenPrompt(context, inflight.block);
+            const reply = await sendToAgent(openPrompt, { noTools: true });
 
-        await persistInflight(reply, cycle);
-        await extractAndSaveLessons(reply);
-        await logCycle(cycle, 'OPEN', openPrompt, reply);
-        console.log(`[Open] Complete. Jean has her context + kruschdb memory.`);
+            await persistInflight(reply, cycle);
+            await extractAndSaveLessons(reply);
+            await logCycle(cycle, 'OPEN', openPrompt, reply);
+            console.log(`[Open] Complete. Jean has her context + kruschdb memory.`);
+        }
     } catch (e) {
         console.error('[Open] Synthesis failed:', e.message);
     }
@@ -3882,36 +3950,7 @@ async function runActiveSweep() {
     // ── SWEEP: Thinker → Implementer cycles ─────────────────
     while (!shutdownController.signal.aborted) {
 
-        // ── Active Emergency Check ──
-        let activeEmergency = null;
-        try {
-            const listStr = await callTool('krusch-context-krusch-context-nugget-list', {
-                kinds: ['project'],
-                active_project: 'jean-sre',
-                format: 'json'
-            }, { retries: 1, timeout: 5000 });
-            
-            if (listStr && !listStr.includes('[Failed')) {
-                const trimmed = String(listStr).trim();
-                if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
-                    const nuggets = JSON.parse(trimmed);
-                    const arr = Array.isArray(nuggets) ? nuggets : (nuggets.nuggets || []);
-                    const emergencyNugget = arr.find(n => n.key === 'active-emergency');
-                    if (emergencyNugget) {
-                        activeEmergency = typeof emergencyNugget.value === 'string' ? JSON.parse(emergencyNugget.value) : emergencyNugget.value;
-                        console.log(`\n[Trigger] 🚨 ACTIVE EMERGENCY DETECTED:`, activeEmergency);
-                    }
-                } else {
-                    const m = trimmed.match(/active-emergency[^:\n]*:\s*(\{[^\n]+\})/i);
-                    if (m?.[1]) {
-                        activeEmergency = JSON.parse(m[1]);
-                        console.log(`\n[Trigger] 🚨 ACTIVE EMERGENCY DETECTED:`, activeEmergency);
-                    }
-                }
-            }
-        } catch (e) {
-            console.warn(`[Trigger] Failed to check for active emergencies:`, e.message);
-        }
+        const activeEmergency = await readActiveEmergency();
 
         // ── Daytime Gate & Colab G4 120B Burst Check ──
         // When Colab G4 120B (`gpt-oss:120b`) is active during the day, Jean automatically runs full
@@ -3981,6 +4020,9 @@ async function runActiveSweep() {
         if (activeEmergency) {
             isInfraMode = true;
         }
+
+        const checkpoint = activeEmergency ? undefined : yieldToReview;
+        if (checkpoint && !await waitForReview()) continue;
 
         const phaseLabel = isInfraMode
             ? `INFRA SWEEP (Cycle ${cycle}) - ${activeEmergency ? activeEmergency.node + '/' + activeEmergency.type : getCurrentInfraTarget().node + '/' + getCurrentInfraTarget().focus}`
@@ -4078,7 +4120,7 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                     infraSkillPlaybook ? `**Active Infra Skill Playbook (\`/jean-self-healing-infra\`):**\n${infraSkillPlaybook}` : ''
                 ].filter(Boolean).join('\n\n');
                 const infraThinkerPrompt = buildInfraThinkerPrompt(infraCycleContext, inflight.block, infraTarget, infraDriftWarning);
-                const infraThinkerReply = await sendToAgent(infraThinkerPrompt, { noTools: true });
+                const infraThinkerReply = await sendToAgent(infraThinkerPrompt, { noTools: true, checkpoint });
                 console.log(`[Sweep ${cycle}] Thinker produced ${infraThinkerReply.length} chars`);
                 await logInfraCycle(cycle, `INFRA-THINK (${infraTarget.node}/${infraTarget.focus})`, infraThinkerPrompt, infraThinkerReply);
 
@@ -4126,7 +4168,7 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                         consecutiveDriftCycles = 0;
                     }
 
-                    infraDispatched = await dispatchIntents(novelIntents, cycle, infraThinkerReply);
+                    infraDispatched = await dispatchIntents(novelIntents, cycle, infraThinkerReply, HOMELAB_ROOT, checkpoint);
                     console.log(`[Sweep ${cycle}] Dispatched ${infraDispatched.length}/${infraParsedIntents.length} jobs (${infraParsedIntents.length - novelIntents.length} blocked by drift gate)`);
                 }
 
@@ -4143,6 +4185,7 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                 }
 
                 // Infra history spans unrelated targets. Only compare this cycle's evidence.
+                await checkpoint?.();
                 observeShadow({
                     cycle, thinkerReply: infraThinkerReply, dispatched: infraDispatched,
                     parsedIntents: infraParsedIntents, recentInstructions: [], topicCycleCount: 0, consecutiveDriftCycles: 0
@@ -4151,7 +4194,7 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                 // Step 3: IMPLEMENTER (infra-specific synthesis)
                 console.log(`[Sweep ${cycle}] Step 3: IMPLEMENTER (infra report synthesis)...`);
                 const infraImplementerPrompt = buildInfraImplementerPrompt(infraThinkerReply, infraDispatched, inflight.block, infraTarget, infraParsedIntents);
-                const infraImplementerReply = await sendToAgent(infraImplementerPrompt, { noTools: true });
+                const infraImplementerReply = await sendToAgent(infraImplementerPrompt, { noTools: true, checkpoint });
                 console.log(`[Sweep ${cycle}] Implementer produced ${infraImplementerReply.length} chars`);
 
                 await persistInflight(infraImplementerReply, cycle);
@@ -4206,7 +4249,7 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                 // Step 1: THINKER
                 console.log(`[Sweep ${cycle}] Step 1: THINKER (companion verification)...`);
                 const companionThinkerPrompt = buildCompanionThinkerPrompt(companionProjectContext, activeIDEInflight, telemetryString, targetProject, projectPath);
-                const companionThinkerReply = await sendToAgent(companionThinkerPrompt, { noTools: true });
+                const companionThinkerReply = await sendToAgent(companionThinkerPrompt, { noTools: true, checkpoint });
                 console.log(`[Sweep ${cycle}] Thinker produced ${companionThinkerReply.length} chars`);
                 await logInfraCycle(cycle, `COMPANION-THINK (${targetProject})`, companionThinkerPrompt, companionThinkerReply);
 
@@ -4215,9 +4258,10 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                 const parsedIntents = parseThinkerPlan(companionThinkerReply);
                 let dispatched = [];
                 if (parsedIntents.length > 0) {
-                    dispatched = await dispatchIntents(parsedIntents, cycle, companionThinkerReply, projectPath);
+                    dispatched = await dispatchIntents(parsedIntents, cycle, companionThinkerReply, projectPath, checkpoint);
                 }
 
+                await checkpoint?.();
                 observeShadow({
                     cycle, thinkerReply: companionThinkerReply, dispatched, parsedIntents,
                     recentInstructions: [], topicCycleCount: 0, consecutiveDriftCycles: 0
@@ -4226,7 +4270,7 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                 // Step 3: IMPLEMENTER
                 console.log(`[Sweep ${cycle}] Step 3: IMPLEMENTER (companion report)...`);
                 const companionImplementerPrompt = buildCompanionImplementerPrompt(companionThinkerReply, dispatched, activeIDEInflight, targetProject);
-                const companionImplementerReply = await sendToAgent(companionImplementerPrompt, { noTools: true });
+                const companionImplementerReply = await sendToAgent(companionImplementerPrompt, { noTools: true, checkpoint });
                 console.log(`[Sweep ${cycle}] Implementer produced ${companionImplementerReply.length} chars`);
 
                 await persistInflight(companionImplementerReply, cycle, targetProject);
@@ -4323,7 +4367,7 @@ function getPhaseScopedChecklist(fullText, phase) {
             const enrichedCycleContext = [cycleContext, projectAuditContext, localExtContext].filter(Boolean).join('\n\n');
 
             const thinkerPrompt = buildThinkerPrompt(enrichedCycleContext, inflight.block, inflight.goal, workflow, driftWarning, targetProject, projectPath, phase, phaseNum, totalPhases, sessionInputDocument, recentInstructions);
-            const thinkerReply = await sendToAgent(thinkerPrompt, { noTools: true });
+            const thinkerReply = await sendToAgent(thinkerPrompt, { noTools: true, checkpoint });
             console.log(`[Sweep ${cycle}] Thinker produced ${thinkerReply.length} chars`);
 
             // ── Update Investigation Tracker (scoped per project+phase in code audit mode) ──
@@ -4402,11 +4446,12 @@ function getPhaseScopedChecklist(fullText, phase) {
                     consecutiveDriftCycles = 0;
                 }
 
-                dispatched = await dispatchIntents(novelIntents, cycle, thinkerReply, projectPath);
+                dispatched = await dispatchIntents(novelIntents, cycle, thinkerReply, projectPath, checkpoint);
                 console.log(`[Sweep ${cycle}] Executed/Dispatched ${dispatched.length}/${parsedIntents.length} jobs (${parsedIntents.length - novelIntents.length} blocked by drift gate)`);
             }
 
             if (!isSynthesisPhase) {
+                await checkpoint?.();
                 observeShadow({
                     cycle, thinkerReply, dispatched, parsedIntents, recentInstructions,
                     topicCycleCount, consecutiveDriftCycles
@@ -4414,6 +4459,7 @@ function getPhaseScopedChecklist(fullText, phase) {
             }
 
             // ── Step 3: IMPLEMENTER (evidence synthesis - no tools) ──
+            if (isSynthesisPhase) await checkpoint?.();
             console.log(`[Sweep ${cycle}] Step 3: IMPLEMENTER (synthesis)...`);
             const liveTestSuiteSummary = (colabStatus.active || ['1.7_VERIFICATION_AUDIT', '1.8_RISK_MAP', '1.9_ADVERSARIAL_REVIEW', '2_MASTER_BACKLOG'].includes(phase))
                 ? (runProjectVerificationSuite(projectPath).report || '')
@@ -4447,7 +4493,7 @@ function getPhaseScopedChecklist(fullText, phase) {
                 totalPhases,
                 groundTruthVerification: implementerGroundTruth
             });
-            const implementerReply = await sendToAgent(implementerPrompt, { noTools: true });
+            const implementerReply = await sendToAgent(implementerPrompt, { noTools: true, checkpoint });
             console.log(`[Sweep ${cycle}] Implementer produced ${implementerReply.length} chars`);
 
             // Save evidence-grounded checkpoint from Implementer output (fallback to Thinker only if Implementer failed)
@@ -4495,6 +4541,7 @@ function getPhaseScopedChecklist(fullText, phase) {
                 console.log(`[Sweep] Cycle ${cycle} complete. ${advancement.rotated ? `🔄 Rotated to project: ${advancement.project}` : `Next phase: ${advancement.phase}`}`);
             }
         } catch (e) {
+            if (e === PRIORITY_INTERRUPT) continue;
             console.error(`[Sweep] Cycle ${cycle} error:`, e.message);
         }
 
@@ -4523,7 +4570,8 @@ async function runClose(cycle) {
     // Programmatic save to kruschdb (always runs)
     await saveContext(sessionSummary);
 
-    // Final LLM synthesis
+    // Close bookkeeping is complete. Avoid a final inference call during a review.
+    if (await reviewActive(dbPool)) return;
     try {
         const closePrompt = buildClosePrompt(inflight.block, cycle - 1);
         const reply = await sendToAgent(closePrompt, { noTools: true });

@@ -29,6 +29,7 @@ import { chatJson } from '@krusch/toolkit/llm';
 import { safeFetch, scrubSensitiveText, readJsonWithTimeout, readTextWithTimeout } from '@krusch/toolkit/security';
 import { openSqliteDb } from '@krusch/toolkit/sqlite';
 
+import { beginReviewActivity } from './review-priority.js';
 import { countReviewProgress, createPrShadow } from './pr-shadow.js';
 
 const observeReview = createPrShadow();
@@ -1348,6 +1349,7 @@ export async function reviewPullRequest({
     }
 
     let started = false;
+    let releaseActivity;
     async function pending() {
         if (dryRun) return;
         await postCommitStatus({
@@ -1361,10 +1363,11 @@ export async function reviewPullRequest({
             fetchImpl,
         });
         started = true;
+        releaseActivity = await beginReviewActivity();
     }
-    if (!resume) await pending();
 
     try {
+        if (!resume) await pending();
         const diffRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}`, {
             method: 'GET',
             headers: buildGitHubHeaders(auth.token, { Accept: 'application/vnd.github.v3.diff' }),
@@ -1576,6 +1579,8 @@ export async function reviewPullRequest({
             }).catch(() => {});
         }
         throw err;
+    } finally {
+        await releaseActivity?.();
     }
 }
 
