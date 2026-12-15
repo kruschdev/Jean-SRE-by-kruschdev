@@ -10,6 +10,7 @@ import { stageScoutCandidateSpecs, auditRepoBrickLocks } from '@krusch/toolkit/b
 import { fileURLToPath, pathToFileURL } from 'url';
 import { dirname, join, extname, basename } from 'path';
 import os from 'os';
+import { createSweepShadow } from './sweep-shadow.js';
 import { extractSymbolsAndImports } from './ast-chunker.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -3784,6 +3785,7 @@ async function runActiveSweep() {
     console.log("  Sentinel: Multi-node SSH (3 nodes, 15 tools)");
     console.log("╚══════════════════════════════════════════════════╝");
 
+    const observeShadow = createSweepShadow();
     let cycle = 1;
     let consecutiveDriftCycles = 0;
 
@@ -4140,6 +4142,12 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                     ];
                 }
 
+                // Infra history spans unrelated targets. Only compare this cycle's evidence.
+                observeShadow({
+                    cycle, thinkerReply: infraThinkerReply, dispatched: infraDispatched,
+                    parsedIntents: infraParsedIntents, recentInstructions: [], topicCycleCount: 0, consecutiveDriftCycles: 0
+                });
+
                 // Step 3: IMPLEMENTER (infra-specific synthesis)
                 console.log(`[Sweep ${cycle}] Step 3: IMPLEMENTER (infra report synthesis)...`);
                 const infraImplementerPrompt = buildInfraImplementerPrompt(infraThinkerReply, infraDispatched, inflight.block, infraTarget, infraParsedIntents);
@@ -4209,6 +4217,11 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                 if (parsedIntents.length > 0) {
                     dispatched = await dispatchIntents(parsedIntents, cycle, companionThinkerReply, projectPath);
                 }
+
+                observeShadow({
+                    cycle, thinkerReply: companionThinkerReply, dispatched, parsedIntents,
+                    recentInstructions: [], topicCycleCount: 0, consecutiveDriftCycles: 0
+                });
 
                 // Step 3: IMPLEMENTER
                 console.log(`[Sweep ${cycle}] Step 3: IMPLEMENTER (companion report)...`);
@@ -4391,6 +4404,13 @@ function getPhaseScopedChecklist(fullText, phase) {
 
                 dispatched = await dispatchIntents(novelIntents, cycle, thinkerReply, projectPath);
                 console.log(`[Sweep ${cycle}] Executed/Dispatched ${dispatched.length}/${parsedIntents.length} jobs (${parsedIntents.length - novelIntents.length} blocked by drift gate)`);
+            }
+
+            if (!isSynthesisPhase) {
+                observeShadow({
+                    cycle, thinkerReply, dispatched, parsedIntents, recentInstructions,
+                    topicCycleCount, consecutiveDriftCycles
+                });
             }
 
             // ── Step 3: IMPLEMENTER (evidence synthesis - no tools) ──

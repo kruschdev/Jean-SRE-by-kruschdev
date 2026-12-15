@@ -1002,6 +1002,72 @@ function verificationFixture(t, count = 11) {
     return { fixture, stateDb, calls };
 }
 
+test('PR shadow observes persisted progress only on posted reviews and real resumes', async t => {
+    const { fixture, stateDb, calls } = verificationFixture(t);
+    const seen = [];
+    const observePrShadow = input => {
+        const saved = stateDb.queryOne('SELECT verdict FROM pr_reviews');
+        const cache = stateDb.queryOne('SELECT payload_json FROM http_etags');
+        seen.push({ input, saved: saved?.verdict, checkpoint: Boolean(cache), status: calls.statuses.at(-1) });
+    };
+    const first = await fixture.run({ observePrShadow });
+    const skip = await fixture.run({ observePrShadow });
+    const dry = await fixture.run({ observePrShadow, resume: true, dryRun: true });
+    assert.equal(skip.data.skipped, true);
+    assert.equal(dry.data.dryRun, true);
+    assert.equal(seen.length, 1);
+    const second = await fixture.run({ observePrShadow, resume: true });
+    assert.equal(seen.length, 2);
+    for (const [index, result] of [first, second].entries()) {
+        const { input, saved, checkpoint, status } = seen[index];
+        const { audit, ...progress } = input;
+        assert.deepEqual(progress, index === 0
+            ? { resume: false, before: 0, after: 7 }
+            : { resume: true, before: 7, after: 12 });
+        assert.equal(saved, result.data.verdict);
+        assert.equal(status, result.data.statusState);
+        assert.equal(checkpoint, index === 0);
+        assert.deepEqual(audit.coverage, result.data.coverage);
+        assert.deepEqual(audit.findings, result.data.findings);
+    }
+    assert.equal(second.data.coverage.reusedChecks, 6);
+    assert.deepEqual(calls.events, ['COMMENT', 'APPROVE']);
+    assert.deepEqual(calls.statuses, ['pending', 'error', 'pending', 'success']);
+});
+
+test('PR shadow errors cannot undo a posted verdict or interrupt resumption', async t => {
+    const { fixture, calls } = verificationFixture(t);
+    let observations = 0;
+    const observePrShadow = () => {
+        observations++;
+        if (observations === 1) throw new Error('observer offline');
+        return Promise.reject(new Error('observer rejected'));
+    };
+    const first = await fixture.run({ observePrShadow });
+    const second = await fixture.run({ observePrShadow, resume: true });
+    assert.equal(observations, 2);
+    assert.equal(first.data.verdict, 'INCOMPLETE');
+    assert.equal(second.data.verdict, 'APPROVED');
+    assert.equal(calls.primary, 1);
+    assert.equal(calls.triggers.length, 11);
+    assert.deepEqual(calls.statuses, ['pending', 'error', 'pending', 'success']);
+});
+
+test('PR shadow ignores static guard results and failed review transactions', async t => {
+    const { fixture, calls, stateDb } = verificationFixture(t);
+    const seen = [];
+    const observePrShadow = input => seen.push(input);
+    fixture.diff = patch('SHA256SUMS', 'replaced');
+    const blocked = await fixture.run({ observePrShadow, protectedPatterns: ['SHA256SUMS'] });
+    assert.equal(blocked.data.verdict, 'CHANGES_REQUESTED');
+    assert.equal(calls.primary, 0);
+    fixture.diff = patch(wall, original);
+    stateDb.run("CREATE TEMP TRIGGER reject_review BEFORE INSERT ON pr_reviews BEGIN SELECT RAISE(ABORT, 'save failed'); END");
+    await assert.rejects(fixture.run({ observePrShadow, force: true }), /save failed/);
+    assert.equal(calls.primary, 1);
+    assert.deepEqual(seen, []);
+});
+
 test('a failed earlier window can resume without losing a later blocker or rechecking it', async t => {
     const { fixture, calls, stateDb } = verificationFixture(t);
     fixture.diff = patch('first.js', 'a'.repeat(16_000)) + patch(wall, original + '\n' + 'b'.repeat(16_000));

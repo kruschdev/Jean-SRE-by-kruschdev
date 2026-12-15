@@ -29,6 +29,9 @@ import { chatJson } from '@krusch/toolkit/llm';
 import { safeFetch, scrubSensitiveText, readJsonWithTimeout, readTextWithTimeout } from '@krusch/toolkit/security';
 import { openSqliteDb } from '@krusch/toolkit/sqlite';
 
+import { countReviewProgress, createPrShadow } from './pr-shadow.js';
+
+const observeReview = createPrShadow();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -1277,6 +1280,7 @@ export async function reviewPullRequest({
     fetchImpl: request = safeFetch,
     chatJsonFn = chatJson,
     systemOneFn = systemOne,
+    observePrShadow = observeReview,
 }) {
     if (resumeChecks !== undefined && (!resume || !Number.isInteger(resumeChecks) ||
         resumeChecks < 1 || resumeChecks > 24)) {
@@ -1413,6 +1417,7 @@ export async function reviewPullRequest({
             cacheFingerprintInputs, resume
         );
         if (resume) await pending();
+        const before = countReviewProgress(cache?.progress);
         const audit = await runChairAudit({
             ...settings,
             pr,
@@ -1532,6 +1537,12 @@ export async function reviewPullRequest({
                     );
                 });
             }
+        }
+
+        // Advisory telemetry cannot affect the GitHub result or its durable checkpoint.
+        if (!dryRun && audit.coverage) {
+            const observation = { audit, resume, before, after: countReviewProgress(cache?.progress) };
+            void Promise.resolve().then(() => observePrShadow(observation)).catch(() => {});
         }
 
         return okEnvelope('jean.pr_review', `Reviewed ${fullName}#${prNum} @ ${headSha.slice(0, 7)} -> ${audit.verdict}`, {

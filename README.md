@@ -130,6 +130,20 @@ Paired with `SovereignMemoryStore` (`256/32` Raw-RAG + Porter-FTS5 + 4-Way RRF),
 
 ---
 
+### Observing D3 decisions during sweeps
+
+Set `SYSTEM_ONE_URL` in the sweep service's local `.env` to a trusted System One endpoint. Jean sends bounded, scrubbed excerpts of the hypothesis, completed tool results, first proposed investigation and recent commands. Treat the endpoint as a recipient of private diagnostic data. Set `JEAN_D3_SHADOW=0` or `false` to disable observations. Setting it to `1` also permits `LLAMA_FIRST_CHAIR_URL` as a fallback when the dedicated URL is empty. With neither endpoint configured, the observer stays idle.
+
+After dispatch, D3 checks the hypothesis against successful outputs. Project audits can also compare the first proposal with up to six recent commands and flag stalled investigations. Infrastructure and companion checks use only current evidence. Final project synthesis skips the observer. The sweep continues without waiting for D3 and drops observations while a request is in flight. The default background deadline is 180 seconds to accommodate queueing on a shared D3 server. Set `JEAN_D3_SHADOW_TIMEOUT_MS` per process to tune it, up to 240000 milliseconds.
+
+Look for `"tool":"jean_sweep_shadow"` in the sweep logs. Each JSON event includes the cycle, elapsed milliseconds and any eligible decisions under `data.decisions`. Confidence is the model's score for the chosen label. A timeout, invalid response or unavailable service yields no decisions. Predictions stay out of Qwen's prompts, dispatch, approvals, checkpoints and memory.
+
+### GitHub review observations
+
+Jean's existing D3 referee checks individual findings. To also observe duplicate findings and review progress, set `JEAN_PR_D3_SHADOW=1` and `SYSTEM_ONE_URL` for the reviewer process. This extra check defaults to off. It runs after a review succeeds and skips dry runs, cached skips and static policy exits.
+
+When at least two findings have usable descriptions, D3 compares up to six scrubbed excerpts from that review. Use a trusted local endpoint because descriptions can contain private code. Jean measures progress from completed review windows and checks. A pending resume with no increase counts as stalled. Look for `jean_pr_shadow` on standard error. These observations never change posted comments, commit statuses, review decisions or resume state. The same shadow timeout applies to the bot. For a one-off CLI run, a pending request can keep Node alive after the review posts. Leave the opt-in off if immediate exit is important.
+
 ## ⚡ Quickstart
 
 ### Agent-Assisted Setup
