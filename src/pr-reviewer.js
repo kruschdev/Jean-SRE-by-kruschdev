@@ -12,6 +12,7 @@
  *      `REQUEST_CHANGES` on peer/bot PRs, plus `jean-sre/qwen4-review` commit status checks).
  */
 
+import { withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
 import { changedLine, planReview, installerCandidates, createEvidenceReader } from './pr-review-evidence.js';
 import { arithmeticContradiction } from './pr-review-math.js';
 import crypto from 'node:crypto';
@@ -718,7 +719,11 @@ export async function auditPullRequestWithChairs(options) {
 
 // Checkpoints are an internal input. Only the GitHub review path can supply them
 // after checking the saved verdict, revision and review settings.
-async function runChairAudit({
+function runChairAudit(options, progress, checkLimit) {
+    return withInferenceWorkload('github', () => runReviewChecks(options, progress, checkLimit));
+}
+
+async function runReviewChecks({
     pr,
     diffText,
     omittedPatchEntries = [],

@@ -1,9 +1,30 @@
+import { createHash } from 'node:crypto';
+import { withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
 import { envInt } from '@krusch/toolkit/config';
 import { systemOne } from '@krusch/toolkit/decide';
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 const MAX_TIMEOUT_MS = 240_000;
 const TIMEOUT = Symbol('timeout');
+const classifications = new Map();
+
+// Keep every evidence check fresh, including mixed batches. Only the digest
+// and validated labels survive an observation, never the state or questions.
+function cacheKey(state, questions, options = {}) {
+    if (options.systemOneFn !== undefined || options.fetchImpl !== undefined ||
+        Object.keys(questions).some(name => !['duplication', 'convergence'].includes(name))) return;
+    const { endpoint = process.env.SYSTEM_ONE_URL } = options;
+    if (endpoint !== undefined && typeof endpoint !== 'string') return;
+    return createHash('sha256').update(JSON.stringify([
+        endpoint, process.env.SYSTEM_ONE_MODEL, state, questions
+    ])).digest('hex');
+}
+
+function remember(key, decisions) {
+    classifications.delete(key);
+    if (classifications.size >= 32) classifications.delete(classifications.keys().next().value);
+    classifications.set(key, { expires: performance.now() + 60_000, decisions: structuredClone(decisions) });
+}
 
 function configuredTimeout() {
     const value = envInt('JEAN_D3_SHADOW_TIMEOUT_MS', null, DEFAULT_TIMEOUT_MS);
@@ -54,13 +75,18 @@ export async function decideShadow(request, options = {}) {
         const { systemOneFn = systemOne, endpoint, timeoutMs = configuredTimeout() } = options ?? {};
         if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0) return finish('invalid');
         const budget = Math.min(timeoutMs, MAX_TIMEOUT_MS);
+        const key = cacheKey(state, questions, options ?? {});
+        const cached = key && classifications.get(key);
+        if (cached && cached.expires > started) return finish('classified', structuredClone(cached.decisions));
         // systemOne aborts the fetch. Also release the observer if an adapter ignores its deadline.
         const response = await Promise.race([
-            systemOneFn({ state, questions, endpoint, timeoutMs: budget }),
+            withInferenceWorkload('background', () =>
+                systemOneFn({ state, questions, endpoint, timeoutMs: budget })),
             new Promise(resolve => { timer = setTimeout(resolve, budget, TIMEOUT); })
         ]);
         if (response === TIMEOUT) return finish('timeout');
         const decisions = readDecisions(questions, response);
+        if (key && decisions && key === cacheKey(state, questions, options ?? {})) remember(key, decisions);
         return decisions ? finish('classified', decisions) : finish('invalid');
     } catch (error) {
         if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return finish('timeout');

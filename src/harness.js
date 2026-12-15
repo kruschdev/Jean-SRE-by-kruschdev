@@ -1,3 +1,4 @@
+import { withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
 import { getHistory, saveHistory, pool } from './db.js';
 import { getMcpTools, callMcpTool, getConnectedServers, initMcpClients } from './mcp-client.js';
 import { chat, resolveModelConfig } from '@krusch/toolkit/llm';
@@ -1083,7 +1084,13 @@ if (isMainModule) {
                 if (!conversationId || !message) {
                     return res.status(400).json({ error: 'conversationId and message are required' });
                 }
-                const reply = await chatTurn(conversationId, message, { noTools: !!noTools });
+                // Only the local sweep service can mark a request as an emergency.
+                const peer = req.socket?.remoteAddress;
+                const local = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
+                const workload = local && noTools === true && req.body.sweepWorkload === 'emergency'
+                    ? 'emergency' : req.body.sweepWorkload === 'sweep' ? 'sweep' : 'interactive';
+                const reply = await withInferenceWorkload(workload, () =>
+                    chatTurn(conversationId, message, { noTools: !!noTools }));
                 res.json({ reply });
             } catch (error) {
                 console.error("Chat error:", error);

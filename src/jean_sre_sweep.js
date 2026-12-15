@@ -3720,7 +3720,7 @@ function sanitizeRepetitiveReply(rawReply) {
     return cleaned.join('\n').trim();
 }
 
-async function sendToAgent(message, { maxRetries = 2, noTools = false, checkpoint } = {}) {
+async function sendToAgent(message, { maxRetries = 2, noTools = false, checkpoint, emergency = false } = {}) {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         await checkpoint?.();
         try {
@@ -3735,7 +3735,10 @@ async function sendToAgent(message, { maxRetries = 2, noTools = false, checkpoin
                     'Connection': 'keep-alive',
                     ...(process.env.JEAN_API_KEY ? { 'x-api-key': process.env.JEAN_API_KEY } : {})
                 },
-                body: JSON.stringify({ conversationId: cid, message, noTools }),
+                body: JSON.stringify({
+                    conversationId: cid, message, noTools,
+                    sweepWorkload: emergency ? 'emergency' : 'sweep'
+                }),
                 signal: controller.signal
             });
             clearTimeout(timeout);
@@ -4120,7 +4123,7 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                     infraSkillPlaybook ? `**Active Infra Skill Playbook (\`/jean-self-healing-infra\`):**\n${infraSkillPlaybook}` : ''
                 ].filter(Boolean).join('\n\n');
                 const infraThinkerPrompt = buildInfraThinkerPrompt(infraCycleContext, inflight.block, infraTarget, infraDriftWarning);
-                const infraThinkerReply = await sendToAgent(infraThinkerPrompt, { noTools: true, checkpoint });
+                const infraThinkerReply = await sendToAgent(infraThinkerPrompt, { noTools: true, checkpoint, emergency: !!activeEmergency });
                 console.log(`[Sweep ${cycle}] Thinker produced ${infraThinkerReply.length} chars`);
                 await logInfraCycle(cycle, `INFRA-THINK (${infraTarget.node}/${infraTarget.focus})`, infraThinkerPrompt, infraThinkerReply);
 
@@ -4194,7 +4197,7 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                 // Step 3: IMPLEMENTER (infra-specific synthesis)
                 console.log(`[Sweep ${cycle}] Step 3: IMPLEMENTER (infra report synthesis)...`);
                 const infraImplementerPrompt = buildInfraImplementerPrompt(infraThinkerReply, infraDispatched, inflight.block, infraTarget, infraParsedIntents);
-                const infraImplementerReply = await sendToAgent(infraImplementerPrompt, { noTools: true, checkpoint });
+                const infraImplementerReply = await sendToAgent(infraImplementerPrompt, { noTools: true, checkpoint, emergency: !!activeEmergency });
                 console.log(`[Sweep ${cycle}] Implementer produced ${infraImplementerReply.length} chars`);
 
                 await persistInflight(infraImplementerReply, cycle);

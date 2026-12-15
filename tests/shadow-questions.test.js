@@ -27,6 +27,36 @@ test('skips insufficient inputs and rejects other headings and raw prose', () =>
     assert.equal(buildShadowRequest({ parsedIntents: [{ task: 'first' }], recentInstructions: [' '] }), null);
 });
 
+test('evidence alone excludes proposed actions and cycle counts without changing the state shape', () => {
+    const input = { thinkerReply, dispatched: [completed] };
+    const evidence = buildShadowRequest({
+        ...input, parsedIntents: [{ task: 'future proposal' }], topicCycleCount: 1
+    });
+    assert.deepEqual(evidence, buildShadowRequest(input));
+    assert.deepEqual(Object.keys(evidence.questions), ['evidence']);
+    assert.deepEqual(JSON.parse(evidence.state), {
+        hypothesis: 'Database is up', observed: [{ task: 'test health', output: 'ready' }],
+        proposal: '', history: [], topicCycleCount: 0, consecutiveDriftCycles: 0
+    });
+});
+
+test('progress and duplicate checks without completed evidence exclude the hypothesis', () => {
+    const input = {
+        parsedIntents: [{ task: 'check health' }], topicCycleCount: 2,
+        dispatched: [{ status: 'pending_review', output: 'not evidence' }]
+    };
+    for (const recentInstructions of [[], ['inspect health']]) {
+        const request = buildShadowRequest({ ...input, recentInstructions, thinkerReply });
+        assert.deepEqual(request, buildShadowRequest({ ...input, recentInstructions }));
+        assert.deepEqual(Object.keys(request.questions), recentInstructions.length
+            ? ['duplication', 'convergence'] : ['convergence']);
+        assert.deepEqual(JSON.parse(request.state), {
+            hypothesis: '', observed: [], proposal: 'check health', history: recentInstructions,
+            topicCycleCount: 2, consecutiveDriftCycles: 0
+        });
+    }
+});
+
 test('withholds whole fields containing credential assignments before clipping', () => {
     const { state, questions } = buildShadowRequest({
         thinkerReply: '### HYPOTHESIS\nDB_PASSWORD="sensitive password"',

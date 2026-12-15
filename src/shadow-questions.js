@@ -47,12 +47,13 @@ function count(value) {
 /** Build one read-only System One request from a project sweep, or null without useful context. */
 export function buildShadowRequest(input = {}) {
     const { thinkerReply, dispatched = [], parsedIntents = [], recentInstructions = [] } = input;
-    const hypothesis = hypothesisFrom(thinkerReply);
     const observed = observations(dispatched);
-    const proposal = excerpt(parsedIntents[0]?.task, 400);
+    const hypothesis = observed.length ? hypothesisFrom(thinkerReply) : '';
     const history = recentInstructions.slice(0, 6).map(command => excerpt(command, 180)).filter(Boolean);
     const topicCycleCount = count(input.topicCycleCount);
     const consecutiveDriftCycles = count(input.consecutiveDriftCycles);
+    const hasTrend = history.length > 0 || topicCycleCount > 1 || consecutiveDriftCycles > 0;
+    const proposal = hasTrend ? excerpt(parsedIntents[0]?.task, 400) : '';
     const questions = {};
 
     if (hypothesis && observed.length) {
@@ -70,7 +71,7 @@ export function buildShadowRequest(input = {}) {
             uncertain: 'The purpose or target cannot be compared reliably.'
         });
     }
-    if ((proposal || observed.length) && (history.length || topicCycleCount > 1 || consecutiveDriftCycles)) {
+    if ((proposal || observed.length) && hasTrend) {
         questions.convergence = choice('Assess progress on this topic. Repetition counts alone do not prove a stall.', {
             progress: 'New evidence or a meaningful verification step narrows the issue.',
             stalled: 'Repeated attempts add no information or change of approach.',
@@ -79,7 +80,12 @@ export function buildShadowRequest(input = {}) {
         });
     }
     if (!Object.keys(questions).length) return null;
-    const state = JSON.stringify({ hypothesis, observed, proposal, history, topicCycleCount, consecutiveDriftCycles });
+    // Preserve the six fields, but exclude cycle metadata from evidence-only comparisons.
+    const state = JSON.stringify({
+        hypothesis, observed, proposal, history,
+        topicCycleCount: questions.convergence ? topicCycleCount : 0,
+        consecutiveDriftCycles: questions.convergence ? consecutiveDriftCycles : 0
+    });
     if (state.length > 6000) return null;
     return { state, questions };
 }

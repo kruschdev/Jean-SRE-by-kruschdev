@@ -131,3 +131,71 @@ test('rejects invalid requests and timeout values before inference', async () =>
     }
     assert.equal(calls, 0);
 });
+
+const telemetry = { state: 'sample', questions: { duplication: evidence } };
+
+function mockShadow(context) {
+    for (const key of ['KRUSCH_INFERENCE_SCHEDULER', 'SYSTEM_ONE_MODEL']) {
+        const previous = process.env[key];
+        context.after(() => {
+            if (previous === undefined) delete process.env[key];
+            else process.env[key] = previous;
+        });
+    }
+    process.env.KRUSCH_INFERENCE_SCHEDULER = 'off';
+    process.env.SYSTEM_ONE_MODEL = 'fixture';
+    return context.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+        const { questions } = JSON.parse(body);
+        return Response.json({ answers: Object.fromEntries(Object.keys(questions).map(key => [key, answer])) });
+    });
+}
+
+test('identical telemetry reuses isolated decisions for less than one minute', async context => {
+    const transport = mockShadow(context);
+    let now = performance.now();
+    context.mock.method(performance, 'now', () => now);
+    const observe = () => decideShadow(structuredClone(telemetry), { endpoint });
+    const first = await observe();
+    first.data.decisions.duplication.choice = 'tampered';
+    now += 59_999;
+    const second = await observe();
+    checkResult(second, 'classified', { duplication: { choice: 'supports', confidence: 0.75 } });
+    second.data.decisions.duplication.confidence = 0;
+    assert.equal((await observe()).data.decisions.duplication.confidence, 0.75);
+    assert.equal(transport.mock.callCount(), 1);
+    now++;
+    await observe();
+    assert.equal(transport.mock.callCount(), 2);
+});
+
+test('endpoint, model, state and full questions partition only validated telemetry', async context => {
+    const transport = mockShadow(context);
+    const input = { ...telemetry, state: 'distinct' };
+    transport.mock.mockImplementationOnce(async () => Response.json({ answers: {} }));
+    checkResult(await decideShadow(input, { endpoint }), 'invalid');
+    await decideShadow(input, { endpoint });
+    await decideShadow(input, { endpoint: 'http://alternate.invalid' });
+    await decideShadow({ ...input, state: 'other' }, { endpoint });
+    await decideShadow({ ...input, questions: { duplication: { ...evidence, instructions: 'changed' } } }, { endpoint });
+    process.env.SYSTEM_ONE_MODEL = 'alternate';
+    await decideShadow(input, { endpoint });
+    await decideShadow(input, { endpoint });
+    assert.equal(transport.mock.callCount(), 6);
+
+    const mixed = { ...input, questions: { ...input.questions, evidence } };
+    for (let index = 0; index < 2; index++) {
+        await decideShadow(mixed, { endpoint });
+        checkResult(await decideShadow(input, { endpoint, systemOneFn: () => ({ ok: false }) }), 'invalid');
+    }
+    assert.equal(transport.mock.callCount(), 8);
+});
+
+test('telemetry retains at most 32 request digests', async context => {
+    const transport = mockShadow(context);
+    const observe = index => decideShadow({ ...telemetry, state: `entry-${index}` }, { endpoint });
+    for (let index = 0; index < 33; index++) await observe(index);
+    await observe(1);
+    assert.equal(transport.mock.callCount(), 33);
+    await observe(0);
+    assert.equal(transport.mock.callCount(), 34);
+});
