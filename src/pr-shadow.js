@@ -64,6 +64,7 @@ export function createPrShadow({ env = process.env, systemOneFn, log = console.e
     const parsed = endpoint && URL.parse(endpoint);
     if (env.JEAN_PR_D3_SHADOW !== '1' || !['https:', 'http:'].includes(parsed?.protocol)) return () => {};
     let busy = false;
+    let superseded = false;
 
     async function classify(input) {
         try {
@@ -71,8 +72,11 @@ export function createPrShadow({ env = process.env, systemOneFn, log = console.e
             if (!audit?.coverage) return;
             const convergence = reviewConvergence(audit.coverage.pendingWork, resume, before, after);
             const request = duplicateRequest(audit.findings ?? []);
+            const isCurrent = () => !superseded && !!input.audit?.coverage &&
+                reviewConvergence(input.audit.coverage.pendingWork, input.resume, input.before, input.after) === convergence &&
+                duplicateRequest(input.audit.findings ?? [])?.state === request.state;
             const { summary, data } = request
-                ? await decideShadow(request, { endpoint, systemOneFn })
+                ? await decideShadow(request, { endpoint, systemOneFn, isCurrent })
                 : { summary: 'counts_only', data: { latencyMs: 0, decisions: {} } };
             await log(JSON.stringify({ tool: 'jean_pr_shadow', mode: 'shadow', convergence, summary, data }));
         } catch {
@@ -83,7 +87,14 @@ export function createPrShadow({ env = process.env, systemOneFn, log = console.e
     }
 
     return function observe(input) {
-        if (!input || busy) return;
+        if (!input) return;
+        if (busy) {
+            try {
+                if (input.audit?.coverage) superseded = true;
+            } catch { /* Ignore malformed observations. */ }
+            return;
+        }
+        superseded = false;
         busy = true;
         void classify(input);
     };

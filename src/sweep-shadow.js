@@ -19,6 +19,7 @@ function shadowEndpoint(env) {
 export function createSweepShadow({ env = process.env, systemOneFn, log = console.log } = {}) {
     const endpoint = shadowEndpoint(env);
     let busy = false;
+    let superseded = false;
 
     async function classify(input) {
         try {
@@ -26,7 +27,10 @@ export function createSweepShadow({ env = process.env, systemOneFn, log = consol
             if (!Number.isSafeInteger(cycle)) return;
             const request = buildShadowRequest(input);
             if (!request) return;
-            const result = await decideShadow(request, { endpoint, systemOneFn });
+            // Rebuild only the bounded evidence the classifier actually saw.
+            const isCurrent = () => !superseded && input.cycle === cycle &&
+                buildShadowRequest(input)?.state === request.state;
+            const result = await decideShadow(request, { endpoint, systemOneFn, isCurrent });
             await log(JSON.stringify({ cycle, mode: 'shadow', ...result }));
         } catch {
             // A malformed observation or failed log sink must never interrupt the sweep.
@@ -36,7 +40,14 @@ export function createSweepShadow({ env = process.env, systemOneFn, log = consol
     }
 
     return function observe(input) {
-        if (!endpoint || busy || !input) return;
+        if (!endpoint || !input) return;
+        if (busy) {
+            try {
+                if (!superseded && Number.isSafeInteger(input.cycle) && buildShadowRequest(input)) superseded = true;
+            } catch { /* Ignore malformed observations. */ }
+            return;
+        }
+        superseded = false;
         busy = true;
         void classify(input);
     };

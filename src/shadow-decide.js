@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
-import { withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
+import { createInferenceTimer, withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
 import { envInt } from '@krusch/toolkit/config';
 import { systemOne } from '@krusch/toolkit/decide';
 
 const DEFAULT_TIMEOUT_MS = 180_000;
 const MAX_TIMEOUT_MS = 240_000;
 const TIMEOUT = Symbol('timeout');
+const STALE = Symbol('stale');
 const classifications = new Map();
 
 // Keep every evidence check fresh, including mixed batches. Only the digest
@@ -78,13 +79,38 @@ export async function decideShadow(request, options = {}) {
         const key = cacheKey(state, questions, options ?? {});
         const cached = key && classifications.get(key);
         if (cached && cached.expires > started) return finish('classified', structuredClone(cached.decisions));
-        // systemOne aborts the fetch. Also release the observer if an adapter ignores its deadline.
+        const original = JSON.stringify(questions);
+        let wasParked = false;
+        const current = () => {
+            if (!wasParked) return true;
+            try {
+                return request.state === state && JSON.stringify(request.questions) === original &&
+                    (options?.isCurrent === undefined || options.isCurrent() === true);
+            } catch {
+                return false;
+            }
+        };
+        // Keep a watchdog for injected adapters that ignore their deadline.
+        const controller = new AbortController();
+        const watchdog = Promise.withResolvers();
+        const stop = reason => {
+            watchdog.resolve(reason);
+            controller.abort();
+        };
+        timer = createInferenceTimer(budget, () => stop(TIMEOUT));
+        const onReviewPause = paused => {
+            timer.setPaused(paused);
+            if (paused) wasParked = true;
+            else if (!current()) stop(STALE);
+        };
         const response = await Promise.race([
+            watchdog.promise,
             withInferenceWorkload('background', () =>
-                systemOneFn({ state, questions, endpoint, timeoutMs: budget })),
-            new Promise(resolve => { timer = setTimeout(resolve, budget, TIMEOUT); })
+                systemOneFn({ state, questions, endpoint, timeoutMs: budget }),
+            { onReviewPause, signal: controller.signal })
         ]);
         if (response === TIMEOUT) return finish('timeout');
+        if (response === STALE || !current()) return finish('stale');
         const decisions = readDecisions(questions, response);
         if (key && decisions && key === cacheKey(state, questions, options ?? {})) remember(key, decisions);
         return decisions ? finish('classified', decisions) : finish('invalid');
@@ -95,6 +121,6 @@ export async function decideShadow(request, options = {}) {
         }
         return finish('unavailable');
     } finally {
-        clearTimeout(timer);
+        timer?.clear();
     }
 }

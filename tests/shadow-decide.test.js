@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import test, { beforeEach } from 'node:test';
 import { systemOne } from '@krusch/toolkit/decide';
 import { decideShadow } from '../src/shadow-decide.js';
+export { createInferenceTimer } from '@krusch/toolkit/inference-scheduler';
 
 const evidence = { type: 'choice', criteria: { supports: 'yes', contradicts: 'no' } };
 const request = { state: 'private observation', questions: { evidence } };
@@ -198,4 +200,58 @@ test('telemetry retains at most 32 request digests', async context => {
     assert.equal(transport.mock.callCount(), 33);
     await observe(0);
     assert.equal(transport.mock.callCount(), 34);
+});
+
+// Exercise a fresh observer with a controllable admission boundary and no network.
+let scope;
+export function withInferenceWorkload(workload, fn, options) {
+    assert.equal(workload, 'background');
+    scope = options;
+    return fn();
+}
+
+test('the shadow watchdog pauses and invalidates superseded evidence before dispatch or publication', async t => {
+    const hooks = registerHooks({
+        resolve(name, ctx, next) {
+            if (name === '@krusch/toolkit/inference-scheduler' && ctx.parentURL.endsWith('?parking')) {
+                return { url: import.meta.url, shortCircuit: true };
+            }
+            return next(name, ctx);
+        }
+    });
+    t.after(() => hooks.deregister());
+    const { decideShadow: observe } = await import('../src/shadow-decide.js?parking');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let now = 0;
+    t.mock.method(performance, 'now', () => now);
+    for (const change of ['none', 'source', 'newer', 'after', 'timeout']) {
+        const input = structuredClone(request);
+        let fresh = true;
+        const hold = Promise.withResolvers();
+        const pending = observe(input, {
+            timeoutMs: 100, systemOneFn: () => hold.promise, isCurrent: () => fresh
+        });
+        now += 30;
+        t.mock.timers.tick(30);
+        scope.onReviewPause(true);
+        now += 500;
+        t.mock.timers.tick(500);
+        assert.equal(scope.signal.aborted, false);
+        if (change === 'source') input.questions.evidence.criteria.supports = 'changed';
+        if (change === 'newer') fresh = false;
+        scope.onReviewPause(false);
+        assert.equal(scope.signal.aborted, change === 'source' || change === 'newer');
+        if (change === 'after') fresh = false;
+        if (change === 'timeout') {
+            now += 70;
+            t.mock.timers.tick(70);
+            assert.equal(scope.signal.aborted, true);
+            checkResult(await pending, 'timeout');
+        } else {
+            hold.resolve({ ok: true, answers: { evidence: answer } });
+            if (change === 'none') {
+                checkResult(await pending, 'classified', { evidence: { choice: 'supports', confidence: 0.75 } });
+            } else checkResult(await pending, 'stale');
+        }
+    }
 });

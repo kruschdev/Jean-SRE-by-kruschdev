@@ -1,4 +1,4 @@
-import { withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
+import { createInferenceTimer, inferenceReviewParkMs, withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
 import { getHistory, saveHistory, pool } from './db.js';
 import { getMcpTools, callMcpTool, getConnectedServers, initMcpClients } from './mcp-client.js';
 import { chat, resolveModelConfig } from '@krusch/toolkit/llm';
@@ -1013,6 +1013,44 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
     return finalMsg.content;
 }
 
+// Only negotiated loopback sweeps may stream whitespace before the JSON reply.
+// This keeps fetch alive during long reviews without changing the response shape.
+async function serveParkableSweep(res, run, maxParkMs) {
+    if (res.destroyed) return;
+    const controller = new AbortController();
+    const stopped = Promise.withResolvers();
+    const abort = () => { controller.abort(); stopped.resolve(); };
+    const active = createInferenceTimer(600_000, abort);
+    const held = createInferenceTimer(maxParkMs, abort);
+    held.setPaused(true);
+    const onReviewPause = paused => {
+        active.setPaused(paused);
+        held.setPaused(!paused);
+    };
+    const ping = setInterval(() => {
+        if (!res.destroyed && !res.writableEnded) res.write(' ');
+    }, 30_000);
+    res.once('close', abort);
+    try {
+        res.setHeader('X-Jean-Review-Parking', '1');
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        res.write(' ');
+        const reply = await Promise.race([
+            withInferenceWorkload('sweep', run, { signal: controller.signal, onReviewPause }),
+            stopped.promise
+        ]);
+        controller.signal.throwIfAborted();
+        if (!res.destroyed) res.end(JSON.stringify({ reply }));
+    } catch {
+        if (!res.destroyed && !res.writableEnded) res.end(JSON.stringify({ error: 'Sweep request failed' }));
+    } finally {
+        res.off('close', abort);
+        clearInterval(ping);
+        active.clear();
+        held.clear();
+    }
+}
+
 const isMainModule = process.argv[1] === fileURLToPath(import.meta.url);
 
 if (isMainModule) {
@@ -1089,8 +1127,12 @@ if (isMainModule) {
                 const local = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
                 const workload = local && noTools === true && req.body.sweepWorkload === 'emergency'
                     ? 'emergency' : req.body.sweepWorkload === 'sweep' ? 'sweep' : 'interactive';
-                const reply = await withInferenceWorkload(workload, () =>
-                    chatTurn(conversationId, message, { noTools: !!noTools }));
+                const run = () => chatTurn(conversationId, message, { noTools: !!noTools });
+                if (local && workload === 'sweep' && noTools === true && req.body.reviewParking === true) {
+                    const maxParkMs = inferenceReviewParkMs();
+                    if (maxParkMs) return serveParkableSweep(res, run, maxParkMs);
+                }
+                const reply = await withInferenceWorkload(workload, run);
                 res.json({ reply });
             } catch (error) {
                 console.error("Chat error:", error);

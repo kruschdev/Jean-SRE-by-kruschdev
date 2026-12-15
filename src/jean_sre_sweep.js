@@ -4,6 +4,7 @@ import fs from 'fs';
 import { createPgPool } from '@krusch/toolkit/pg';
 import { loadProjectConfig, envOr } from '@krusch/toolkit/config';
 import { resolveModelConfig } from '@krusch/toolkit/llm';
+import { inferenceReviewParkMs } from '@krusch/toolkit/inference-scheduler';
 import { scoutHomelabLegoCandidates } from '@krusch/toolkit/lego-scout';
 import { auditBoilerplateText } from '@krusch/toolkit/catalog';
 import { stageScoutCandidateSpecs, auditRepoBrickLocks } from '@krusch/toolkit/brick-exchange';
@@ -3721,12 +3722,23 @@ function sanitizeRepetitiveReply(rawReply) {
 }
 
 async function sendToAgent(message, { maxRetries = 2, noTools = false, checkpoint, emergency = false } = {}) {
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(URL.parse(AGENT_URL)?.hostname);
+    const parkMs = local && noTools === true && !emergency ? inferenceReviewParkMs() : 0;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         await checkpoint?.();
+        let timeout;
+        let parking = false;
         try {
             const cid = randomUUID();
             const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 600_000); // 10min timeout for deep reasoning
+            const signal = parkMs ? AbortSignal.any([controller.signal, shutdownController.signal]) : controller.signal;
+            signal.throwIfAborted();
+            // Acknowledged requests use the harness's pausable 10-minute clock.
+            // Bound transport time separately, avoiding overflow for large caps.
+            timeout = setTimeout(() => {
+                if (parking) timeout = setTimeout(() => controller.abort(), parkMs);
+                else controller.abort();
+            }, 600_000);
 
             const res = await fetch(`${AGENT_URL}/chat`, {
                 method: 'POST',
@@ -3736,18 +3748,20 @@ async function sendToAgent(message, { maxRetries = 2, noTools = false, checkpoin
                     ...(process.env.JEAN_API_KEY ? { 'x-api-key': process.env.JEAN_API_KEY } : {})
                 },
                 body: JSON.stringify({
-                    conversationId: cid, message, noTools,
+                    conversationId: cid, message, noTools, ...(parkMs && { reviewParking: true }),
                     sweepWorkload: emergency ? 'emergency' : 'sweep'
                 }),
-                signal: controller.signal
+                signal
             });
-            clearTimeout(timeout);
+            parking = !!parkMs && res.headers.get('X-Jean-Review-Parking') === '1';
+            if (!parking) clearTimeout(timeout);
 
             const data = await res.json();
             const reply = sanitizeRepetitiveReply(data.reply || '');
 
             // Reject empty/undefined responses — retry
             if (!reply || reply.length < 30) {
+                if (parking) throw new Error('Parkable sweep returned no usable reply');
                 console.warn(`[Agent] Empty response (attempt ${attempt + 1}/${maxRetries + 1}, ${reply.length} chars)`);
                 if (attempt < maxRetries) { await sleep(5000); continue; }
                 return '[Agent returned empty response after retries]';
@@ -3768,9 +3782,13 @@ async function sendToAgent(message, { maxRetries = 2, noTools = false, checkpoin
 
             return reply;
         } catch (e) {
+            // An interrupted request may already have dispatched inference.
+            if (parkMs) throw e;
             console.error(`[Agent] Request failed (attempt ${attempt + 1}): ${e.message}`);
             if (attempt < maxRetries) { await sleep(5000); continue; }
             return `[Agent request failed: ${e.message}]`;
+        } finally {
+            clearTimeout(timeout);
         }
     }
     return '[Agent: all retries exhausted]';
