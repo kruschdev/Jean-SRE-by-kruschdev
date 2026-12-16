@@ -32,6 +32,8 @@ import { openSqliteDb } from '@krusch/toolkit/sqlite';
 
 import { beginReviewActivity } from './review-priority.js';
 import { countReviewProgress, createPrShadow } from './pr-shadow.js';
+import { createPhase3 } from './phase3.js';
+import { compactReview } from './phase3-compact.js';
 
 const observeReview = createPrShadow();
 const __filename = fileURLToPath(import.meta.url);
@@ -719,8 +721,25 @@ export async function auditPullRequestWithChairs(options) {
 
 // Checkpoints are an internal input. Only the GitHub review path can supply them
 // after checking the saved verdict, revision and review settings.
-function runChairAudit(options, progress, checkLimit) {
-    return withInferenceWorkload('github', () => runReviewChecks(options, progress, checkLimit));
+function runChairAudit(options, progress, checkLimit, trace) {
+    return withInferenceWorkload('github', () => runReviewChecks(options, progress, checkLimit, trace));
+}
+
+// A single complete docs-only window. Check both sides of the diff so a
+// rename from code cannot masquerade as a docs edit via the +++ path.
+function compactCandidate(pr, plan, omitted, unlisted) {
+    if (omitted || unlisted || plan.omitted || plan.windows.length !== 1 ||
+        (pr.changed_files != null && pr.changed_files !== plan.files.length)) return null;
+    const files = plan.files.map(entry => entry.file);
+    const candidate = compactReview({ title: pr.title, body: pr.body, files });
+    if (!candidate.savedChars) return null;
+    for (const { file, rows } of plan.files) {
+        if (rows.some(line =>
+            (line.startsWith('diff --git ') && line !== 'diff --git a/' + file + ' b/' + file) ||
+            (line.startsWith('--- ') && line !== '--- a/' + file && line !== '--- /dev/null') ||
+            /^(?:rename |copy |old mode |new mode |new file mode (?!100644))/.test(line))) return null;
+    }
+    return candidate;
 }
 
 async function runReviewChecks({
@@ -735,7 +754,7 @@ async function runReviewChecks({
     systemOneFn = systemOne,
     readSource = async () => null,
     ...options
-}, progress, checkLimit = 6) {
+}, progress, checkLimit = 6, trace) {
     const { maxWindows, secondChairUrl, firstChairUrl, primaryModel, refereeModel, systemOneUrl, refereeMode } = {
         ...reviewSettings(), ...options,
     };
@@ -826,8 +845,11 @@ async function runReviewChecks({
     let failedWindows = 0;
     let reusedWindows = 0;
     let retries = 0;
-    async function ask(system, input, config) {
-        const run = maxTokens => chatJsonFn(system, input, { ...config, maxTokens }, { fetchImpl: fetchReviewCompletion });
+    const compact = trace && compactCandidate(pr, plan, omittedPatchEntries.length, unlistedFilesCount);
+    const measure = (stage, fn, index) => trace ? trace.measure(stage, fn, index) : fn();
+    async function ask(system, input, config, index) {
+        const run = maxTokens => measure(system === PRIMARY_PROMPT ? 'window' : 'referee',
+            () => chatJsonFn(system, input, { ...config, maxTokens }, { fetchImpl: fetchReviewCompletion }), index);
         try {
             return await run(6144);
         } catch (error) {
@@ -840,21 +862,36 @@ async function runReviewChecks({
     for (const [index, batch] of plan.windows.entries()) {
         models.add(primaryModel);
         let response;
+        const cached = progress?.windows[index];
+        const applied = Boolean(!cached && compact && trace.apply);
+        let inputChars = 0;
         try {
-            if (progress?.windows[index]) reusedWindows++;
-            response = progress?.windows[index] ?? await ask(PRIMARY_PROMPT, [
-                'PR #' + pr.number + ' ' + pr.title,
-                sliceUtf16Safe(pr.body, 2500), governance, batch.text,
-            ].join('\n\n'), {
-                provider: 'ollama', model: primaryModel, apiUrl: normalizeCompletionsUrl(secondChairUrl),
-                temperature: 0.2,
-            });
+            if (cached) {
+                reusedWindows++;
+                response = cached;
+            } else {
+                const input = [
+                    'PR #' + pr.number + ' ' + pr.title,
+                    sliceUtf16Safe(applied ? compact.body : pr.body, 2500), governance, batch.text,
+                ].join('\n\n');
+                inputChars = input.length;
+                response = await ask(PRIMARY_PROMPT, input, {
+                    provider: 'ollama', model: primaryModel, apiUrl: normalizeCompletionsUrl(secondChairUrl),
+                    temperature: 0.2,
+                }, index);
+            }
         } catch (error) {
             if (!retryableReviewError(error)) throw error;
             failedWindows++;
             incomplete.add('Primary review incomplete after retry');
             for (const file of batch.files.keys()) skipped.add(file);
             continue;
+        } finally {
+            trace?.record('window', {
+                index, inputChars, findings: Array.isArray(response?.findings) ? response.findings.length : 0,
+                savedChars: cached ? 0 : compact?.savedChars ?? 0, applied,
+                route: cached ? 'reuse' : compact ? 'compact' : 'full',
+            });
         }
         for (const file of batch.files.keys()) reviewed.add(file);
         if (!Array.isArray(response?.findings)) {
@@ -922,7 +959,7 @@ async function runReviewChecks({
             checked++;
             models.add(refereeModel);
             if (useSystemOneReferee) {
-                const s1 = await adjudicateFindingWithSystemOne({
+                const s1 = await measure('referee', () => adjudicateFindingWithSystemOne({
                     finding,
                     addition,
                     governance,
@@ -930,7 +967,7 @@ async function runReviewChecks({
                     endpoint: systemOneUrl,
                     model: refereeModel,
                     systemOneFn,
-                });
+                }), index);
                 if (s1.verdict === 'dismissed') {
                     if (progress) progress.checks[checkKey] = { dismissed: true };
                     continue;
@@ -953,7 +990,7 @@ async function runReviewChecks({
                 [governance, JSON.stringify(finding), scrubSensitiveText(context)].join('\n\n'), {
                     provider: 'ollama', model: refereeModel, apiUrl: normalizeCompletionsUrl(firstChairUrl),
                     temperature: 0,
-                });
+                }, index);
             if (typeof decision?.reason !== 'string' || !decision.reason.trim()) {
                 throw new Error('Missing referee explanation');
             }
@@ -1414,12 +1451,16 @@ export async function reviewPullRequest({
 
         const isPrivateRepo = Boolean(pr.base?.repo?.private ?? true);
         const settings = reviewSettings();
+        const trace = dryRun ? null : createPhase3('github');
         const cacheFingerprintInputs = omittedPatchEntries.length > 0 || unlistedFilesCount > 0
             ? [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText,
                 omittedPatchEntries, unlistedFilesCount, governanceText,
                 isPrivateRepo, protectedPatterns, settings, PRIMARY_PROMPT, REFEREE_PROMPT]
             : [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText, governanceText,
                 isPrivateRepo, protectedPatterns, settings, PRIMARY_PROMPT, REFEREE_PROMPT];
+        // Dry resumes validate the same checkpoint without emitting telemetry.
+        if (trace?.apply || (dryRun && resume && process.env.JEAN_PR_PHASE3A === '1' &&
+            process.env.JEAN_PR_PHASE3B === '1')) cacheFingerprintInputs.push('compact-review-v1');
         const cache = stateDb && (resume || !dryRun) && verificationCache(
             stateDb, `verification:v1:${fullName}#${prNum}`,
             cacheFingerprintInputs, resume
@@ -1451,7 +1492,7 @@ export async function reviewPullRequest({
             protectedPatterns,
             chatJsonFn,
             systemOneFn,
-        }, cache?.progress, resumeChecks);
+        }, cache?.progress, resumeChecks, trace);
 
         const body = formatReviewMarkdown({ audit, headSha });
         const isSelfAuthorInTokenMode =
@@ -1548,8 +1589,18 @@ export async function reviewPullRequest({
         }
 
         // Advisory telemetry cannot affect the GitHub result or its durable checkpoint.
+        if (trace) {
+            const { windows, pendingWork, reusedWindows, reusedChecks, retries, failedWindows, omitted } =
+                audit.coverage ?? {};
+            trace.record('review', {
+                windows, pendingWork, reusedWindows, reusedChecks, retries, failedWindows, omitted,
+                verdict: audit.verdict, partial: audit.diffTruncated, findings: audit.findings.length,
+            });
+        }
         if (!dryRun && audit.coverage) {
             const observation = { audit, resume, before, after: countReviewProgress(cache?.progress) };
+            // Trace stays private when an observer spreads or serializes its input.
+            if (trace) Object.defineProperty(observation, 'trace', { value: trace });
             void Promise.resolve().then(() => observePrShadow(observation)).catch(() => {});
         }
 

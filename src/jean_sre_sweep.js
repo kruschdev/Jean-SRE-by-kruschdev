@@ -12,6 +12,8 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { dirname, join, extname, basename } from 'path';
 import os from 'os';
 import { reviewActive } from './review-priority.js';
+import { createPhase3 } from './phase3.js';
+import { compactEvidence } from './phase3-compact.js';
 import { createSweepShadow } from './sweep-shadow.js';
 import { extractSymbolsAndImports } from './ast-chunker.js';
 
@@ -3721,9 +3723,12 @@ function sanitizeRepetitiveReply(rawReply) {
     return cleaned.join('\n').trim();
 }
 
-async function sendToAgent(message, { maxRetries = 2, noTools = false, checkpoint, emergency = false } = {}) {
+async function sendToAgent(message, { maxRetries = 2, noTools = false, checkpoint, emergency = false, trace, stage } = {}) {
     const local = ['localhost', '127.0.0.1', '[::1]'].includes(URL.parse(AGENT_URL)?.hostname);
-    const parkMs = local && noTools === true && !emergency ? inferenceReviewParkMs() : 0;
+    const routine = local && noTools === true && !emergency;
+    const parkMs = routine ? inferenceReviewParkMs() : 0;
+    const correlation = routine && typeof trace?.id === 'string' && ['thinker', 'implementer'].includes(stage)
+        ? createPhase3('sweep', process.env, trace.id) : null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         await checkpoint?.();
         let timeout;
@@ -3749,6 +3754,7 @@ async function sendToAgent(message, { maxRetries = 2, noTools = false, checkpoin
                 },
                 body: JSON.stringify({
                     conversationId: cid, message, noTools, ...(parkMs && { reviewParking: true }),
+                    ...(correlation && { phase3Id: correlation.id, phase3Stage: stage }),
                     sweepWorkload: emergency ? 'emergency' : 'sweep'
                 }),
                 signal
@@ -4045,6 +4051,8 @@ async function runActiveSweep() {
         const checkpoint = activeEmergency ? undefined : yieldToReview;
         if (checkpoint && !await waitForReview()) continue;
 
+        const localAgent = ['localhost', '127.0.0.1', '[::1]'].includes(URL.parse(AGENT_URL)?.hostname);
+        const trace = !activeEmergency && localAgent ? createPhase3('sweep') : null;
         const phaseLabel = isInfraMode
             ? `INFRA SWEEP (Cycle ${cycle}) - ${activeEmergency ? activeEmergency.node + '/' + activeEmergency.type : getCurrentInfraTarget().node + '/' + getCurrentInfraTarget().focus}`
             : `SWEEP (Cycle ${cycle}) - ${getCurrentProject()} [${getCurrentPhase()}]${colabStatus.active ? ` [⚡ G4 ${colabStatus.model}]` : ''}`;
@@ -4141,7 +4149,7 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                     infraSkillPlaybook ? `**Active Infra Skill Playbook (\`/jean-self-healing-infra\`):**\n${infraSkillPlaybook}` : ''
                 ].filter(Boolean).join('\n\n');
                 const infraThinkerPrompt = buildInfraThinkerPrompt(infraCycleContext, inflight.block, infraTarget, infraDriftWarning);
-                const infraThinkerReply = await sendToAgent(infraThinkerPrompt, { noTools: true, checkpoint, emergency: !!activeEmergency });
+                const infraThinkerReply = await sendToAgent(infraThinkerPrompt, { noTools: true, checkpoint, trace, stage: 'thinker', emergency: !!activeEmergency });
                 console.log(`[Sweep ${cycle}] Thinker produced ${infraThinkerReply.length} chars`);
                 await logInfraCycle(cycle, `INFRA-THINK (${infraTarget.node}/${infraTarget.focus})`, infraThinkerPrompt, infraThinkerReply);
 
@@ -4208,14 +4216,14 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                 // Infra history spans unrelated targets. Only compare this cycle's evidence.
                 await checkpoint?.();
                 observeShadow({
-                    cycle, thinkerReply: infraThinkerReply, dispatched: infraDispatched,
+                    trace, cycle, thinkerReply: infraThinkerReply, dispatched: infraDispatched,
                     parsedIntents: infraParsedIntents, recentInstructions: [], topicCycleCount: 0, consecutiveDriftCycles: 0
                 });
 
                 // Step 3: IMPLEMENTER (infra-specific synthesis)
                 console.log(`[Sweep ${cycle}] Step 3: IMPLEMENTER (infra report synthesis)...`);
                 const infraImplementerPrompt = buildInfraImplementerPrompt(infraThinkerReply, infraDispatched, inflight.block, infraTarget, infraParsedIntents);
-                const infraImplementerReply = await sendToAgent(infraImplementerPrompt, { noTools: true, checkpoint, emergency: !!activeEmergency });
+                const infraImplementerReply = await sendToAgent(infraImplementerPrompt, { noTools: true, checkpoint, trace, stage: 'implementer', emergency: !!activeEmergency });
                 console.log(`[Sweep ${cycle}] Implementer produced ${infraImplementerReply.length} chars`);
 
                 await persistInflight(infraImplementerReply, cycle);
@@ -4270,7 +4278,7 @@ Select Sentinel tools to analyze the health of the target node and identify any 
                 // Step 1: THINKER
                 console.log(`[Sweep ${cycle}] Step 1: THINKER (companion verification)...`);
                 const companionThinkerPrompt = buildCompanionThinkerPrompt(companionProjectContext, activeIDEInflight, telemetryString, targetProject, projectPath);
-                const companionThinkerReply = await sendToAgent(companionThinkerPrompt, { noTools: true, checkpoint });
+                const companionThinkerReply = await sendToAgent(companionThinkerPrompt, { noTools: true, checkpoint, trace, stage: 'thinker' });
                 console.log(`[Sweep ${cycle}] Thinker produced ${companionThinkerReply.length} chars`);
                 await logInfraCycle(cycle, `COMPANION-THINK (${targetProject})`, companionThinkerPrompt, companionThinkerReply);
 
@@ -4284,14 +4292,14 @@ Select Sentinel tools to analyze the health of the target node and identify any 
 
                 await checkpoint?.();
                 observeShadow({
-                    cycle, thinkerReply: companionThinkerReply, dispatched, parsedIntents,
+                    trace, cycle, thinkerReply: companionThinkerReply, dispatched, parsedIntents,
                     recentInstructions: [], topicCycleCount: 0, consecutiveDriftCycles: 0
                 });
 
                 // Step 3: IMPLEMENTER
                 console.log(`[Sweep ${cycle}] Step 3: IMPLEMENTER (companion report)...`);
                 const companionImplementerPrompt = buildCompanionImplementerPrompt(companionThinkerReply, dispatched, activeIDEInflight, targetProject);
-                const companionImplementerReply = await sendToAgent(companionImplementerPrompt, { noTools: true, checkpoint });
+                const companionImplementerReply = await sendToAgent(companionImplementerPrompt, { noTools: true, checkpoint, trace, stage: 'implementer' });
                 console.log(`[Sweep ${cycle}] Implementer produced ${companionImplementerReply.length} chars`);
 
                 await persistInflight(companionImplementerReply, cycle, targetProject);
@@ -4388,7 +4396,7 @@ function getPhaseScopedChecklist(fullText, phase) {
             const enrichedCycleContext = [cycleContext, projectAuditContext, localExtContext].filter(Boolean).join('\n\n');
 
             const thinkerPrompt = buildThinkerPrompt(enrichedCycleContext, inflight.block, inflight.goal, workflow, driftWarning, targetProject, projectPath, phase, phaseNum, totalPhases, sessionInputDocument, recentInstructions);
-            const thinkerReply = await sendToAgent(thinkerPrompt, { noTools: true, checkpoint });
+            const thinkerReply = await sendToAgent(thinkerPrompt, { noTools: true, checkpoint, trace, stage: 'thinker' });
             console.log(`[Sweep ${cycle}] Thinker produced ${thinkerReply.length} chars`);
 
             // ── Update Investigation Tracker (scoped per project+phase in code audit mode) ──
@@ -4474,7 +4482,7 @@ function getPhaseScopedChecklist(fullText, phase) {
             if (!isSynthesisPhase) {
                 await checkpoint?.();
                 observeShadow({
-                    cycle, thinkerReply, dispatched, parsedIntents, recentInstructions,
+                    trace, cycle, thinkerReply, dispatched, parsedIntents, recentInstructions,
                     topicCycleCount, consecutiveDriftCycles
                 });
             }
@@ -4507,14 +4515,24 @@ function getPhaseScopedChecklist(fullText, phase) {
                 }
             }
             const implementerGroundTruth = [liveTestSuiteSummary, localImplContext, rawImplGroundTruth].filter(Boolean).join('\n\n');
-            const implementerPrompt = buildImplementerPrompt(thinkerReply, dispatched, inflight.block, parsedIntents, {
+            let evidence = dispatched;
+            if (trace && !isSynthesisPhase) {
+                const { items, savedChars } = compactEvidence(dispatched);
+                const applied = trace.apply && savedChars > 0;
+                if (applied) evidence = items;
+                trace.record('implementer', {
+                    route: savedChars > 0 ? 'compact' : 'full', savedChars, applied,
+                    pendingWork: dispatched.some(job => job.status === 'pending_review')
+                });
+            }
+            const implementerPrompt = buildImplementerPrompt(thinkerReply, evidence, inflight.block, parsedIntents, {
                 targetProject,
                 phase,
                 phaseNum,
                 totalPhases,
                 groundTruthVerification: implementerGroundTruth
             });
-            const implementerReply = await sendToAgent(implementerPrompt, { noTools: true, checkpoint });
+            const implementerReply = await sendToAgent(implementerPrompt, { noTools: true, checkpoint, trace, stage: 'implementer' });
             console.log(`[Sweep ${cycle}] Implementer produced ${implementerReply.length} chars`);
 
             // Save evidence-grounded checkpoint from Implementer output (fallback to Thinker only if Implementer failed)

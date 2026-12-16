@@ -1,3 +1,4 @@
+import { createPhase3 } from './phase3.js';
 import { buildShadowRequest } from './shadow-questions.js';
 import { decideShadow } from './shadow-decide.js';
 
@@ -14,23 +15,25 @@ function shadowEndpoint(env) {
 
 /**
  * Create one observer per sweep loop. Busy cycles are dropped, never queued.
- * Only the cycle number and the validated decision envelope reach telemetry.
+ * Phase 3 proposals are separate from the legacy cycle and decision envelope.
  */
 export function createSweepShadow({ env = process.env, systemOneFn, log = console.log } = {}) {
     const endpoint = shadowEndpoint(env);
     let busy = false;
     let superseded = false;
 
-    async function classify(input) {
+    async function classify(input, trace) {
         try {
             const { cycle } = input;
-            if (!Number.isSafeInteger(cycle)) return;
+            if (!Number.isSafeInteger(cycle)) return trace?.decision({ summary: 'invalid' });
             const request = buildShadowRequest(input);
-            if (!request) return;
+            if (!request) return trace?.decision({ summary: 'skipped' });
             // Rebuild only the bounded evidence the classifier actually saw.
             const isCurrent = () => !superseded && input.cycle === cycle &&
                 buildShadowRequest(input)?.state === request.state;
-            const result = await decideShadow(request, { endpoint, systemOneFn, isCurrent });
+            const run = () => decideShadow(request, { endpoint, systemOneFn, isCurrent });
+            const result = await (trace ? trace.measure('shadow', run) : run());
+            trace?.decision(result);
             await log(JSON.stringify({ cycle, mode: 'shadow', ...result }));
         } catch {
             // A malformed observation or failed log sink must never interrupt the sweep.
@@ -40,15 +43,25 @@ export function createSweepShadow({ env = process.env, systemOneFn, log = consol
     }
 
     return function observe(input) {
-        if (!endpoint || !input) return;
+        if (!input) return;
+        // Explicit null opts emergencies out of correlation, preserving existing shadow behavior.
+        let trace;
+        try {
+            if (env.JEAN_SWEEP_PHASE3A === '1') {
+                const candidate = input.trace;
+                if (candidate === undefined) trace = createPhase3('sweep', env, undefined, log);
+                else if (typeof candidate?.measure === 'function' && typeof candidate.decision === 'function') trace = candidate;
+            }
+        } catch { /* Correlation is optional. */ }
+        if (!endpoint) return trace?.decision({ summary: 'disabled' });
         if (busy) {
             try {
                 if (!superseded && Number.isSafeInteger(input.cycle) && buildShadowRequest(input)) superseded = true;
             } catch { /* Ignore malformed observations. */ }
-            return;
+            return trace?.decision({ summary: 'busy' });
         }
         superseded = false;
         busy = true;
-        void classify(input);
+        void classify(input, trace);
     };
 }

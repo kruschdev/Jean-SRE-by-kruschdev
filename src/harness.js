@@ -1,3 +1,4 @@
+import { createPhase3 } from './phase3.js';
 import { createInferenceTimer, inferenceReviewParkMs, withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
 import { getHistory, saveHistory, pool } from './db.js';
 import { getMcpTools, callMcpTool, getConnectedServers, initMcpClients } from './mcp-client.js';
@@ -1127,8 +1128,16 @@ if (isMainModule) {
                 const local = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1';
                 const workload = local && noTools === true && req.body.sweepWorkload === 'emergency'
                     ? 'emergency' : req.body.sweepWorkload === 'sweep' ? 'sweep' : 'interactive';
-                const run = () => chatTurn(conversationId, message, { noTools: !!noTools });
-                if (local && workload === 'sweep' && noTools === true && req.body.reviewParking === true) {
+                const routine = local && workload === 'sweep' && noTools === true;
+                const { phase3Id, phase3Stage } = req.body;
+                const trace = routine && typeof phase3Id === 'string' && ['thinker', 'implementer'].includes(phase3Stage)
+                    ? createPhase3('sweep', process.env, phase3Id) : null;
+                const turn = () => chatTurn(conversationId, message, { noTools: !!noTools });
+                const run = trace ? () => {
+                    trace.record(phase3Stage, { inputChars: message.length });
+                    return trace.measure(phase3Stage, turn);
+                } : turn;
+                if (routine && req.body.reviewParking === true) {
                     const maxParkMs = inferenceReviewParkMs();
                     if (maxParkMs) return serveParkableSweep(res, run, maxParkMs);
                 }
