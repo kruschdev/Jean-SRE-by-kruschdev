@@ -9,6 +9,7 @@ import {
     readJsonWithTimeout,
     readTextWithTimeout,
 } from '@krusch/toolkit/security';
+import { openSqliteDb } from '@krusch/toolkit/sqlite';
 
 import {
     ensurePrMemorySchema,
@@ -31,6 +32,16 @@ const USER_AGENT = 'jean-sre-pr-reviewer/1.1';
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DIRECTIVE_FP_RE = /@jean\s+(?:fp|false[-_ ]?positive)(?:\s*[:\-]\s*(.+))?/i;
 const DIRECTIVE_TP_RE = /@jean\s+(?:tp|true[-_ ]?positive)(?:\s*[:\-]\s*(.+))?/i;
+const DEFAULT_TELEMETRY_SECRET_RE = new RegExp(
+    '(?:' +
+        'AIza' + 'Sy[A-Za-z0-9_-]{33}' +
+        '|sk-[A-Za-z0-9_-]{20,}' +
+        '|ghp_[A-Za-z0-9]{20,}' +
+        '|github_pat_[A-Za-z0-9_]{20,}' +
+        '|xox[baprs]-[A-Za-z0-9-]{10,}' +
+        '|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----' +
+    ')'
+);
 
 /**
  * Create the local calibration & training-trajectory table idempotently.
@@ -128,7 +139,7 @@ function makeExampleKey(parts) {
  * Always fails open.
  *
  * @param {object} params
- * @returns {{recorded: number, autoLabeledFp: number, pending: number}}
+ * @returns {{recorded: number, autoLabeledFp: number, pending: number, uncertain: number}}
  */
 export function recordReviewTelemetry({
     stateDb,
@@ -143,7 +154,7 @@ export function recordReviewTelemetry({
     nowMs = Date.now(),
     log = console.error,
 }) {
-    const stats = { recorded: 0, autoLabeledFp: 0, pending: 0 };
+    const stats = { recorded: 0, autoLabeledFp: 0, pending: 0, uncertain: 0 };
     if (!stateDb || !repo || !Number.isInteger(Number(prNumber)) || !headSha) return stats;
 
     const prNum = Number(prNumber);
@@ -171,16 +182,18 @@ export function recordReviewTelemetry({
 
             const isAutoFp =
                 cand.kind === 'primary_dismissed' || cand.kind === 'primary_arithmetic_contradiction';
-            const outcome = isAutoFp ? 'false_positive' : 'pending';
+            const isUncertain = cand.kind === 'primary_uncertain';
+            const outcome = isAutoFp ? 'false_positive' : isUncertain ? 'uncertain' : 'pending';
             const outcomeSource =
                 cand.kind === 'primary_dismissed'
                     ? 'referee_dismissed'
                     : cand.kind === 'primary_arithmetic_contradiction'
                         ? 'arithmetic_contradiction'
-                        : null;
-            const outcomeReason = isAutoFp
-                ? sanitizeMemoryField(cand.finding?.reason || '', 240)
-                : null;
+                        : isUncertain
+                            ? 'referee_uncertain'
+                            : null;
+            const outcomeReason =
+                isAutoFp || isUncertain ? sanitizeMemoryField(cand.finding?.reason || '', 240) : null;
             const chosenOutputJson = isAutoFp
                 ? JSON.stringify({ summary: 'No blocking defects in reviewed window.', findings: [] })
                 : null;
@@ -224,6 +237,7 @@ export function recordReviewTelemetry({
             if (info.changes > 0) {
                 stats.recorded++;
                 if (isAutoFp) stats.autoLabeledFp++;
+                else if (isUncertain) stats.uncertain++;
                 else stats.pending++;
             }
 
@@ -628,6 +642,18 @@ function confidenceBucketFor(prob) {
     return '0.95-1.00';
 }
 
+function uncertainBucketFor(prob) {
+    if (typeof prob !== 'number' || !Number.isFinite(prob)) return 'unknown';
+    if (prob < 0.50) return '<0.50';
+    if (prob < 0.55) return '0.50-0.55';
+    if (prob < 0.65) return '0.55-0.65';
+    return '>=0.65';
+}
+
+function meanOrNull(sum, count) {
+    return count > 0 ? Number((sum / count).toFixed(4)) : null;
+}
+
 /**
  * Compute offline precision & System-1 confidence calibration statistics from `pr_training_examples`.
  *
@@ -646,9 +672,26 @@ export function buildCalibrationReport(stateDb, { repo = null } = {}) {
     const bySource = {};
     const bucketOrder = ['<0.65', '0.65-0.75', '0.75-0.85', '0.85-0.95', '0.95-1.00'];
     const bucketMap = new Map(bucketOrder.map((b) => [b, { bucket: b, total: 0, truePositives: 0, falsePositives: 0, precision: null }]));
+    const uncertainOrder = ['<0.50', '0.50-0.55', '0.55-0.65', '>=0.65', 'unknown'];
+    const uncertainMap = new Map(
+        uncertainOrder.map((b) => [
+            b,
+            {
+                bucket: b,
+                count: 0,
+                confSum: 0,
+                confCount: 0,
+                failSum: 0,
+                failCount: 0,
+                guardsSum: 0,
+                guardsCount: 0,
+            },
+        ])
+    );
 
     let exportableSft = 0;
     let exportableDpo = 0;
+    let uncertainTotal = 0;
 
     for (const row of rows) {
         byKind[row.kind] = (byKind[row.kind] || 0) + 1;
@@ -664,6 +707,27 @@ export function buildCalibrationReport(stateDb, { repo = null } = {}) {
                 b.total++;
                 if (row.outcome === 'true_positive') b.truePositives++;
                 else b.falsePositives++;
+            }
+        }
+
+        if (row.kind === 'primary_uncertain') {
+            uncertainTotal++;
+            const uKey = uncertainBucketFor(row.prob_confirmed);
+            const ub = uncertainMap.get(uKey);
+            if (ub) {
+                ub.count++;
+                if (typeof row.prob_confirmed === 'number' && Number.isFinite(row.prob_confirmed)) {
+                    ub.confSum += row.prob_confirmed;
+                    ub.confCount++;
+                }
+                if (typeof row.prob_failure === 'number' && Number.isFinite(row.prob_failure)) {
+                    ub.failSum += row.prob_failure;
+                    ub.failCount++;
+                }
+                if (typeof row.prob_guards === 'number' && Number.isFinite(row.prob_guards)) {
+                    ub.guardsSum += row.prob_guards;
+                    ub.guardsCount++;
+                }
             }
         }
 
@@ -686,6 +750,18 @@ export function buildCalibrationReport(stateDb, { repo = null } = {}) {
         confidenceBuckets.push(b);
     }
 
+    const uncertainBuckets = [];
+    for (const ub of uncertainMap.values()) {
+        if (ub.bucket === 'unknown' && ub.count === 0) continue;
+        uncertainBuckets.push({
+            bucket: ub.bucket,
+            count: ub.count,
+            avgConfirmedProb: meanOrNull(ub.confSum, ub.confCount),
+            avgFailureProb: meanOrNull(ub.failSum, ub.failCount),
+            avgGuardsProb: meanOrNull(ub.guardsSum, ub.guardsCount),
+        });
+    }
+
     return {
         repo: repo || 'all',
         totalExamples: rows.length,
@@ -693,6 +769,10 @@ export function buildCalibrationReport(stateDb, { repo = null } = {}) {
         byOutcome,
         bySource,
         confidenceBuckets,
+        uncertainBoundary: {
+            total: uncertainTotal,
+            buckets: uncertainBuckets,
+        },
         exportableSft,
         exportableDpo,
     };
@@ -791,4 +871,77 @@ export function exportLocalTrainingDatasets(
         dpoPath,
         skippedSecrets,
     };
+}
+
+/**
+ * Daily non-fatal export bridge for `scripts/optimize_jean_daily.js`.
+ * Reads `data/pr-reviewer.sqlite` (read-only during `dryRun`) and exports
+ * scrubbed local ChatML SFT and DPO datasets into `data/distillation/`.
+ *
+ * @param {object} [options]
+ * @returns {object}
+ */
+export function runDailyPrTrainingExport({
+    dbPath = path.join(PROJECT_ROOT, 'data', 'pr-reviewer.sqlite'),
+    outDir = path.join(PROJECT_ROOT, 'data', 'distillation'),
+    dryRun = false,
+    secretRe = DEFAULT_TELEMETRY_SECRET_RE,
+} = {}) {
+    if (!dbPath || !fs.existsSync(dbPath)) {
+        return { ok: true, skipped: true, reason: 'PR reviewer DB not present' };
+    }
+    let stateDb = null;
+    try {
+        stateDb = openSqliteDb(dbPath, dryRun ? { readOnly: true } : {});
+        if (dryRun) {
+            const table = stateDb.queryOne(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pr_training_examples'"
+            );
+            if (!table) {
+                return {
+                    ok: true,
+                    skipped: true,
+                    dryRun: true,
+                    reason: 'pr_training_examples table not initialized',
+                };
+            }
+            const report = buildCalibrationReport({
+                query: (...args) => stateDb.query(...args),
+                exec: () => {},
+            });
+            return {
+                ok: true,
+                skipped: false,
+                dryRun: true,
+                totalExamples: report.totalExamples,
+                uncertainTotal: report.uncertainBoundary.total,
+                exportableSft: report.exportableSft,
+                exportableDpo: report.exportableDpo,
+            };
+        }
+        const report = buildCalibrationReport(stateDb);
+        const exported = exportLocalTrainingDatasets(stateDb, { outDir, secretRe });
+        return {
+            ok: true,
+            skipped: false,
+            dryRun: false,
+            totalExamples: report.totalExamples,
+            uncertainTotal: report.uncertainBoundary.total,
+            exportableSft: report.exportableSft,
+            exportableDpo: report.exportableDpo,
+            sftCount: exported.sftCount,
+            dpoCount: exported.dpoCount,
+            skippedSecrets: exported.skippedSecrets,
+            sftPath: exported.sftPath,
+            dpoPath: exported.dpoPath,
+        };
+    } catch (err) {
+        return {
+            ok: true,
+            skipped: true,
+            reason: `Non-fatal PR training export error: ${String(err?.message || err).slice(0, 140)}`,
+        };
+    } finally {
+        stateDb?.close?.();
+    }
 }

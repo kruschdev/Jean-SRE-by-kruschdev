@@ -1954,3 +1954,97 @@ test('parseReviewerCliArgs accepts --calibration, --export-training, --harvest-f
     assert.throws(() => parseReviewerCliArgs(['--export-training', '--daemon']));
     assert.throws(() => parseReviewerCliArgs(['--harvest-feedback', '--repo', 'Acme/Platform']));
 });
+
+test('reviewPullRequest logs borderline System-1 uncertain candidate without requesting changes when telemetryEnabled', async () => {
+    const stateDb = openReviewStateDb(':memory:');
+    const targetFile = 'packages/core/src/calc.ts';
+    const sourceCode = 'export function calc(n: number) {\n  return n > 0 ? n : 0;\n}';
+    const diffText = [
+        `diff --git a/${targetFile} b/${targetFile}`,
+        'new file mode 100644',
+        '--- /dev/null',
+        `+++ b/${targetFile}`,
+        '@@ -0,0 +1,3 @@',
+        '+export function calc(n: number) {',
+        '+  return n > 0 ? n : 0;',
+        '+}',
+        '',
+    ].join('\n');
+    const prPayload = {
+        number: 73,
+        state: 'open',
+        title: 'Add calc helper',
+        body: 'Borderline test',
+        html_url: 'https://github.com/Acme/Platform/pull/73',
+        user: { login: 'dev-user' },
+        base: { ref: 'main', sha: '0000000000000000000000000000000000000000', repo: { full_name: 'Acme/Platform' } },
+        head: { ref: 'feat/calc', sha: 'dddddddddddddddddddddddddddddddddddddddd', repo: { full_name: 'Acme/Platform' } },
+        changed_files: 1,
+        additions: 3,
+        deletions: 0,
+    };
+
+    try {
+        const res = await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 73,
+            stateDb,
+            telemetryEnabled: true,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl: async (url, init = {}) => {
+                if (init.method === 'POST' && url.endsWith('/pulls/73/reviews')) {
+                    return jsonResponse(200, { id: 889, html_url: 'https://github.com/Acme/Platform/pull/73#pullrequestreview-889' });
+                }
+                if (init.method === 'POST' && url.includes('/statuses/')) {
+                    return jsonResponse(201, {});
+                }
+                if (url.endsWith('/pulls/73')) {
+                    if (init.headers?.Accept?.includes('diff')) return new Response(diffText, { status: 200 });
+                    return jsonResponse(200, prPayload);
+                }
+                if (url.includes(`/contents/${targetFile}`)) {
+                    return new Response(sourceCode, { status: 200 });
+                }
+                if (url.includes('/issues/73/comments') || url.includes('/pulls/73/reviews') || url.includes('/pulls/73/comments')) {
+                    return jsonResponse(200, []);
+                }
+                return jsonResponse(404, {});
+            },
+            chatJsonFn: async () => ({
+                summary: 'Checked calc.ts',
+                findings: [
+                    {
+                        severity: 'WARNING',
+                        file: targetFile,
+                        line: 2,
+                        rule: 'NAN-BORDER',
+                        trigger: 'calc(NaN)',
+                        description: 'NaN falls through ternary to 0, possibly masking invalid input.',
+                    },
+                ],
+            }),
+            systemOneFn: async () => ({
+                answers: {
+                    verdict: { choice: 'uncertain', probabilities: { confirmed: 0.58, dismissed: 0.30, uncertain: 0.12 } },
+                    has_concrete_failure: { noul: 0.52 },
+                    guards_prevent_failure: { noul: 0.25 },
+                    severity: { choice: 'WARNING' },
+                },
+            }),
+        });
+
+        assert.notEqual(res.data.verdict, 'CHANGES_REQUESTED');
+        const rows = stateDb.query(
+            'SELECT kind, referee_verdict, prob_confirmed, outcome, outcome_source FROM pr_training_examples WHERE repo = ? AND pr_number = ?',
+            ['Acme/Platform', 73]
+        );
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].kind, 'primary_uncertain');
+        assert.equal(rows[0].referee_verdict, 'uncertain');
+        assert.equal(rows[0].prob_confirmed, 0.58);
+        assert.equal(rows[0].outcome, 'uncertain');
+        assert.equal(rows[0].outcome_source, 'referee_uncertain');
+    } finally {
+        stateDb.close();
+    }
+});

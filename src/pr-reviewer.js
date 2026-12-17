@@ -1025,6 +1025,17 @@ async function runReviewChecks({
                 }
                 if (s1.verdict === 'uncertain') {
                     if (progress) progress.checks[checkKey] = { advisory: s1.reason };
+                    telemetryCandidates.push({
+                        kind: 'primary_uncertain',
+                        file: finding.file,
+                        line: finding.line,
+                        rule: finding.rule,
+                        additionText: addition,
+                        windowPrompt: windowPromptByIndex.get(origin?.[0]) ?? addition,
+                        finding: { ...finding, reason: s1.reason || '' },
+                        refereeVerdict: 'uncertain',
+                        probs: s1.probs ?? null,
+                    });
                     advise(s1.reason);
                     continue;
                 }
@@ -1075,6 +1086,17 @@ async function runReviewChecks({
             }
             if (decision.verdict === 'uncertain') {
                 if (progress) progress.checks[checkKey] = { advisory: decision.reason };
+                telemetryCandidates.push({
+                    kind: 'primary_uncertain',
+                    file: finding.file,
+                    line: finding.line,
+                    rule: finding.rule,
+                    additionText: addition,
+                    windowPrompt: windowPromptByIndex.get(origin?.[0]) ?? addition,
+                    finding: { ...finding, reason: decision.reason || '' },
+                    refereeVerdict: 'uncertain',
+                    probs: null,
+                });
                 advise(decision.reason);
                 continue;
             }

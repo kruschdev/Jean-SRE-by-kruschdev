@@ -22,6 +22,7 @@ import {
     pollPrFeedbackAndOutcomes,
     buildCalibrationReport,
     exportLocalTrainingDatasets,
+    runDailyPrTrainingExport,
 } from '../src/pr-telemetry.js';
 
 function jsonResponse(status, body) {
@@ -435,4 +436,131 @@ test('pollPrFeedbackAndOutcomes guards against untrusted authors, applies @jean 
     assert.equal(dpoRows[0].rejected.length, 1);
     assert.ok(dpoRows.some((r) => r.mode === 'fixer_dpo'));
     assert.ok(dpoRows.some((r) => r.mode === 'precision_dpo'));
+});
+
+test('primary_uncertain telemetry is tracked in uncertainBoundary and excluded from SFT/DPO exports', (t) => {
+    const stateDb = openReviewStateDb(':memory:');
+    t.after(() => stateDb.close());
+
+    const rec = recordReviewTelemetry({
+        stateDb,
+        repo: 'Acme/Platform',
+        prNumber: 77,
+        headSha: 'dddddddddddddddddddddddddddddddddddddddd',
+        primaryPrompt: 'Primary system prompt',
+        primaryModel: 'qwen4-35b-a3b:arete-wave82',
+        candidates: [
+            {
+                kind: 'primary_uncertain',
+                file: 'src/edge.js',
+                line: 14,
+                rule: 'BORDERLINE-GUARD',
+                additionText: 'return cfg?.mode ?? "auto";',
+                windowPrompt: 'File src/edge.js',
+                finding: {
+                    severity: 'WARNING',
+                    file: 'src/edge.js',
+                    line: 14,
+                    rule: 'BORDERLINE-GUARD',
+                    description: 'Possible fallback edge case',
+                    reason: 'System-1 (vllm-d3:q4_k_m): confirmed 58%, dismissed 30%, failure 52%, guards 25%',
+                },
+                refereeVerdict: 'uncertain',
+                probs: { confirmed: 0.58, dismissed: 0.30, failure: 0.52, guards: 0.25 },
+            },
+        ],
+        secretRe: SECRET_ADDITION_RE,
+    });
+    assert.equal(rec.recorded, 1);
+    assert.equal(rec.uncertain, 1);
+    assert.equal(rec.pending, 0);
+    assert.equal(rec.autoLabeledFp, 0);
+
+    const row = stateDb.queryOne('SELECT outcome, outcome_source, prob_confirmed FROM pr_training_examples WHERE pr_number = 77');
+    assert.equal(row.outcome, 'uncertain');
+    assert.equal(row.outcome_source, 'referee_uncertain');
+    assert.equal(row.prob_confirmed, 0.58);
+
+    const report = buildCalibrationReport(stateDb, { repo: 'Acme/Platform' });
+    assert.equal(report.totalExamples, 1);
+    assert.equal(report.exportableSft, 0);
+    assert.equal(report.exportableDpo, 0);
+    assert.equal(report.uncertainBoundary.total, 1);
+    const b55 = report.uncertainBoundary.buckets.find((b) => b.bucket === '0.55-0.65');
+    assert.equal(b55.count, 1);
+    assert.equal(b55.avgConfirmedProb, 0.58);
+    assert.equal(b55.avgFailureProb, 0.52);
+    assert.equal(b55.avgGuardsProb, 0.25);
+
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-uncertain-export-'));
+    t.after(() => fs.rmSync(outDir, { recursive: true, force: true }));
+    const exported = exportLocalTrainingDatasets(stateDb, { repo: 'Acme/Platform', outDir, secretRe: SECRET_ADDITION_RE });
+    assert.equal(exported.sftCount, 0);
+    assert.equal(exported.dpoCount, 0);
+});
+
+test('runDailyPrTrainingExport handles missing DB, read-only dryRun, and live JSONL export safely', (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-daily-export-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const missing = runDailyPrTrainingExport({ dbPath: path.join(tmpDir, 'nonexistent.sqlite'), outDir: tmpDir });
+    assert.equal(missing.ok, true);
+    assert.equal(missing.skipped, true);
+
+    const dbPath = path.join(tmpDir, 'pr-reviewer.sqlite');
+    const outDir = path.join(tmpDir, 'distillation');
+    const stateDb = openReviewStateDb(dbPath);
+    try {
+        recordReviewTelemetry({
+            stateDb,
+            repo: 'Acme/Platform',
+            prNumber: 88,
+            headSha: 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee',
+            primaryPrompt: 'Primary system',
+            candidates: [
+                {
+                    kind: 'primary_dismissed',
+                    file: 'src/noise.js',
+                    line: 3,
+                    rule: 'NOISE-RULE',
+                    additionText: 'const v = 1;',
+                    windowPrompt: 'File src/noise.js',
+                    finding: { severity: 'WARNING', file: 'src/noise.js', line: 3, rule: 'NOISE-RULE', description: 'FP', reason: 'Dismissed' },
+                    refereeVerdict: 'dismissed',
+                    probs: { confirmed: 0.2, dismissed: 0.75, failure: 0.2, guards: 0.5 },
+                },
+                {
+                    kind: 'primary_uncertain',
+                    file: 'src/border.js',
+                    line: 7,
+                    rule: 'BORDER-RULE',
+                    additionText: 'const w = 2;',
+                    windowPrompt: 'File src/border.js',
+                    finding: { severity: 'WARNING', file: 'src/border.js', line: 7, rule: 'BORDER-RULE', description: 'Edge', reason: 'Uncertain' },
+                    refereeVerdict: 'uncertain',
+                    probs: { confirmed: 0.59, dismissed: 0.25, failure: 0.55, guards: 0.3 },
+                },
+            ],
+            secretRe: SECRET_ADDITION_RE,
+        });
+    } finally {
+        stateDb.close();
+    }
+
+    const dry = runDailyPrTrainingExport({ dbPath, outDir, dryRun: true });
+    assert.equal(dry.ok, true);
+    assert.equal(dry.skipped, false);
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.totalExamples, 2);
+    assert.equal(dry.uncertainTotal, 1);
+    assert.equal(dry.exportableDpo, 1);
+    assert.equal(fs.existsSync(path.join(outDir, 'pr_review_dpo_local.jsonl')), false);
+
+    const live = runDailyPrTrainingExport({ dbPath, outDir, dryRun: false });
+    assert.equal(live.ok, true);
+    assert.equal(live.skipped, false);
+    assert.equal(live.dpoCount, 1);
+    assert.equal(live.sftCount, 0);
+    assert.equal(fs.existsSync(live.dpoPath), true);
+    assert.equal(fs.existsSync(live.sftPath), true);
 });
