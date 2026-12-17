@@ -126,6 +126,28 @@ def parse_args() -> argparse.Namespace:
         help="Oversample factor for the agentic tool-calling DPO preference dataset (Wave-6 default: 3x).",
     )
     parser.add_argument(
+        "--pr-review-dataset",
+        default="data/distillation/pr_review_sft_local.jsonl",
+        help="Optional strictly local PR reviewer/fixer SFT JSONL split.",
+    )
+    parser.add_argument(
+        "--pr-review-oversample",
+        type=int,
+        default=2,
+        help="Oversample factor for the optional local PR review SFT split (0 disables).",
+    )
+    parser.add_argument(
+        "--pr-review-dpo-dataset",
+        default="data/distillation/pr_review_dpo_local.jsonl",
+        help="Optional strictly local PR false-positive & fixer-retry DPO JSONL split.",
+    )
+    parser.add_argument(
+        "--pr-review-dpo-oversample",
+        type=int,
+        default=2,
+        help="Oversample factor for the optional local PR review DPO split (0 disables).",
+    )
+    parser.add_argument(
         "--adapter-dir",
         default="",
         help="Optional existing PEFT LoRA checkpoint directory to resume/calibrate.",
@@ -145,6 +167,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dpo-lr", type=float, default=5.0e-6, help="Learning rate for DPO calibration (5e-6).")
     parser.add_argument("--dpo-beta", type=float, default=0.2, help="KL penalty beta for DPOTrainer (0.2 stronger KL anchor).")
     return parser.parse_args()
+
+
+def resolve_optional_pr_review_paths(args: argparse.Namespace) -> tuple[list[str], list[Path]]:
+    """Resolve optional strictly local PR review SFT and DPO JSONL splits when present and non-empty."""
+    sft_paths: list[str] = []
+    dpo_paths: list[Path] = []
+    raw_sft = str(getattr(args, "pr_review_dataset", "") or "").strip()
+    sft_over = min(8, max(0, int(getattr(args, "pr_review_oversample", 0) or 0)))
+    if raw_sft and sft_over > 0:
+        p = Path(raw_sft)
+        if p.is_file() and p.stat().st_size > 0:
+            sft_paths.extend([str(p)] * sft_over)
+
+    raw_dpo = str(getattr(args, "pr_review_dpo_dataset", "") or "").strip()
+    dpo_over = min(8, max(0, int(getattr(args, "pr_review_dpo_oversample", 0) or 0)))
+    if raw_dpo and dpo_over > 0:
+        p = Path(raw_dpo)
+        if p.is_file() and p.stat().st_size > 0:
+            dpo_paths.extend([p] * dpo_over)
+
+    return sft_paths, dpo_paths
 
 
 def _clean_utf8(text: str) -> str:
@@ -697,6 +740,7 @@ def main() -> None:
 
     sft_ds = None
     dpo_ds = None
+    pr_sft_paths, pr_dpo_paths = resolve_optional_pr_review_paths(args)
 
     if args.mode in ("sft", "sft_dpo"):
         dataset_path = Path(args.dataset)
@@ -722,6 +766,10 @@ def main() -> None:
             pinned_files.extend([str(agentic_path)] * ag_over)
             print(f"[QLoRA-Gemma4-31B] Pinning {ag_over}x Wave-6 Agentic SRE + Workspace Tool-Calling split from {agentic_path}", flush=True)
 
+        if pr_sft_paths:
+            pinned_files.extend(pr_sft_paths)
+            print(f"[QLoRA-Gemma4-31B] Pinning {len(pr_sft_paths)}x local PR review SFT split from {pr_sft_paths[0]}", flush=True)
+
         print(f"[QLoRA-Gemma4-31B] Rendering Gemma 4 chat template dataset (max_seq_length={args.max_seq_length}, max_chars={max_chars})...", flush=True)
         sft_ds = load_chatml_dataset(
             data_files,
@@ -742,6 +790,9 @@ def main() -> None:
             ag_dpo_over = max(1, int(args.agentic_dpo_oversample))
             dpo_paths.extend([ag_dpo_path] * ag_dpo_over)
             print(f"[DPO-Gemma4-31B] Including {ag_dpo_over}x Wave-6 Tool-Action + Exhaustive-Arg preference pairs from {ag_dpo_path}", flush=True)
+        if pr_dpo_paths:
+            dpo_paths.extend(pr_dpo_paths)
+            print(f"[DPO-Gemma4-31B] Including {len(pr_dpo_paths)}x local PR false-positive & fixer-retry DPO pairs from {pr_dpo_paths[0]}", flush=True)
         print("[DPO-Gemma4-31B] Rendering Referee + Tool-Action preference pairs...", flush=True)
         dpo_ds = load_dpo_dataset(dpo_paths, tokenizer=tokenizer, max_chars=max_chars)
         print(f"[DPO-Gemma4-31B] Loaded {len(dpo_ds)} unified Referee + Tool-Action preference pairs.", flush=True)

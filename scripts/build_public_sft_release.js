@@ -490,7 +490,8 @@ function main() {
         codeAuditCount: portableCodeAuditRows.length
     });
 
-    // 4. Run Zero-Leak Verification Gate across all training & public files
+    // 4. Enforce strict private-local exclusion & Zero-Leak Verification Gate
+    assertNoPrivateLocalFilesInPublicDir(PUBLIC_DIR);
     const checks = [
         verifyZeroLeaks(ARGON_PATH),
         verifyZeroLeaks(LEGO_CALIBRATION_SFT_PATH),
@@ -523,6 +524,25 @@ function main() {
         process.exit(1);
     }
     console.log(`✅ All ${checks.length} training & public release JSONL splits passed with ZERO leaks!`);
+}
+
+const PUBLIC_EXCLUDED_FILE_RE = /(?:_local\.jsonl$|^pr_review_)/i;
+
+/**
+ * Guard against accidentally bundling strictly local/private training splits
+ * (such as `pr_review_*_local.jsonl` or `*_local.jsonl`) into `publicDir`.
+ *
+ * @param {string} publicDir
+ * @returns {string[]}
+ */
+export function assertNoPrivateLocalFilesInPublicDir(publicDir) {
+    if (!fs.existsSync(publicDir)) return [];
+    const entries = fs.readdirSync(publicDir);
+    const blocked = entries.filter((name) => PUBLIC_EXCLUDED_FILE_RE.test(name));
+    if (blocked.length > 0) {
+        throw new Error(`Private/local dataset(s) forbidden in public release directory: ${blocked.join(', ')}`);
+    }
+    return entries;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
