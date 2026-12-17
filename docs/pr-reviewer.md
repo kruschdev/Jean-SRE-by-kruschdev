@@ -27,3 +27,27 @@ Use `--force` for a fresh review if the checkpoint is missing or stale, if a pri
 Run `node --test tests/pr-reviewer.test.js` from the repository root. The tests use simulated GitHub responses and model verdicts. They check that caller validation can refute a warning, a missing coordinate can still block, and a push during review invalidates the old result.
 
 Use a dry run on a known pull request to check the actual model pair. Compare the reported coverage, advisory findings, and confirmed blockers against the code at the reviewed commit. The checks depend on model output and the available source context. A partial review cannot rule out bugs elsewhere in the diff.
+
+## Persistent PR memory and fix dossier
+
+Set `JEAN_PR_MEMORY=1` to persist confirmed blockers, enclosing symbols, 2-hop related files, and generated fix hints in the local `pr_findings` and `pr_lessons` SQLite tables.
+
+- Set `JEAN_PR_PROJECT_MAP="owner/repo=project-name"` to mirror active blockers into that repository's `krusch-context-mcp` store on `CHANGES_REQUESTED`, automatically invalidating them when a subsequent commit resolves the finding or when the PR closes.
+- Recurring confirmed patterns and repeated referee-verified guards across at least `JEAN_PR_LESSON_THRESHOLD` (default `2`) distinct PRs are promoted to durable `lesson` entries in `krusch-context-mcp`.
+- Run `npm run pr-review -- --dossier --repo OWNER/REPO --pr NUMBER` (add `--all` to include resolved/superseded items) to inspect the stored fix dossier offline with zero network calls.
+
+## Inline GitHub suggested changes
+
+Set `JEAN_PR_SUGGESTIONS=1` (with optional `JEAN_PR_MAX_SUGGESTIONS=3`, clamped `1..6`) to generate minimal single-hunk fix suggestions for confirmed `CRITICAL` or `WARNING` blockers.
+
+- Suggestions are strictly bounded to at most 15 lines within a single diff hunk, exclude static-only guards and `JEAN_PR_PROTECTED_PATHS`, and reject any secret or private-network text before posting.
+- Verified suggestions attach as native GitHub ```` ```suggestion ```` inline review comments in `POST /pulls/{n}/reviews`. If GitHub returns `HTTP 422` on inline comment placement, the reviewer drops inline comments and retries the review body so the verdict and commit status still publish.
+
+## On-demand sandboxed local fixer (`npm run pr-fix`)
+
+Run `npm run pr-fix -- --repo OWNER/REPO --pr NUMBER --workdir /abs/path/to/checkout` (or configure `JEAN_PR_REPO_PATHS="owner/repo=/abs/path"`) to generate verified local fixes for open findings stored in the PR dossier.
+
+- Jean creates an isolated detached `git worktree` at the reviewed PR head SHA so your main working tree stays untouched, and runs builds/tests in a credential-stripped subprocess environment.
+- Edits are restricted to the finding's file, its 2-hop `relatedFiles`, or a test file in the same scope, excluding `.git/`, `.env*`, `.github/workflows/`, and `JEAN_PR_PROTECTED_PATHS`.
+- Verification commands are discovered deterministically from `node --check`, package-level `check`/`typecheck`/`test` scripts, or `--verify-script <scriptName>`. Failed checks roll back automatically before retrying.
+- Verified changes are written strictly locally to `data/staged-fixes/<repo>-pr<N>-<sha7>.patch` (and `.json` receipt) and recorded in `pr_findings`; inspect the patch and apply it locally with `git apply <patch>` when ready.

@@ -34,6 +34,14 @@ import { beginReviewActivity } from './review-priority.js';
 import { countReviewProgress, createPrShadow } from './pr-shadow.js';
 import { createPhase3 } from './phase3.js';
 import { compactReview } from './phase3-compact.js';
+import {
+    ensurePrMemorySchema,
+    recordPrReviewMemory,
+    reconcileClosedPrMemory,
+    getPrDossier,
+    loadContextMemoryEngine,
+} from './pr-memory.js';
+import { generateFixSuggestions } from './pr-suggestions.js';
 
 const observeReview = createPrShadow();
 const __filename = fileURLToPath(import.meta.url);
@@ -48,7 +56,7 @@ const GITHUB_API_VERSION = '2022-11-28';
 const USER_AGENT = 'jean-sre-pr-reviewer/1.1';
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const APP_SLUG_RE = /^[A-Za-z0-9-]+$/;
-const SECRET_ADDITION_RE =
+export const SECRET_ADDITION_RE =
     /(?:AIzaSy[A-Za-z0-9_-]{33}|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----)/;
 
 const DEFAULT_PRIMARY_MODEL = 'qwen4-35b-a3b:arete-wave82';
@@ -241,6 +249,7 @@ export function openReviewStateDb(dbPath = path.join(PROJECT_ROOT, 'data', 'pr-r
             PRIMARY KEY (repo, pr_number, head_sha)
         );
     `);
+    ensurePrMemorySchema(handle);
     return handle;
 }
 
@@ -820,7 +829,8 @@ async function runReviewChecks({
     // A deterministic violation stands on its own, even if inference is offline.
     if (findings.length) {
         return { verdict: 'CHANGES_REQUESTED', statusState: 'failure', findings, modelChain: 'static guards',
-            diffTruncated: false, summary: 'Full-diff policy checks failed. Model review skipped.' };
+            diffTruncated: false, summary: 'Full-diff policy checks failed. Model review skipped.',
+            inlineComments: [], suggestions: [], findingMeta: new Map(), dismissed: [] };
     }
 
     if (unlistedFilesCount > 0) {
@@ -927,6 +937,7 @@ async function runReviewChecks({
     let checked = 0;
     let attempts = 0;
     let reusedChecks = 0;
+    const dismissed = [];
     for (const [index, { finding, addition, origin }] of candidates.entries()) {
         const advise = reason => findings.push({ ...finding, severity: 'ADVISORY', reason });
         if (!addition || !finding.trigger) {
@@ -970,6 +981,13 @@ async function runReviewChecks({
                 }), index);
                 if (s1.verdict === 'dismissed') {
                     if (progress) progress.checks[checkKey] = { dismissed: true };
+                    dismissed.push({
+                        file: finding.file,
+                        line: finding.line,
+                        symbol: evidenceFor.getMeta(finding.file, finding.line)?.symbol ?? null,
+                        rule: finding.rule,
+                        reason: s1.reason || '',
+                    });
                     continue;
                 }
                 if (s1.verdict === 'uncertain') {
@@ -996,6 +1014,13 @@ async function runReviewChecks({
             }
             if (decision.verdict === 'dismissed') {
                 if (progress) progress.checks[checkKey] = { dismissed: true };
+                dismissed.push({
+                    file: finding.file,
+                    line: finding.line,
+                    symbol: evidenceFor.getMeta(finding.file, finding.line)?.symbol ?? null,
+                    rule: finding.rule,
+                    reason: decision.reason || '',
+                });
                 continue;
             }
             if (decision.verdict === 'uncertain') {
@@ -1039,6 +1064,25 @@ async function runReviewChecks({
         }
     }
     const blocking = findings.some(isBlocker);
+    const findingMeta = new Map();
+    for (const f of findings) {
+        const meta = evidenceFor.getMeta(f.file, f.line);
+        if (meta) findingMeta.set(`${f.file}:${f.line}`, meta);
+    }
+    const suggestionsEnabled = options.suggestionsEnabled ?? (process.env.JEAN_PR_SUGGESTIONS === '1');
+    let suggestionBundle = { suggestions: [], inlineComments: [] };
+    if (suggestionsEnabled && blocking) {
+        suggestionBundle = await generateFixSuggestions({
+            findings,
+            plan,
+            getSourceLines: evidenceFor.getSourceLines,
+            protectedMatchers: protectedPatterns.map(globToRegExp),
+            model: primaryModel,
+            apiUrl: normalizeCompletionsUrl(secondChairUrl),
+            chatJsonFn,
+            secretRe: SECRET_ADDITION_RE,
+        });
+    }
     const totalOmitted = plan.omitted + omittedPatchEntries.length + unlistedFilesCount;
     const totalFiles = plan.files.length + omittedPatchEntries.length + unlistedFilesCount;
     const partial = totalOmitted > 0 || failedWindows > 0;
@@ -1069,6 +1113,10 @@ async function runReviewChecks({
             (progress ? '. Continue with --resume.' : '. Retry with --force.')
             : candidates.length ? (checked + reusedChecks) + ' of ' + candidates.length + ' candidate findings sent for verification.'
             : sliceUtf16Safe(summaries.filter(Boolean).join(' '), 1200) || 'No blocking findings in the reviewed changes.',
+        inlineComments: suggestionBundle.inlineComments,
+        suggestions: suggestionBundle.suggestions,
+        findingMeta,
+        dismissed,
     };
 }
 
@@ -1319,6 +1367,10 @@ export async function reviewPullRequest({
     resume = false,
     resumeChecks,
     dryRun = false,
+    memoryEnabled = process.env.JEAN_PR_MEMORY === '1',
+    suggestionsEnabled = process.env.JEAN_PR_SUGGESTIONS === '1',
+    contextEngine,
+    projectMap,
     protectedPatterns = resolveProtectedPatterns(),
     fetchImpl: request = safeFetch,
     chatJsonFn = chatJson,
@@ -1359,6 +1411,15 @@ export async function reviewPullRequest({
     }
 
     if (!force && !resume && typeof pr.state === 'string' && pr.state.toLowerCase() !== 'open') {
+        if (!dryRun && memoryEnabled && stateDb) {
+            await reconcileClosedPrMemory({
+                stateDb,
+                repo: fullName,
+                closedPrNumbers: [prNum],
+                contextEngine,
+                projectMap,
+            });
+        }
         return okEnvelope('jean.pr_review', `Skipped non-open ${fullName}#${prNum} (${pr.state})`, {
             skipped: true,
             repo: fullName,
@@ -1490,6 +1551,7 @@ export async function reviewPullRequest({
                 return readTextWithTimeout(response, 8_000);
             },
             protectedPatterns,
+            suggestionsEnabled,
             chatJsonFn,
             systemOneFn,
         }, cache?.progress, resumeChecks, trace);
@@ -1507,6 +1569,8 @@ export async function reviewPullRequest({
 
         let reviewId = null;
         let reviewUrl = pr.html_url;
+        let inlineCommentsDropped = false;
+        let memoryResult = null;
         if (!dryRun) {
             // Several inference passes can span a push. Never publish an old review on the new head.
             const latest = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}`, {
@@ -1516,6 +1580,7 @@ export async function reviewPullRequest({
             if (current?.head?.sha !== headSha || current?.base?.sha !== pr.base?.sha) {
                 throw new Error('Pull request changed during review. Discarding stale findings.');
             }
+            const inlineComments = Array.isArray(audit.inlineComments) ? audit.inlineComments : [];
             let revRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}/reviews`, {
                 method: 'POST',
                 headers: buildGitHubHeaders(auth.token, { 'Content-Type': 'application/json' }),
@@ -1523,8 +1588,23 @@ export async function reviewPullRequest({
                     commit_id: headSha,
                     event: reviewEvent,
                     body,
+                    ...(inlineComments.length > 0 ? { comments: inlineComments } : {}),
                 }),
             });
+
+            if (revRes.status === 422 && inlineComments.length > 0) {
+                console.error('[jean-pr-reviewer] Inline comments rejected with HTTP 422; retrying review without inline comments');
+                inlineCommentsDropped = true;
+                revRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}/reviews`, {
+                    method: 'POST',
+                    headers: buildGitHubHeaders(auth.token, { 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({
+                        commit_id: headSha,
+                        event: reviewEvent,
+                        body,
+                    }),
+                });
+            }
 
             // Fallback to COMMENT if token mode lacks viewer identity and hits GitHub 422 self-review block
             if (revRes.status === 422 && auth.mode === 'token' && reviewEvent !== 'COMMENT') {
@@ -1585,6 +1665,20 @@ export async function reviewPullRequest({
                         ]
                     );
                 });
+                if (memoryEnabled) {
+                    memoryResult = await recordPrReviewMemory({
+                        stateDb,
+                        repo: fullName,
+                        prNumber: prNum,
+                        headSha,
+                        audit,
+                        findingMeta: audit.findingMeta,
+                        suggestions: audit.suggestions,
+                        dismissed: audit.dismissed,
+                        projectMap,
+                        contextEngine,
+                    });
+                }
             }
         }
 
@@ -1620,6 +1714,8 @@ export async function reviewPullRequest({
             modelChain: audit.modelChain,
             findings: audit.findings,
             summary: audit.summary,
+            inlineCommentsCount: inlineCommentsDropped ? 0 : (audit.inlineComments?.length ?? 0),
+            ...(memoryResult ? { memoryResult } : {}),
         });
     } catch (err) {
         if (started) {
@@ -1649,6 +1745,10 @@ export async function sweepOpenPullRequests({
     authProvider,
     force = false,
     dryRun = false,
+    memoryEnabled = process.env.JEAN_PR_MEMORY === '1',
+    suggestionsEnabled = process.env.JEAN_PR_SUGGESTIONS === '1',
+    contextEngine,
+    projectMap,
     protectedPatterns = resolveProtectedPatterns(),
     fetchImpl = safeFetch,
     chatJsonFn = chatJson,
@@ -1687,8 +1787,10 @@ export async function sweepOpenPullRequests({
         });
 
         let openPrs = [];
+        let listComplete = false;
         if (listRes.status === 304 && cached?.payload_json) {
             openPrs = JSON.parse(cached.payload_json);
+            listComplete = true;
         } else if (listRes.ok) {
             openPrs = await readJsonWithTimeout(listRes, 10_000);
             let nextUrl = parseNextLinkHeader(listRes.headers?.get?.('link'));
@@ -1704,6 +1806,7 @@ export async function sweepOpenPullRequests({
                 nextUrl = parseNextLinkHeader(nextRes.headers?.get?.('link'));
                 pageCount++;
             }
+            listComplete = !nextUrl;
             const newEtag = listRes.headers?.get?.('etag');
             if (newEtag && stateDb && pageCount === 1) {
                 stateDb.run(
@@ -1737,6 +1840,10 @@ export async function sweepOpenPullRequests({
                     authProvider,
                     force,
                     dryRun,
+                    memoryEnabled,
+                    suggestionsEnabled,
+                    contextEngine,
+                    projectMap,
                     protectedPatterns,
                     fetchImpl,
                     chatJsonFn,
@@ -1753,6 +1860,16 @@ export async function sweepOpenPullRequests({
                     )
                 );
             }
+        }
+        if (!dryRun && memoryEnabled && stateDb && listComplete) {
+            await reconcileClosedPrMemory({
+                stateDb,
+                repo: fullName,
+                openPrNumbers: openPrs.map((p) => Number(p.number)).filter(Number.isInteger),
+                listComplete: true,
+                contextEngine,
+                projectMap,
+            });
         }
     }
 
@@ -1914,6 +2031,8 @@ export function parseReviewerCliArgs(argv = process.argv.slice(2)) {
             'resume-checks': { type: 'string' },
             'dry-run': { type: 'boolean', default: false },
             'setup-app': { type: 'boolean', default: false },
+            dossier: { type: 'boolean', default: false },
+            all: { type: 'boolean', default: false },
             org: { type: 'string' },
             'app-name': { type: 'string' },
             interval: { type: 'string' },
@@ -1926,6 +2045,13 @@ export function parseReviewerCliArgs(argv = process.argv.slice(2)) {
     }
     if (values['resume-checks'] !== undefined && !values.resume) {
         throw new Error('--resume-checks requires --resume.');
+    }
+    if (values.all && !values.dossier) {
+        throw new Error('--all requires --dossier.');
+    }
+    if (values.dossier && (!values.pr || !values.repo || values.repo.includes(',') ||
+        values.daemon || values.sweep || values.resume || values['setup-app'])) {
+        throw new Error('--dossier requires one --repo and --pr and cannot be combined with --daemon, --sweep, --resume, or --setup-app.');
     }
     return values;
 }
@@ -1956,9 +2082,34 @@ async function runCli() {
     const dryRun = Boolean(values['dry-run']);
     const force = Boolean(values.force);
     const stateDb = openReviewStateDb(envOr('JEAN_PR_DB_PATH', path.join(PROJECT_ROOT, 'data', 'pr-reviewer.sqlite')));
-    const authProvider = createGitHubAuthProvider();
 
     try {
+        if (values.dossier) {
+            const prNum = Number(values.pr);
+            if (!Number.isInteger(prNum) || prNum <= 0) {
+                throw new Error(`Invalid pull request number: "${String(values.pr)}"`);
+            }
+            const parsedRepo = parseRepoSlug(repos[0]);
+            const dossier = getPrDossier(stateDb, {
+                repo: parsedRepo.fullName,
+                prNumber: prNum,
+                includeResolved: Boolean(values.all),
+            });
+            console.log(
+                JSON.stringify(
+                    okEnvelope(
+                        'jean.pr_dossier',
+                        `Dossier for ${parsedRepo.fullName}#${prNum} (${dossier.findings.length} finding(s))`,
+                        dossier
+                    ),
+                    null,
+                    2
+                )
+            );
+            return;
+        }
+
+        const authProvider = createGitHubAuthProvider();
         if (values.pr !== undefined) {
             const out = await reviewPullRequest({
                 repoSlug: repos[0],
@@ -2028,6 +2179,10 @@ async function runCli() {
         });
     } finally {
         stateDb.close();
+        if (process.env.JEAN_PR_MEMORY === '1' && !values.dossier) {
+            const engine = await loadContextMemoryEngine().catch(() => null);
+            engine?.closeAllDatabases?.();
+        }
     }
 }
 

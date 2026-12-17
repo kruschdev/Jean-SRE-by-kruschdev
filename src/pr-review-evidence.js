@@ -4,7 +4,17 @@ const MAX_WINDOW = 28_000;
 const MAX_SOURCE = 256_000;
 const MAX_READS = 24;
 const sourceName = /(?:^\.github\/workflows\/[^/]+\.ya?ml$|(?:^|\/)package\.json$|\.(?:[cm]?[jt]sx?|py|go|rs|lean|java|rb|sh|sql|vue|svelte|html|css)|(?:^|\/)Dockerfile)$/i;
-const declaration = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class|def|fn|func|const|let|theorem)\s+([\w$]+)/;
+export const declaration = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function|class|def|fn|func|const|let|theorem)\s+([\w$]+)/;
+
+export function findEnclosingSymbol(lines, lineNumber) {
+    if (!Array.isArray(lines) || !Number.isInteger(lineNumber) || lineNumber < 1) return null;
+    const slice = lines.slice(0, lineNumber).reverse();
+    for (const row of slice) {
+        const match = row.match(declaration);
+        if (match?.[1]) return match[1];
+    }
+    return null;
+}
 
 function allowed(file) {
     return file.length < 400 && sourceName.test(file) && file.replace(/^\.github\/workflows\//, '').split('/').every(
@@ -20,18 +30,39 @@ function indexFiles(diff, unquote) {
         const match = block.match(/^\+\+\+ (.+)$/m);
         const file = match ? unquote(match[1]) : '';
         const added = new Map();
+        const hunkLines = new Set();
+        const hunkRanges = [];
         let line = 0;
+        let hunkStart = 0;
+        let hunkEnd = 0;
+        const flushHunk = () => {
+            if (hunkStart > 0 && hunkEnd >= hunkStart) {
+                hunkRanges.push({ start: hunkStart, end: hunkEnd });
+            }
+            hunkStart = 0;
+            hunkEnd = 0;
+        };
         const rows = block.split(/\r?\n/).map(raw => {
             const hunk = raw.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-            if (hunk) line = Number(hunk[1]);
-            else if (line && raw.startsWith(' ')) line++;
-            else if (line && raw.startsWith('+')) {
+            if (hunk) {
+                flushHunk();
+                line = Number(hunk[1]);
+            } else if (line && raw.startsWith(' ')) {
+                if (!hunkStart) hunkStart = line;
+                hunkEnd = line;
+                hunkLines.add(line);
+                line++;
+            } else if (line && raw.startsWith('+')) {
+                if (!hunkStart) hunkStart = line;
+                hunkEnd = line;
+                hunkLines.add(line);
                 added.set(line, raw.slice(1));
                 return '+' + line++ + ' ' + raw.slice(1);
             }
             return raw;
         });
-        files.push({ file, added, rows });
+        flushHunk();
+        files.push({ file, added, hunkLines, hunkRanges, rows });
     }
     return files;
 }
@@ -160,6 +191,7 @@ function excerpt(lines, index, limit) {
 /** Retrieve only source at this PR's head, never a model-supplied URL or workspace path. */
 export function createEvidenceReader(plan, readSource) {
     const cache = new Map();
+    const metaMap = new Map();
     async function read(file, required = false) {
         if (!allowed(file)) return null;
         if (!cache.has(file)) {
@@ -171,14 +203,14 @@ export function createEvidenceReader(plan, readSource) {
         return cache.get(file);
     }
 
-    return async function evidence(finding, addition) {
+    async function evidence(finding, addition) {
         const { file, line } = finding;
         const lines = await read(file, true);
         if (lines?.[line - 1] !== addition) return null;
         const target = excerpt(lines, line - 1, 18_000);
         if (target.text.length > 18_000) return null;
         const docker = path.posix.basename(file) === 'Dockerfile';
-        const name = docker ? 'staticDir' : lines.slice(0, line).reverse().map(row => row.match(declaration)?.[1]).find(Boolean);
+        const name = docker ? 'staticDir' : findEnclosingSymbol(lines, line);
         const sources = [{ file, ...target }];
         const seen = new Set([file]);
         let remaining = MAX_WINDOW - target.text.length;
@@ -210,8 +242,17 @@ export function createEvidenceReader(plan, readSource) {
                 for (const dep of imports(item.file, other.join('\n'))) queue.push({ file: dep, depth: item.depth + 1 });
             }
         }
+        metaMap.set(`${file}:${line}`, {
+            symbol: name || null,
+            relatedFiles: sources.slice(1).map((s) => s.file),
+            enclosingStartLine: target.start + 1,
+        });
         return sources.map(({ file: source, start, text, partial }) =>
             'Source ' + source + ' from line ' + (start + 1) + (partial ? ' (partial)' : '') + '\n' + text
         ).join('\n\n');
-    };
+    }
+
+    evidence.getMeta = (file, line) => metaMap.get(`${file}:${line}`) ?? null;
+    evidence.getSourceLines = (file) => cache.get(file) ?? null;
+    return evidence;
 }

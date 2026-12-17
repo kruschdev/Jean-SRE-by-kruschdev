@@ -17,6 +17,7 @@ data/*.sqlite*
 data/*.lock
 data/distillation/
 data/public/*.jsonl
+data/staged-fixes/
 models/*/*.safetensors
 models/*/*.bin
 models/*/*.gguf

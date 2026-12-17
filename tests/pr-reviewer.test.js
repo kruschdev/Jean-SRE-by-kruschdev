@@ -24,6 +24,7 @@ import {
     resolvePollSeconds,
     parseNextLinkHeader,
 } from '../src/pr-reviewer.js';
+import { parseProjectMap, getPrDossier } from '../src/pr-memory.js';
 
 function jsonResponse(status, body, extraHeaders = {}) {
     const raw = typeof body === 'string' ? body : JSON.stringify(body);
@@ -1494,4 +1495,280 @@ test('non-open pull requests are skipped before posting a pending status unless 
     assert.equal(closedResult.data.state, 'closed');
     assert.equal(inferred, false);
     assert.deepEqual(statuses, []);
+});
+
+test('end-to-end reviewPullRequest posts inline suggestions, saves dossier + blocker memory, and invalidates when fixed', async () => {
+    const stateDb = openReviewStateDb(':memory:');
+    const added = [];
+    const invalidated = [];
+    const contextEngine = {
+        async addMemory(args) {
+            const id = 500 + added.length;
+            added.push({ id, ...args });
+            return { id };
+        },
+        async invalidateMemory(args) {
+            invalidated.push(args);
+            return { ok: true };
+        },
+    };
+    const projectMap = parseProjectMap('Acme/Platform=acme-platform');
+    const postedReviews = [];
+    const sha1 = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const sha2 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    let currentSha = sha1;
+    let currentSource = original;
+    let currentDiff = patch(wall, original);
+
+    const runOne = (prNum, opts = {}) =>
+        reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: prNum,
+            stateDb,
+            memoryEnabled: true,
+            suggestionsEnabled: true,
+            projectMap,
+            contextEngine,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl: async (url, init = {}) => {
+                if (init.method === 'POST' && url.endsWith(`/pulls/${prNum}/reviews`)) {
+                    const payload = JSON.parse(init.body);
+                    postedReviews.push(payload);
+                    return jsonResponse(200, { id: 900 + postedReviews.length, html_url: 'https://github.com/Acme/Platform/pull/60#pullrequestreview-1' });
+                }
+                if (init.method === 'POST' && url.includes('/statuses/')) {
+                    return jsonResponse(201, { state: JSON.parse(init.body).state });
+                }
+                if (url.endsWith(`/pulls/${prNum}`)) {
+                    if (init.headers?.Accept?.includes('diff')) return new Response(currentDiff, { status: 200 });
+                    return jsonResponse(200, { ...reviewPr, number: prNum, state: 'open', head: { sha: currentSha } });
+                }
+                if (url.includes(`/contents/${wall}`)) {
+                    return new Response(currentSource, { status: 200 });
+                }
+                return jsonResponse(404, {});
+            },
+            chatJsonFn: async (system, user, config) => {
+                assert.equal(typeof system, 'string');
+                assert.equal(typeof user, 'string');
+                assert.ok(config && config.provider === 'ollama');
+                if (system.includes('Propose a minimal, safe code fix')) {
+                    return {
+                        canSuggest: true,
+                        startLine: 2,
+                        endLine: 2,
+                        replacement: '  return wall?.endXZ?.[0] ?? 0;',
+                        explanation: 'Guard optional endXZ access.',
+                    };
+                }
+                return {
+                    summary: 'Checked calculator',
+                    findings: currentSha === sha1 ? [hit] : [],
+                };
+            },
+            systemOneFn: async () => ({
+                answers: {
+                    verdict: { choice: 'confirmed', probabilities: { confirmed: 0.92, dismissed: 0.05, uncertain: 0.03 } },
+                    has_concrete_failure: { noul: 0.88 },
+                    guards_prevent_failure: { noul: 0.1 },
+                    severity: { choice: 'WARNING' },
+                },
+            }),
+            ...opts,
+        });
+
+    try {
+        const res1 = await runOne(60);
+        assert.equal(res1.data.verdict, 'CHANGES_REQUESTED');
+        assert.equal(res1.data.inlineCommentsCount, 1);
+        assert.equal(postedReviews[0].comments.length, 1);
+        assert.equal(postedReviews[0].comments[0].path, wall);
+        assert.equal(postedReviews[0].comments[0].line, 2);
+        assert.match(postedReviews[0].comments[0].body, /```suggestion\n {2}return wall\?\.endXZ\?\.\[0\] \?\? 0;\n```/);
+
+        assert.equal(added.length, 1);
+        assert.equal(added[0].category, 'blocker');
+        assert.equal(added[0].project, 'acme-platform');
+
+        const dossier1 = getPrDossier(stateDb, { repo: 'Acme/Platform', prNumber: 60 });
+        assert.equal(dossier1.findings.length, 1);
+        assert.equal(dossier1.findings[0].symbol, 'move');
+        assert.equal(dossier1.findings[0].suggestedFix.valid, true);
+
+        // Second commit fixes the issue -> APPROVED + invalidates memory
+        currentSha = sha2;
+        currentSource = 'export function move(wall) {\n  return wall?.endXZ?.[0] ?? 0;\n}';
+        currentDiff = patch(wall, currentSource);
+
+        const res2 = await runOne(60);
+        assert.equal(res2.data.verdict, 'APPROVED');
+        assert.equal(res2.data.inlineCommentsCount, 0);
+        assert.equal(invalidated.length, 1);
+        assert.equal(invalidated[0].id, 500);
+        assert.equal(getPrDossier(stateDb, { repo: 'Acme/Platform', prNumber: 60 }).findings.length, 0);
+    } finally {
+        stateDb.close();
+    }
+});
+
+test('reviewPullRequest drops inline comments cleanly on HTTP 422 and still publishes verdict and failure status', async () => {
+    const stateDb = openReviewStateDb(':memory:');
+    const reviewPayloads = [];
+    const statuses = [];
+    try {
+        const res = await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 61,
+            stateDb,
+            suggestionsEnabled: true,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl: async (url, init = {}) => {
+                if (init.method === 'POST' && url.endsWith('/pulls/61/reviews')) {
+                    const body = JSON.parse(init.body);
+                    reviewPayloads.push(body);
+                    if (Array.isArray(body.comments) && body.comments.length > 0) {
+                        return jsonResponse(422, { message: 'Unprocessable Entity: line out of hunk' });
+                    }
+                    return jsonResponse(200, { id: 777, html_url: 'https://github.com/Acme/Platform/pull/61#pullrequestreview-777' });
+                }
+                if (init.method === 'POST' && url.includes('/statuses/')) {
+                    statuses.push(JSON.parse(init.body).state);
+                    return jsonResponse(201, {});
+                }
+                if (url.endsWith('/pulls/61')) {
+                    if (init.headers?.Accept?.includes('diff')) return new Response(patch(wall, original), { status: 200 });
+                    return jsonResponse(200, { ...reviewPr, number: 61, state: 'open' });
+                }
+                if (url.includes(`/contents/${wall}`)) {
+                    return new Response(original, { status: 200 });
+                }
+                return jsonResponse(404, {});
+            },
+            chatJsonFn: async (system, user, config) => {
+                assert.equal(typeof system, 'string');
+                assert.equal(typeof user, 'string');
+                assert.ok(config && config.provider === 'ollama');
+                if (system.includes('Propose a minimal, safe code fix')) {
+                    return {
+                        canSuggest: true,
+                        startLine: 2,
+                        endLine: 2,
+                        replacement: '  return wall?.endXZ?.[0] ?? 0;',
+                        explanation: 'Guard endXZ.',
+                    };
+                }
+                return { summary: 'Found bug', findings: [hit] };
+            },
+            systemOneFn: async () => ({
+                answers: {
+                    verdict: { choice: 'confirmed', probabilities: { confirmed: 0.9, dismissed: 0.05, uncertain: 0.05 } },
+                    has_concrete_failure: { noul: 0.9 },
+                    guards_prevent_failure: { noul: 0.1 },
+                    severity: { choice: 'WARNING' },
+                },
+            }),
+        });
+
+        assert.equal(res.data.verdict, 'CHANGES_REQUESTED');
+        assert.equal(res.data.inlineCommentsCount, 0);
+        assert.equal(reviewPayloads.length, 2);
+        assert.equal(reviewPayloads[0].comments.length, 1);
+        assert.equal(reviewPayloads[1].comments, undefined);
+        assert.equal(reviewPayloads[1].event, 'REQUEST_CHANGES');
+        assert.deepEqual(statuses, ['pending', 'failure']);
+    } finally {
+        stateDb.close();
+    }
+});
+
+test('parseReviewerCliArgs accepts --dossier [--all] and rejects invalid combinations', () => {
+    const basic = parseReviewerCliArgs(['--dossier', '--repo', 'Acme/Platform', '--pr', '42']);
+    assert.equal(basic.dossier, true);
+    assert.equal(basic.all, false);
+    assert.equal(basic.repo, 'Acme/Platform');
+    assert.equal(basic.pr, '42');
+
+    const withAll = parseReviewerCliArgs(['--dossier', '--all', '--repo', 'Acme/Platform', '--pr', '42']);
+    assert.equal(withAll.dossier, true);
+    assert.equal(withAll.all, true);
+
+    assert.throws(() => parseReviewerCliArgs(['--dossier', '--daemon', '--repo', 'Acme/Platform', '--pr', '42']));
+    assert.throws(() => parseReviewerCliArgs(['--all', '--repo', 'Acme/Platform', '--pr', '42']));
+    assert.throws(() => parseReviewerCliArgs(['--dossier', '--repo', 'Acme/Platform']));
+});
+
+test('closed PR reconciliation runs in reviewPullRequest and sweepOpenPullRequests when memoryEnabled', async () => {
+    const stateDb = openReviewStateDb(':memory:');
+    const invalidated = [];
+    const added = [];
+    const contextEngine = {
+        async addMemory(args) {
+            const id = 800 + added.length;
+            added.push({ id, ...args });
+            return { id };
+        },
+        async invalidateMemory(args) {
+            invalidated.push(args);
+            return { ok: true };
+        },
+    };
+    const projectMap = parseProjectMap('Acme/Platform=acme-platform');
+    try {
+        // Seed two open PR findings in SQLite + mock context engine
+        const { recordPrReviewMemory } = await import('../src/pr-memory.js');
+        await recordPrReviewMemory({
+            stateDb,
+            repo: 'Acme/Platform',
+            prNumber: 70,
+            headSha: '1111111111111111111111111111111111111111',
+            audit: { verdict: 'CHANGES_REQUESTED', findings: [hit] },
+            projectMap,
+            contextEngine,
+        });
+        await recordPrReviewMemory({
+            stateDb,
+            repo: 'Acme/Platform',
+            prNumber: 71,
+            headSha: '2222222222222222222222222222222222222222',
+            audit: { verdict: 'CHANGES_REQUESTED', findings: [hit] },
+            projectMap,
+            contextEngine,
+        });
+        assert.equal(added.filter((m) => m.category === 'blocker').length, 2);
+        assert.equal(added.filter((m) => m.category === 'lesson').length, 1);
+
+        // 1. Direct reviewPullRequest sees PR #70 is closed
+        await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 70,
+            stateDb,
+            memoryEnabled: true,
+            projectMap,
+            contextEngine,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl: async (url) => {
+                if (url.endsWith('/pulls/70')) return jsonResponse(200, { ...reviewPr, number: 70, state: 'closed' });
+                return jsonResponse(404, {});
+            },
+        });
+        assert.equal(invalidated.length, 1);
+        assert.equal(invalidated[0].id, 800);
+
+        // 2. sweepOpenPullRequests returns empty open PR list (complete) -> closes PR #71
+        await sweepOpenPullRequests({
+            repos: ['Acme/Platform'],
+            stateDb,
+            memoryEnabled: true,
+            projectMap,
+            contextEngine,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl: async () => jsonResponse(200, []),
+        });
+        assert.equal(invalidated.length, 2);
+        assert.equal(invalidated[1].id, 801);
+        assert.equal(getPrDossier(stateDb, { repo: 'Acme/Platform', prNumber: 70 }).findings.length, 0);
+        assert.equal(getPrDossier(stateDb, { repo: 'Acme/Platform', prNumber: 71 }).findings.length, 0);
+    } finally {
+        stateDb.close();
+    }
 });
