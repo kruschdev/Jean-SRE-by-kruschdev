@@ -647,7 +647,9 @@ function uncertainBucketFor(prob) {
     if (prob < 0.50) return '<0.50';
     if (prob < 0.55) return '0.50-0.55';
     if (prob < 0.65) return '0.55-0.65';
-    return '>=0.65';
+    if (prob < 0.75) return '0.65-0.75';
+    if (prob < 0.85) return '0.75-0.85';
+    return '>=0.85';
 }
 
 function meanOrNull(sum, count) {
@@ -672,7 +674,7 @@ export function buildCalibrationReport(stateDb, { repo = null } = {}) {
     const bySource = {};
     const bucketOrder = ['<0.65', '0.65-0.75', '0.75-0.85', '0.85-0.95', '0.95-1.00'];
     const bucketMap = new Map(bucketOrder.map((b) => [b, { bucket: b, total: 0, truePositives: 0, falsePositives: 0, precision: null }]));
-    const uncertainOrder = ['<0.50', '0.50-0.55', '0.55-0.65', '>=0.65', 'unknown'];
+    const uncertainOrder = ['<0.50', '0.50-0.55', '0.55-0.65', '0.65-0.75', '0.75-0.85', '>=0.85', 'unknown'];
     const uncertainMap = new Map(
         uncertainOrder.map((b) => [
             b,

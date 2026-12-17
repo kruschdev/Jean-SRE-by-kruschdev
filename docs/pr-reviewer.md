@@ -57,6 +57,7 @@ Run `npm run pr-fix -- --repo OWNER/REPO --pr NUMBER --workdir /abs/path/to/chec
 Set `JEAN_PR_TELEMETRY=1` (and optionally `JEAN_SYMWAL_STORE_DIR=/path/to/symwal`) to capture review trajectories, System-1 confidence probabilities, human feedback, and verified fixer retries:
 
 - **Explicit feedback**: Trusted repo collaborators (`OWNER`, `MEMBER`, `COLLABORATOR`) can comment `@jean fp: <reason>` or `@jean tp` on a PR, or react with `👎` / `👍` on an inline finding. Marked false positives invalidate active `krusch-context-mcp` blockers and record `human_fp_guard` lessons + SymWAL `pr_false_positive` guardrails injected into future reviews.
+- **System-1 blocking cutoffs**: By default, `vllm-d3` only blocks (`CHANGES_REQUESTED`) when `confirmed >= 0.85`, `failure >= 0.75`, and `guards < 0.45` (configurable via `JEAN_PR_SYSTEMONE_MIN_CONFIRMED`, `JEAN_PR_SYSTEMONE_MIN_FAILURE`, and `JEAN_PR_SYSTEMONE_MAX_GUARDS`). Borderline candidates (such as `0.65–0.84` confirmed) downgrade cleanly to non-blocking `ADVISORY` notes and log as `primary_uncertain` for threshold tuning.
 - **Merge ground truth**: When a reviewed PR merges, Jean checks whether flagged lines merged unchanged (`false_positive`) or were modified/removed (`true_positive`).
 - **Offline commands & daily export**:
   - `npm run pr-review -- --calibration [--repo OWNER/REPO]` prints precision by `vllm-d3` confidence bucket, borderline System-1 `primary_uncertain` boundary telemetry (`outcome: 'uncertain'`, excluded from SFT/DPO export unless labeled), and exportable counts.

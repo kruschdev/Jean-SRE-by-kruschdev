@@ -23,6 +23,7 @@ import {
     sweepOpenPullRequests,
     resolvePollSeconds,
     parseNextLinkHeader,
+    resolveSystemOneThresholds,
 } from '../src/pr-reviewer.js';
 import { parseProjectMap, getPrDossier, upsertLessonRow } from '../src/pr-memory.js';
 import { recordSymwalPrGuardrail } from '../src/pr-symwal.js';
@@ -2047,4 +2048,142 @@ test('reviewPullRequest logs borderline System-1 uncertain candidate without req
     } finally {
         stateDb.close();
     }
+});
+
+test('System-1 default 0.85/0.75 cutoffs downgrade 0.78/0.79 to ADVISORY while >=0.85 blocks and env/overrides work', async () => {
+    // 1. Threshold resolver defaults, clamping, and explicit overrides
+    const defaults = resolveSystemOneThresholds();
+    assert.equal(defaults.minConfirmed, 0.85);
+    assert.equal(defaults.minFailure, 0.75);
+    assert.equal(defaults.maxGuards, 0.45);
+
+    const prevConf = process.env.JEAN_PR_SYSTEMONE_MIN_CONFIRMED;
+    const prevFail = process.env.JEAN_PR_SYSTEMONE_MIN_FAILURE;
+    const prevGuards = process.env.JEAN_PR_SYSTEMONE_MAX_GUARDS;
+    try {
+        process.env.JEAN_PR_SYSTEMONE_MIN_CONFIRMED = '1.5';
+        process.env.JEAN_PR_SYSTEMONE_MIN_FAILURE = 'invalid';
+        process.env.JEAN_PR_SYSTEMONE_MAX_GUARDS = '0.01';
+        const clamped = resolveSystemOneThresholds();
+        assert.equal(clamped.minConfirmed, 0.99);
+        assert.equal(clamped.minFailure, 0.75);
+        assert.equal(clamped.maxGuards, 0.05);
+    } finally {
+        if (prevConf === undefined) delete process.env.JEAN_PR_SYSTEMONE_MIN_CONFIRMED;
+        else process.env.JEAN_PR_SYSTEMONE_MIN_CONFIRMED = prevConf;
+        if (prevFail === undefined) delete process.env.JEAN_PR_SYSTEMONE_MIN_FAILURE;
+        else process.env.JEAN_PR_SYSTEMONE_MIN_FAILURE = prevFail;
+        if (prevGuards === undefined) delete process.env.JEAN_PR_SYSTEMONE_MAX_GUARDS;
+        else process.env.JEAN_PR_SYSTEMONE_MAX_GUARDS = prevGuards;
+    }
+
+    const runWithProbs = async (prNumber, probs, overrides = {}) => {
+        const stateDb = openReviewStateDb(':memory:');
+        const targetFile = 'packages/core/src/calc.ts';
+        const sourceCode = 'export function f(x: number) {\n  return x * 2;\n}';
+        const diffText = [
+            `diff --git a/${targetFile} b/${targetFile}`,
+            'new file mode 100644',
+            '--- /dev/null',
+            `+++ b/${targetFile}`,
+            '@@ -0,0 +1,3 @@',
+            '+export function f(x: number) {',
+            '+  return x * 2;',
+            '+}',
+            '',
+        ].join('\n');
+        const sha = String(prNumber).padStart(40, 'a');
+        try {
+            const res = await reviewPullRequest({
+                repoSlug: 'Acme/Platform',
+                prNumber,
+                stateDb,
+                telemetryEnabled: true,
+                authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+                fetchImpl: async (url, init = {}) => {
+                    if (init.method === 'POST' && url.endsWith(`/pulls/${prNumber}/reviews`)) {
+                        return jsonResponse(200, { id: 900 + prNumber, html_url: `https://github.com/Acme/Platform/pull/${prNumber}#review` });
+                    }
+                    if (init.method === 'POST' && url.includes('/statuses/')) {
+                        return jsonResponse(201, {});
+                    }
+                    if (url.endsWith(`/pulls/${prNumber}`)) {
+                        if (init.headers?.Accept?.includes('diff')) return new Response(diffText, { status: 200 });
+                        return jsonResponse(200, {
+                            number: prNumber,
+                            state: 'open',
+                            title: 'Calc update',
+                            body: '',
+                            html_url: `https://github.com/Acme/Platform/pull/${prNumber}`,
+                            user: { login: 'dev-user' },
+                            base: { ref: 'main', sha: '0000000000000000000000000000000000000000', repo: { full_name: 'Acme/Platform' } },
+                            head: { ref: 'feat/calc', sha, repo: { full_name: 'Acme/Platform' } },
+                            changed_files: 1,
+                            additions: 3,
+                            deletions: 0,
+                        });
+                    }
+                    if (url.includes(`/contents/${targetFile}`)) return new Response(sourceCode, { status: 200 });
+                    return jsonResponse(200, []);
+                },
+                chatJsonFn: async () => ({
+                    summary: 'Checked calc.ts',
+                    findings: [{ severity: 'WARNING', file: targetFile, line: 2, rule: 'TEST-RULE', trigger: 'f(1)', description: 'Defect.' }],
+                }),
+                systemOneFn: async () => ({
+                    answers: {
+                        verdict: { choice: 'confirmed', probabilities: { confirmed: probs.confirmed, dismissed: probs.dismissed ?? 0.05, uncertain: 0.05 } },
+                        has_concrete_failure: { noul: probs.failure },
+                        guards_prevent_failure: { noul: probs.guards },
+                        severity: { choice: 'WARNING' },
+                    },
+                }),
+                ...overrides,
+            });
+            const telemetryRows = stateDb.query(
+                'SELECT kind, outcome, prob_confirmed FROM pr_training_examples WHERE repo = ? AND pr_number = ?',
+                ['Acme/Platform', prNumber]
+            );
+            return { verdict: res.data.verdict, telemetryRows };
+        } finally {
+            stateDb.close();
+        }
+    };
+
+    // 2. Borderline confirmed (0.78 / 0.79 / 0.03) downgrades to COMMENT and logs primary_uncertain under default 0.85/0.75
+    const downgraded = await runWithProbs(74, { confirmed: 0.78, dismissed: 0.09, failure: 0.79, guards: 0.03 });
+    assert.equal(downgraded.verdict, 'COMMENT');
+    assert.equal(downgraded.telemetryRows.length, 1);
+    assert.equal(downgraded.telemetryRows[0].kind, 'primary_uncertain');
+    assert.equal(downgraded.telemetryRows[0].outcome, 'uncertain');
+    assert.equal(downgraded.telemetryRows[0].prob_confirmed, 0.78);
+
+    // 3. Explicit lower override allows 0.78 to block
+    const overridden = await auditPullRequestWithChairs({
+        pr: { title: 'Test', body: '', base: { repo: { private: true } } },
+        diffText: 'diff --git a/a.js b/a.js\nnew file mode 100644\n--- /dev/null\n+++ b/a.js\n@@ -0,0 +1,1 @@\n+const x = y.z;\n',
+        readSource: async () => 'const x = y.z;\n',
+        systemOneMinConfirmed: 0.70,
+        systemOneMinFailure: 0.65,
+        chatJsonFn: async () => ({
+            summary: 'Checked a.js',
+            findings: [{ severity: 'WARNING', file: 'a.js', line: 1, rule: 'NULL-DEREF', trigger: 'y undefined', description: 'y may be undefined' }],
+        }),
+        systemOneFn: async () => ({
+            answers: {
+                verdict: { choice: 'confirmed', probabilities: { confirmed: 0.78, dismissed: 0.09, uncertain: 0.13 } },
+                has_concrete_failure: { noul: 0.79 },
+                guards_prevent_failure: { noul: 0.03 },
+                severity: { choice: 'WARNING' },
+            },
+        }),
+    });
+    assert.equal(overridden.verdict, 'CHANGES_REQUESTED');
+
+    // 4. High confidence (0.95 / 0.93 / 0.00) still blocks cleanly under defaults
+    const blocked = await runWithProbs(75, { confirmed: 0.95, dismissed: 0.01, failure: 0.93, guards: 0.00 });
+    assert.equal(blocked.verdict, 'CHANGES_REQUESTED');
+    assert.equal(blocked.telemetryRows.length, 1);
+    assert.equal(blocked.telemetryRows[0].kind, 'primary_confirmed');
+    assert.equal(blocked.telemetryRows[0].outcome, 'pending');
 });

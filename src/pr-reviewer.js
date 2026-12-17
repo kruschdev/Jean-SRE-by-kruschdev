@@ -70,6 +70,9 @@ export const SECRET_ADDITION_RE =
 
 const DEFAULT_PRIMARY_MODEL = 'qwen4-35b-a3b:arete-wave82';
 const DEFAULT_REFEREE_MODEL = 'vllm-d3:q4_k_m';
+const DEFAULT_SYSTEM_ONE_MIN_CONFIRMED = 0.85;
+const DEFAULT_SYSTEM_ONE_MIN_FAILURE = 0.75;
+const DEFAULT_SYSTEM_ONE_MAX_GUARDS = 0.45;
 const SYSTEM_ONE_MODEL_RE = /^(?:vllm-d3|clef|decision-2|openjev|gliclass)/i;
 const DEFAULT_PROTECTED_PATTERNS = Object.freeze(['**/SHA256SUMS']);
 const MAX_GOVERNANCE_CHARS = 10_000;
@@ -589,6 +592,9 @@ export async function adjudicateFindingWithSystemOne({
     // System-1 evaluates four questions sequentially. A single long prefill
     // can take 30 seconds even before accounting for the other questions.
     timeoutMs = 270_000,
+    minConfirmed,
+    minFailure,
+    maxGuards,
     systemOneFn = systemOne,
 }) {
     const candidatePayload = scrubSensitiveText(JSON.stringify({
@@ -662,6 +668,7 @@ export async function adjudicateFindingWithSystemOne({
         throw new Error('Invalid System One referee response');
     }
 
+    const thresholds = resolveSystemOneThresholds({ minConfirmed, minFailure, maxGuards });
     const pct = (v) => `${Math.round(Math.max(0, Math.min(1, v)) * 100)}%`;
     const metricsSummary = `System-1 (${model}): confirmed ${pct(confirmedProb)}, dismissed ${pct(dismissedProb)}, failure ${pct(failureProb)}, guards ${pct(guardsProb)}`;
     const probs = {
@@ -675,7 +682,12 @@ export async function adjudicateFindingWithSystemOne({
         return { verdict: 'dismissed', reason: metricsSummary, probs };
     }
 
-    if (verdictAns.choice === 'confirmed' && confirmedProb >= 0.65 && failureProb >= 0.60 && guardsProb < 0.45) {
+    if (
+        verdictAns.choice === 'confirmed' &&
+        confirmedProb >= thresholds.minConfirmed &&
+        failureProb >= thresholds.minFailure &&
+        guardsProb < thresholds.maxGuards
+    ) {
         const sevChoice = String(answers.severity?.choice || finding.severity).toUpperCase();
         const resolvedSeverity = ['CRITICAL', 'WARNING', 'NIT'].includes(sevChoice) ? sevChoice : finding.severity;
         return {
@@ -686,9 +698,13 @@ export async function adjudicateFindingWithSystemOne({
         };
     }
 
+    const reason =
+        verdictAns.choice === 'confirmed'
+            ? `Below blocking threshold (${metricsSummary}; requires confirmed >= ${pct(thresholds.minConfirmed)}, failure >= ${pct(thresholds.minFailure)}, guards < ${pct(thresholds.maxGuards)})`
+            : `Borderline or uncertain verification (${metricsSummary})`;
     return {
         verdict: 'uncertain',
-        reason: `Borderline or uncertain verification (${metricsSummary})`,
+        reason,
         probs,
     };
 }
@@ -726,7 +742,30 @@ function verificationCache(stateDb, key, inputs, resume) {
     };
 }
 
+function resolveProbabilityEnv(name, fallback, min, max) {
+    const raw = process.env[name];
+    if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return fallback;
+    return Math.min(max, Math.max(min, parsed));
+}
+
+export function resolveSystemOneThresholds(overrides = {}) {
+    const resolveNum = (override, envName, fallback, min, max) => {
+        if (typeof override === 'number' && Number.isFinite(override)) {
+            return Math.min(max, Math.max(min, override));
+        }
+        return resolveProbabilityEnv(envName, fallback, min, max);
+    };
+    return {
+        minConfirmed: resolveNum(overrides.minConfirmed, 'JEAN_PR_SYSTEMONE_MIN_CONFIRMED', DEFAULT_SYSTEM_ONE_MIN_CONFIRMED, 0.50, 0.99),
+        minFailure: resolveNum(overrides.minFailure, 'JEAN_PR_SYSTEMONE_MIN_FAILURE', DEFAULT_SYSTEM_ONE_MIN_FAILURE, 0.50, 0.99),
+        maxGuards: resolveNum(overrides.maxGuards, 'JEAN_PR_SYSTEMONE_MAX_GUARDS', DEFAULT_SYSTEM_ONE_MAX_GUARDS, 0.05, 0.80),
+    };
+}
+
 function reviewSettings() {
+    const s1Thresholds = resolveSystemOneThresholds();
     return {
         maxWindows: envInt('JEAN_PR_MAX_WINDOWS', 8),
         secondChairUrl: envOr('LLAMA_SECOND_CHAIR_URL', envOr('OLLAMA_AUDITOR_URL', 'http://127.0.0.1:18080')),
@@ -735,6 +774,9 @@ function reviewSettings() {
         refereeMode: envOr('JEAN_PR_REFEREE_MODE', 'auto'),
         primaryModel: envOr('JEAN_PR_PRIMARY_MODEL', DEFAULT_PRIMARY_MODEL),
         refereeModel: envOr('JEAN_PR_REFEREE_MODEL', DEFAULT_REFEREE_MODEL),
+        systemOneMinConfirmed: s1Thresholds.minConfirmed,
+        systemOneMinFailure: s1Thresholds.minFailure,
+        systemOneMaxGuards: s1Thresholds.maxGuards,
     };
 }
 
@@ -782,7 +824,18 @@ async function runReviewChecks({
     readSource = async () => null,
     ...options
 }, progress, checkLimit = 6, trace) {
-    const { maxWindows, secondChairUrl, firstChairUrl, primaryModel, refereeModel, systemOneUrl, refereeMode } = {
+    const {
+        maxWindows,
+        secondChairUrl,
+        firstChairUrl,
+        primaryModel,
+        refereeModel,
+        systemOneUrl,
+        refereeMode,
+        systemOneMinConfirmed,
+        systemOneMinFailure,
+        systemOneMaxGuards,
+    } = {
         ...reviewSettings(), ...options,
     };
     const fullDiff = String(diffText || '');
@@ -999,6 +1052,9 @@ async function runReviewChecks({
                     context,
                     endpoint: systemOneUrl,
                     model: refereeModel,
+                    minConfirmed: systemOneMinConfirmed,
+                    minFailure: systemOneMinFailure,
+                    maxGuards: systemOneMaxGuards,
                     systemOneFn,
                 }), index);
                 if (s1.verdict === 'dismissed') {

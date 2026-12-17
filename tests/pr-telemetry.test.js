@@ -564,3 +564,52 @@ test('runDailyPrTrainingExport handles missing DB, read-only dryRun, and live JS
     assert.equal(fs.existsSync(live.dpoPath), true);
     assert.equal(fs.existsSync(live.sftPath), true);
 });
+
+test('uncertainBoundary includes 0.65-0.75 and 0.75-0.85 buckets for downgraded System-1 advisories', (t) => {
+    const stateDb = openReviewStateDb(':memory:');
+    t.after(() => stateDb.close());
+
+    recordReviewTelemetry({
+        stateDb,
+        repo: 'Acme/Platform',
+        prNumber: 90,
+        headSha: 'ffffffffffffffffffffffffffffffffffffffff',
+        primaryPrompt: 'Primary system',
+        candidates: [
+            {
+                kind: 'primary_uncertain',
+                file: 'src/a.js',
+                line: 4,
+                rule: 'BORDER-69',
+                additionText: 'const x = 1;',
+                windowPrompt: 'File src/a.js',
+                finding: { severity: 'WARNING', file: 'src/a.js', line: 4, rule: 'BORDER-69', description: 'Border 69', reason: 'Below blocking threshold' },
+                refereeVerdict: 'uncertain',
+                probs: { confirmed: 0.69, dismissed: 0.20, failure: 0.64, guards: 0.15 },
+            },
+            {
+                kind: 'primary_uncertain',
+                file: 'src/b.js',
+                line: 8,
+                rule: 'BORDER-78',
+                additionText: 'const y = 2;',
+                windowPrompt: 'File src/b.js',
+                finding: { severity: 'WARNING', file: 'src/b.js', line: 8, rule: 'BORDER-78', description: 'Border 78', reason: 'Below blocking threshold' },
+                refereeVerdict: 'uncertain',
+                probs: { confirmed: 0.78, dismissed: 0.09, failure: 0.79, guards: 0.03 },
+            },
+        ],
+        secretRe: SECRET_ADDITION_RE,
+    });
+
+    const report = buildCalibrationReport(stateDb, { repo: 'Acme/Platform' });
+    assert.equal(report.uncertainBoundary.total, 2);
+    const b65 = report.uncertainBoundary.buckets.find((b) => b.bucket === '0.65-0.75');
+    const b75 = report.uncertainBoundary.buckets.find((b) => b.bucket === '0.75-0.85');
+    assert.equal(b65.count, 1);
+    assert.equal(b65.avgConfirmedProb, 0.69);
+    assert.equal(b65.avgFailureProb, 0.64);
+    assert.equal(b75.count, 1);
+    assert.equal(b75.avgConfirmedProb, 0.78);
+    assert.equal(b75.avgFailureProb, 0.79);
+});
