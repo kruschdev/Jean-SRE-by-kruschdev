@@ -40,8 +40,17 @@ import {
     reconcileClosedPrMemory,
     getPrDossier,
     loadContextMemoryEngine,
+    formatRepoLessonsForPrompt,
 } from './pr-memory.js';
 import { generateFixSuggestions } from './pr-suggestions.js';
+import { readSymwalPrGuardrails } from './pr-symwal.js';
+import {
+    ensurePrTelemetrySchema,
+    recordReviewTelemetry,
+    pollPrFeedbackAndOutcomes,
+    buildCalibrationReport,
+    exportLocalTrainingDatasets,
+} from './pr-telemetry.js';
 
 const observeReview = createPrShadow();
 const __filename = fileURLToPath(import.meta.url);
@@ -250,6 +259,7 @@ export function openReviewStateDb(dbPath = path.join(PROJECT_ROOT, 'data', 'pr-r
         );
     `);
     ensurePrMemorySchema(handle);
+    ensurePrTelemetrySchema(handle);
     return handle;
 }
 
@@ -654,9 +664,15 @@ export async function adjudicateFindingWithSystemOne({
 
     const pct = (v) => `${Math.round(Math.max(0, Math.min(1, v)) * 100)}%`;
     const metricsSummary = `System-1 (${model}): confirmed ${pct(confirmedProb)}, dismissed ${pct(dismissedProb)}, failure ${pct(failureProb)}, guards ${pct(guardsProb)}`;
+    const probs = {
+        confirmed: confirmedProb,
+        dismissed: dismissedProb,
+        failure: failureProb,
+        guards: guardsProb,
+    };
 
     if ((verdictAns.choice === 'dismissed' && dismissedProb >= 0.55) || (guardsProb >= 0.65 && confirmedProb < 0.60)) {
-        return { verdict: 'dismissed', reason: metricsSummary };
+        return { verdict: 'dismissed', reason: metricsSummary, probs };
     }
 
     if (verdictAns.choice === 'confirmed' && confirmedProb >= 0.65 && failureProb >= 0.60 && guardsProb < 0.45) {
@@ -666,12 +682,14 @@ export async function adjudicateFindingWithSystemOne({
             verdict: 'confirmed',
             severity: resolvedSeverity,
             reason: metricsSummary,
+            probs,
         };
     }
 
     return {
         verdict: 'uncertain',
         reason: `Borderline or uncertain verification (${metricsSummary})`,
+        probs,
     };
 }
 
@@ -830,7 +848,7 @@ async function runReviewChecks({
     if (findings.length) {
         return { verdict: 'CHANGES_REQUESTED', statusState: 'failure', findings, modelChain: 'static guards',
             diffTruncated: false, summary: 'Full-diff policy checks failed. Model review skipped.',
-            inlineComments: [], suggestions: [], findingMeta: new Map(), dismissed: [] };
+            inlineComments: [], suggestions: [], findingMeta: new Map(), dismissed: [], telemetryCandidates: [] };
     }
 
     if (unlistedFilesCount > 0) {
@@ -869,7 +887,9 @@ async function runReviewChecks({
         }
     }
 
+    const windowPromptByIndex = new Map();
     for (const [index, batch] of plan.windows.entries()) {
+        windowPromptByIndex.set(index, batch.text);
         models.add(primaryModel);
         let response;
         const cached = progress?.windows[index];
@@ -938,6 +958,8 @@ async function runReviewChecks({
     let attempts = 0;
     let reusedChecks = 0;
     const dismissed = [];
+    const telemetryCandidates = [];
+    const confirmedTelemetryMeta = new WeakMap();
     for (const [index, { finding, addition, origin }] of candidates.entries()) {
         const advise = reason => findings.push({ ...finding, severity: 'ADVISORY', reason });
         if (!addition || !finding.trigger) {
@@ -988,6 +1010,17 @@ async function runReviewChecks({
                         rule: finding.rule,
                         reason: s1.reason || '',
                     });
+                    telemetryCandidates.push({
+                        kind: 'primary_dismissed',
+                        file: finding.file,
+                        line: finding.line,
+                        rule: finding.rule,
+                        additionText: addition,
+                        windowPrompt: windowPromptByIndex.get(origin?.[0]) ?? addition,
+                        finding: { ...finding, reason: s1.reason || '' },
+                        refereeVerdict: 'dismissed',
+                        probs: s1.probs ?? null,
+                    });
                     continue;
                 }
                 if (s1.verdict === 'uncertain') {
@@ -1001,6 +1034,12 @@ async function runReviewChecks({
                     reason: s1.reason,
                 };
                 if (progress) progress.checks[checkKey] = { finding: confirmedFinding };
+                confirmedTelemetryMeta.set(confirmedFinding, {
+                    additionText: addition,
+                    windowPrompt: windowPromptByIndex.get(origin?.[0]) ?? addition,
+                    refereeVerdict: 'confirmed',
+                    probs: s1.probs ?? null,
+                });
                 findings.push(confirmedFinding);
                 continue;
             }
@@ -1020,6 +1059,17 @@ async function runReviewChecks({
                     symbol: evidenceFor.getMeta(finding.file, finding.line)?.symbol ?? null,
                     rule: finding.rule,
                     reason: decision.reason || '',
+                });
+                telemetryCandidates.push({
+                    kind: 'primary_dismissed',
+                    file: finding.file,
+                    line: finding.line,
+                    rule: finding.rule,
+                    additionText: addition,
+                    windowPrompt: windowPromptByIndex.get(origin?.[0]) ?? addition,
+                    finding: { ...finding, reason: decision.reason || '' },
+                    refereeVerdict: 'dismissed',
+                    probs: null,
                 });
                 continue;
             }
@@ -1043,6 +1093,12 @@ async function runReviewChecks({
                 reason: decision.counterevidence.trim(),
             };
             if (progress) progress.checks[checkKey] = { finding: confirmedChatFinding };
+            confirmedTelemetryMeta.set(confirmedChatFinding, {
+                additionText: addition,
+                windowPrompt: windowPromptByIndex.get(origin?.[0]) ?? addition,
+                refereeVerdict: 'confirmed',
+                probs: null,
+            });
             findings.push(confirmedChatFinding);
         } catch (error) {
             const timedOut = /timeout|timed out|abort/i.test(error?.name + ' ' + error?.message);
@@ -1058,9 +1114,35 @@ async function runReviewChecks({
     const additions = new Map(plan.files.map(file => [file.file, file.added]));
     for (const [index, finding] of findings.entries()) {
         if (!isBlocker(finding)) continue;
+        const meta = confirmedTelemetryMeta.get(finding);
+        const additionText = meta?.additionText ?? additions.get(finding.file)?.get(finding.line) ?? '';
+        const windowPrompt = meta?.windowPrompt ?? additionText;
         const conflict = arithmeticContradiction(finding, additions.get(finding.file));
         if (conflict) {
             findings[index] = { ...finding, severity: 'ADVISORY', reason: `Arithmetic check found a contradiction. ${conflict}` };
+            telemetryCandidates.push({
+                kind: 'primary_arithmetic_contradiction',
+                file: finding.file,
+                line: finding.line,
+                rule: finding.rule,
+                additionText,
+                windowPrompt,
+                finding: findings[index],
+                refereeVerdict: meta?.refereeVerdict ?? 'confirmed',
+                probs: meta?.probs ?? null,
+            });
+        } else {
+            telemetryCandidates.push({
+                kind: 'primary_confirmed',
+                file: finding.file,
+                line: finding.line,
+                rule: finding.rule,
+                additionText,
+                windowPrompt,
+                finding,
+                refereeVerdict: meta?.refereeVerdict ?? 'confirmed',
+                probs: meta?.probs ?? null,
+            });
         }
     }
     const blocking = findings.some(isBlocker);
@@ -1117,6 +1199,7 @@ async function runReviewChecks({
         suggestions: suggestionBundle.suggestions,
         findingMeta,
         dismissed,
+        telemetryCandidates,
     };
 }
 
@@ -1369,6 +1452,8 @@ export async function reviewPullRequest({
     dryRun = false,
     memoryEnabled = process.env.JEAN_PR_MEMORY === '1',
     suggestionsEnabled = process.env.JEAN_PR_SUGGESTIONS === '1',
+    telemetryEnabled = process.env.JEAN_PR_TELEMETRY === '1',
+    symwalStoreDir = envOr('JEAN_SYMWAL_STORE_DIR', ''),
     contextEngine,
     projectMap,
     protectedPatterns = resolveProtectedPatterns(),
@@ -1411,6 +1496,20 @@ export async function reviewPullRequest({
     }
 
     if (!force && !resume && typeof pr.state === 'string' && pr.state.toLowerCase() !== 'open') {
+        if (!dryRun && telemetryEnabled && stateDb) {
+            await pollPrFeedbackAndOutcomes({
+                stateDb,
+                repo: fullName,
+                prNumber: prNum,
+                token: auth.token,
+                primaryModel: envOr('JEAN_PR_PRIMARY_MODEL', DEFAULT_PRIMARY_MODEL),
+                fetchImpl,
+                contextEngine,
+                projectMap,
+                symwalStoreDir,
+                secretRe: SECRET_ADDITION_RE,
+            });
+        }
         if (!dryRun && memoryEnabled && stateDb) {
             await reconcileClosedPrMemory({
                 stateDb,
@@ -1502,7 +1601,7 @@ export async function reviewPullRequest({
                 throw new Error('GitHub returned an empty or invalid pull request diff');
             }
         }
-        const governanceText = await fetchRepoGovernanceText({
+        const baseGovernanceText = await fetchRepoGovernanceText({
             owner,
             repo,
             baseRef: pr.base?.sha || pr.base?.ref || 'main',
@@ -1512,6 +1611,20 @@ export async function reviewPullRequest({
 
         const isPrivateRepo = Boolean(pr.base?.repo?.private ?? true);
         const settings = reviewSettings();
+        const extraGovernance = [];
+        if (memoryEnabled && stateDb) {
+            const repoLessons = formatRepoLessonsForPrompt(stateDb, fullName);
+            if (repoLessons) extraGovernance.push(repoLessons);
+        }
+        if (symwalStoreDir) {
+            const symwalRules = readSymwalPrGuardrails({
+                modelId: settings.primaryModel,
+                repo: fullName,
+                storeDir: symwalStoreDir,
+            });
+            if (symwalRules) extraGovernance.push(symwalRules);
+        }
+        const governanceText = [baseGovernanceText, ...extraGovernance].filter(Boolean).join('\n\n');
         const trace = dryRun ? null : createPhase3('github');
         const cacheFingerprintInputs = omittedPatchEntries.length > 0 || unlistedFilesCount > 0
             ? [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText,
@@ -1679,6 +1792,19 @@ export async function reviewPullRequest({
                         contextEngine,
                     });
                 }
+                if (telemetryEnabled) {
+                    recordReviewTelemetry({
+                        stateDb,
+                        repo: fullName,
+                        prNumber: prNum,
+                        headSha,
+                        primaryPrompt: PRIMARY_PROMPT,
+                        primaryModel: settings.primaryModel,
+                        candidates: audit.telemetryCandidates,
+                        secretRe: SECRET_ADDITION_RE,
+                        symwalStoreDir,
+                    });
+                }
             }
         }
 
@@ -1747,6 +1873,8 @@ export async function sweepOpenPullRequests({
     dryRun = false,
     memoryEnabled = process.env.JEAN_PR_MEMORY === '1',
     suggestionsEnabled = process.env.JEAN_PR_SUGGESTIONS === '1',
+    telemetryEnabled = process.env.JEAN_PR_TELEMETRY === '1',
+    symwalStoreDir = envOr('JEAN_SYMWAL_STORE_DIR', ''),
     contextEngine,
     projectMap,
     protectedPatterns = resolveProtectedPatterns(),
@@ -1842,6 +1970,8 @@ export async function sweepOpenPullRequests({
                     dryRun,
                     memoryEnabled,
                     suggestionsEnabled,
+                    telemetryEnabled,
+                    symwalStoreDir,
                     contextEngine,
                     projectMap,
                     protectedPatterns,
@@ -1870,6 +2000,27 @@ export async function sweepOpenPullRequests({
                 contextEngine,
                 projectMap,
             });
+        }
+        if (!dryRun && telemetryEnabled && stateDb) {
+            ensurePrTelemetrySchema(stateDb);
+            const pendingPrs = stateDb.query(
+                `SELECT DISTINCT pr_number FROM pr_training_examples WHERE repo = ? AND outcome = 'pending' ORDER BY id DESC LIMIT 5`,
+                [fullName]
+            );
+            for (const pendingRow of pendingPrs) {
+                await pollPrFeedbackAndOutcomes({
+                    stateDb,
+                    repo: fullName,
+                    prNumber: Number(pendingRow.pr_number),
+                    token: auth.token,
+                    primaryModel: envOr('JEAN_PR_PRIMARY_MODEL', DEFAULT_PRIMARY_MODEL),
+                    fetchImpl,
+                    contextEngine,
+                    projectMap,
+                    symwalStoreDir,
+                    secretRe: SECRET_ADDITION_RE,
+                });
+            }
         }
     }
 
@@ -2033,14 +2184,21 @@ export function parseReviewerCliArgs(argv = process.argv.slice(2)) {
             'setup-app': { type: 'boolean', default: false },
             dossier: { type: 'boolean', default: false },
             all: { type: 'boolean', default: false },
+            calibration: { type: 'boolean', default: false },
+            'export-training': { type: 'boolean', default: false },
+            'harvest-feedback': { type: 'boolean', default: false },
             org: { type: 'string' },
             'app-name': { type: 'string' },
             interval: { type: 'string' },
         },
         strict: true,
     });
+    const utilityModes = [values.dossier, values.calibration, values['export-training'], values['harvest-feedback']].filter(Boolean).length;
+    if (utilityModes > 1) {
+        throw new Error('--dossier, --calibration, --export-training, and --harvest-feedback are mutually exclusive.');
+    }
     if (values.resume && (!values.pr || !values.repo || values.repo.includes(',') || values.force ||
-        values.daemon || values.sweep || values['setup-app'])) {
+        values.daemon || values.sweep || values['setup-app'] || utilityModes > 0)) {
         throw new Error('--resume requires one --repo and --pr and cannot be combined with --force or a sweep.');
     }
     if (values['resume-checks'] !== undefined && !values.resume) {
@@ -2052,6 +2210,14 @@ export function parseReviewerCliArgs(argv = process.argv.slice(2)) {
     if (values.dossier && (!values.pr || !values.repo || values.repo.includes(',') ||
         values.daemon || values.sweep || values.resume || values['setup-app'])) {
         throw new Error('--dossier requires one --repo and --pr and cannot be combined with --daemon, --sweep, --resume, or --setup-app.');
+    }
+    if ((values.calibration || values['export-training']) &&
+        (values.pr !== undefined || values.daemon || values.sweep || values.resume || values['setup-app'])) {
+        throw new Error('--calibration and --export-training cannot be combined with --pr, --daemon, --sweep, --resume, or --setup-app.');
+    }
+    if (values['harvest-feedback'] && (!values.pr || !values.repo || values.repo.includes(',') ||
+        values.daemon || values.sweep || values.resume || values['setup-app'])) {
+        throw new Error('--harvest-feedback requires one --repo and --pr and cannot be combined with --daemon, --sweep, --resume, or --setup-app.');
     }
     return values;
 }
@@ -2074,7 +2240,7 @@ async function runCli() {
         .map((s) => s.trim())
         .filter(Boolean);
 
-    if (repos.length === 0) {
+    if (repos.length === 0 && !values.calibration && !values['export-training']) {
         console.error('Specify --repo <owner/repo> or set JEAN_PR_REPOS="owner/repo"');
         process.exit(1);
     }
@@ -2084,6 +2250,74 @@ async function runCli() {
     const stateDb = openReviewStateDb(envOr('JEAN_PR_DB_PATH', path.join(PROJECT_ROOT, 'data', 'pr-reviewer.sqlite')));
 
     try {
+        if (values.calibration) {
+            const targetRepo = typeof values.repo === 'string' && values.repo.trim() ? parseRepoSlug(values.repo).fullName : null;
+            const report = buildCalibrationReport(stateDb, { repo: targetRepo });
+            console.log(
+                JSON.stringify(
+                    okEnvelope(
+                        'jean.pr_calibration',
+                        `Calibration report for ${report.repo} (${report.totalExamples} example(s))`,
+                        report
+                    ),
+                    null,
+                    2
+                )
+            );
+            return;
+        }
+
+        if (values['export-training']) {
+            const targetRepo = typeof values.repo === 'string' && values.repo.trim() ? parseRepoSlug(values.repo).fullName : null;
+            const exported = exportLocalTrainingDatasets(stateDb, {
+                repo: targetRepo,
+                secretRe: SECRET_ADDITION_RE,
+            });
+            console.log(
+                JSON.stringify(
+                    okEnvelope(
+                        'jean.pr_export_training',
+                        `Exported ${exported.sftCount} SFT and ${exported.dpoCount} DPO example(s)`,
+                        exported
+                    ),
+                    null,
+                    2
+                )
+            );
+            return;
+        }
+
+        if (values['harvest-feedback']) {
+            const prNum = Number(values.pr);
+            if (!Number.isInteger(prNum) || prNum <= 0) {
+                throw new Error(`Invalid pull request number: "${String(values.pr)}"`);
+            }
+            const parsedRepo = parseRepoSlug(repos[0]);
+            const authProvider = createGitHubAuthProvider();
+            const auth = await authProvider.resolveForRepo(parsedRepo.fullName);
+            const harvested = await pollPrFeedbackAndOutcomes({
+                stateDb,
+                repo: parsedRepo.fullName,
+                prNumber: prNum,
+                token: auth.token,
+                primaryModel: envOr('JEAN_PR_PRIMARY_MODEL', DEFAULT_PRIMARY_MODEL),
+                symwalStoreDir: envOr('JEAN_SYMWAL_STORE_DIR', ''),
+                secretRe: SECRET_ADDITION_RE,
+            });
+            console.log(
+                JSON.stringify(
+                    okEnvelope(
+                        'jean.pr_harvest_feedback',
+                        `Harvested feedback for ${parsedRepo.fullName}#${prNum} (+${harvested.labeledFp} FP, +${harvested.labeledTp} TP)`,
+                        { repo: parsedRepo.fullName, prNumber: prNum, ...harvested }
+                    ),
+                    null,
+                    2
+                )
+            );
+            return;
+        }
+
         if (values.dossier) {
             const prNum = Number(values.pr);
             if (!Number.isInteger(prNum) || prNum <= 0) {
@@ -2179,7 +2413,7 @@ async function runCli() {
         });
     } finally {
         stateDb.close();
-        if (process.env.JEAN_PR_MEMORY === '1' && !values.dossier) {
+        if (process.env.JEAN_PR_MEMORY === '1' && !values.dossier && !values.calibration && !values['export-training']) {
             const engine = await loadContextMemoryEngine().catch(() => null);
             engine?.closeAllDatabases?.();
         }

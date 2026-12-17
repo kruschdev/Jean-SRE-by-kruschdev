@@ -31,6 +31,8 @@ import {
     SECRET_ADDITION_RE,
 } from './pr-reviewer.js';
 import { getPrDossier, ensurePrMemorySchema } from './pr-memory.js';
+import { readSymwalPrGuardrails, recordSymwalPrGuardrail } from './pr-symwal.js';
+import { recordFixerTelemetry } from './pr-telemetry.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -733,7 +735,7 @@ export function resolveLocalImports(relPath, content, worktreeDir, protectedMatc
     return discovered.slice(0, maxFiles);
 }
 
-function buildFixPrompt({ finding, worktreeDir, protectedMatchers, feedback = '' }) {
+function buildFixPrompt({ finding, worktreeDir, protectedMatchers, feedback = '', symwalGuardrails = '' }) {
     const candidateFiles = [];
     const seen = new Set();
     for (const rel of [finding.file, ...(Array.isArray(finding.relatedFiles) ? finding.relatedFiles : [])]) {
@@ -758,6 +760,9 @@ function buildFixPrompt({ finding, worktreeDir, protectedMatchers, feedback = ''
     );
 
     const sections = [`Confirmed Finding:\n${findingSection}`];
+    if (symwalGuardrails) {
+        sections.push(scrubSensitiveText(symwalGuardrails).slice(0, 1800));
+    }
     if (feedback) {
         sections.push(`Previous Attempt Failure Output:\n${scrubSensitiveText(feedback).slice(-2000)}`);
     }
@@ -880,6 +885,8 @@ export async function stagePrFixes({
     stagedDir = path.join(PROJECT_ROOT, 'data', 'staged-fixes'),
     model = envOr('JEAN_PR_PRIMARY_MODEL', DEFAULT_PRIMARY_MODEL),
     apiUrl = resolveFixerApiUrl(),
+    telemetryEnabled = process.env.JEAN_PR_TELEMETRY === '1',
+    symwalStoreDir = envOr('JEAN_SYMWAL_STORE_DIR', ''),
     chatJsonFn = chatJson,
     execFileFn = execFileAsync,
     createWorktreeFn = createIsolatedWorktree,
@@ -916,6 +923,14 @@ export async function stagePrFixes({
     const findingBudget = Math.min(6, Math.max(1, Number(maxFindings) || 3));
     const retryBudget = Math.min(3, Math.max(1, Number(maxRetries) || 2));
     const strippedEnv = buildStrippedExecEnv();
+    const symwalGuardrails = symwalStoreDir
+        ? readSymwalPrGuardrails({
+            modelId: model,
+            repo: fullName,
+            categories: ['pr_fixer_typecheck', 'pr_false_positive'],
+            storeDir: symwalStoreDir,
+        })
+        : '';
 
     const wt = await createWorktreeFn({ repoDir, prNumber: prNum, headSha, execFileFn });
     const results = [];
@@ -947,6 +962,9 @@ export async function stagePrFixes({
                 const allowedFiles = new Set([finding.file, ...(finding.relatedFiles || [])]);
                 let feedback = '';
                 let resolvedStatus = null;
+                let firstFailedOutput = null;
+                let lastPromptUsed = '';
+                let lastVerifiedOutput = null;
 
                 for (let attempt = 1; attempt <= retryBudget; attempt++) {
                     const prompt = buildFixPrompt({
@@ -954,7 +972,9 @@ export async function stagePrFixes({
                         worktreeDir: wt.worktreeDir,
                         protectedMatchers,
                         feedback,
+                        symwalGuardrails,
                     });
+                    lastPromptUsed = prompt;
 
                     let response;
                     try {
@@ -995,6 +1015,7 @@ export async function stagePrFixes({
                         break;
                     }
 
+                    const serializedResponse = JSON.stringify(response);
                     let applied;
                     try {
                         applied = applySearchReplaceEdits({
@@ -1004,6 +1025,7 @@ export async function stagePrFixes({
                             allowedFiles,
                         });
                     } catch (err) {
+                        if (!firstFailedOutput) firstFailedOutput = serializedResponse;
                         feedback = err?.message || String(err);
                         if (attempt === retryBudget) {
                             resolvedStatus = {
@@ -1027,6 +1049,7 @@ export async function stagePrFixes({
                     });
                     if (guardFindings.length > 0) {
                         restoreOriginalFiles(applied.originals);
+                        if (!firstFailedOutput) firstFailedOutput = serializedResponse;
                         feedback = guardFindings.map((g) => `${g.rule}: ${g.description}`).join('; ');
                         if (attempt === retryBudget) {
                             resolvedStatus = {
@@ -1061,6 +1084,7 @@ export async function stagePrFixes({
                     }
 
                     if (!failedOutput) {
+                        lastVerifiedOutput = serializedResponse;
                         resolvedStatus = {
                             findingId: finding.id,
                             file: finding.file,
@@ -1074,6 +1098,7 @@ export async function stagePrFixes({
                     }
 
                     restoreOriginalFiles(applied.originals);
+                    if (!firstFailedOutput) firstFailedOutput = serializedResponse;
                     feedback = failedOutput;
                     if (attempt === retryBudget) {
                         resolvedStatus = {
@@ -1086,7 +1111,52 @@ export async function stagePrFixes({
                     }
                 }
 
-                if (resolvedStatus) results.push(resolvedStatus);
+                if (resolvedStatus) {
+                    results.push(resolvedStatus);
+                    if (!dryRun && stateDb) {
+                        if (resolvedStatus.status === 'verified') {
+                            if (telemetryEnabled && lastVerifiedOutput) {
+                                recordFixerTelemetry({
+                                    stateDb,
+                                    repo: fullName,
+                                    prNumber: prNum,
+                                    headSha,
+                                    file: finding.file,
+                                    rule: finding.rule,
+                                    systemPrompt: FIXER_PROMPT,
+                                    userPrompt: lastPromptUsed,
+                                    failedOutput: firstFailedOutput,
+                                    verifiedOutput: lastVerifiedOutput,
+                                    secretRe: SECRET_ADDITION_RE,
+                                });
+                            }
+                            if (firstFailedOutput && symwalStoreDir) {
+                                recordSymwalPrGuardrail({
+                                    modelId: model,
+                                    repo: fullName,
+                                    patternKey: `pr_fix_${finding.rule}`,
+                                    category: 'pr_fixer_typecheck',
+                                    ruleText: `Fix guard (${finding.rule}) on ${finding.file}: verify imported types and nullability before editing.`,
+                                    source: 'jean_pr_fixer',
+                                    incrementFixed: true,
+                                    storeDir: symwalStoreDir,
+                                    secretRe: SECRET_ADDITION_RE,
+                                });
+                            }
+                        } else if (resolvedStatus.status === 'failed' && symwalStoreDir) {
+                            recordSymwalPrGuardrail({
+                                modelId: model,
+                                repo: fullName,
+                                patternKey: `pr_fix_${finding.rule}`,
+                                category: 'pr_fixer_typecheck',
+                                ruleText: `Fix failed verification on ${finding.file} (${finding.rule}): ${resolvedStatus.reason}`,
+                                source: 'jean_pr_fixer',
+                                storeDir: symwalStoreDir,
+                                secretRe: SECRET_ADDITION_RE,
+                            });
+                        }
+                    }
+                }
             }
         });
 

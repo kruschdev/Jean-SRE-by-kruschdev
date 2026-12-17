@@ -24,7 +24,8 @@ import {
     resolvePollSeconds,
     parseNextLinkHeader,
 } from '../src/pr-reviewer.js';
-import { parseProjectMap, getPrDossier } from '../src/pr-memory.js';
+import { parseProjectMap, getPrDossier, upsertLessonRow } from '../src/pr-memory.js';
+import { recordSymwalPrGuardrail } from '../src/pr-symwal.js';
 
 function jsonResponse(status, body, extraHeaders = {}) {
     const raw = typeof body === 'string' ? body : JSON.stringify(body);
@@ -1771,4 +1772,185 @@ test('closed PR reconciliation runs in reviewPullRequest and sweepOpenPullReques
     } finally {
         stateDb.close();
     }
+});
+
+test('reviewPullRequest injects pr_lessons + SymWAL guardrails into prompts and records review telemetry', async () => {
+    const stateDb = openReviewStateDb(':memory:');
+    const symwalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-pr-symwal-rev-'));
+    const wallFile = 'packages/scene/src/wall.ts';
+    const sourceCode = 'export function move(wall) {\n  return wall.endXZ[0];\n}';
+    const diffText = [
+        `diff --git a/${wallFile} b/${wallFile}`,
+        `new file mode 100644`,
+        `--- /dev/null`,
+        `+++ b/${wallFile}`,
+        '@@ -0,0 +1,3 @@',
+        '+export function move(wall) {',
+        '+  return wall.endXZ[0];',
+        '+}',
+        '',
+    ].join('\n');
+    const prPayload = {
+        number: 72,
+        state: 'open',
+        title: 'Guard wall endXZ access',
+        body: 'Refactored helper',
+        html_url: 'https://github.com/Acme/Platform/pull/72',
+        user: { login: 'dev-user' },
+        base: { ref: 'main', sha: '0000000000000000000000000000000000000000', repo: { full_name: 'Acme/Platform' } },
+        head: { ref: 'feat/wall', sha: 'cccccccccccccccccccccccccccccccccccccccc', repo: { full_name: 'Acme/Platform' } },
+        changed_files: 1,
+        additions: 1,
+        deletions: 1,
+    };
+
+    const capturedPrompts = [];
+    try {
+        upsertLessonRow(stateDb, {
+            repo: 'Acme/Platform',
+            lessonKey: 'fp:guard-validated',
+            kind: 'human_fp_guard',
+            rule: 'Do not flag wall.length after validateWall() already asserts non-empty array',
+            prNumber: 65,
+            summary: 'Validated upstream by schema',
+            nowMs: Date.now(),
+        });
+        recordSymwalPrGuardrail({
+            modelId: 'qwen4-35b-a3b:arete-wave82',
+            repo: 'Acme/Platform',
+            patternKey: 'symwal:fp:style-only',
+            category: 'pr_false_positive',
+            ruleText: 'Avoid blocking PRs over naming preferences without runtime impact',
+            source: 'test',
+            storeDir: symwalDir,
+        });
+        // Non-PR category must NOT leak into PR prompt
+        recordSymwalPrGuardrail({
+            modelId: 'qwen4-35b-a3b:arete-wave82',
+            repo: 'Acme/Platform',
+            patternKey: 'symwal:sweep:unrelated',
+            category: 'phase_budget',
+            ruleText: 'UNRELATED_SWEEP_BUDGET_RULE_SHOULD_NOT_APPEAR',
+            source: 'test',
+            storeDir: symwalDir,
+        });
+
+        const res = await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 72,
+            stateDb,
+            memoryEnabled: true,
+            telemetryEnabled: true,
+            symwalStoreDir: symwalDir,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl: async (url, init = {}) => {
+                if (init.method === 'POST' && url.endsWith('/pulls/72/reviews')) {
+                    return jsonResponse(200, { id: 888, html_url: 'https://github.com/Acme/Platform/pull/72#pullrequestreview-888' });
+                }
+                if (init.method === 'POST' && url.includes('/statuses/')) {
+                    return jsonResponse(201, {});
+                }
+                if (url.endsWith('/pulls/72')) {
+                    if (init.headers?.Accept?.includes('diff')) return new Response(diffText, { status: 200 });
+                    return jsonResponse(200, prPayload);
+                }
+                if (url.includes(`/contents/${wallFile}`)) {
+                    return new Response(sourceCode, { status: 200 });
+                }
+                if (url.includes('/issues/72/comments') || url.includes('/pulls/72/reviews') || url.includes('/pulls/72/comments')) {
+                    return jsonResponse(200, []);
+                }
+                return jsonResponse(404, {});
+            },
+            chatJsonFn: async (system, user) => {
+                capturedPrompts.push({ system, user });
+                return {
+                    summary: 'Checked wall.ts',
+                    findings: [
+                        {
+                            severity: 'WARNING',
+                            file: wallFile,
+                            line: 2,
+                            rule: 'NULL-DEREF-GUARD',
+                            trigger: 'wall.endXZ[0]',
+                            description: 'Unchecked wall.endXZ index access throws TypeError when wall.endXZ is undefined.',
+                        },
+                        {
+                            severity: 'WARNING',
+                            file: wallFile,
+                            line: 1,
+                            rule: 'SPECULATIVE-NIT',
+                            trigger: 'function move(wall)',
+                            description: 'Speculative style nit about unclear helper naming.',
+                        },
+                    ],
+                };
+            },
+            systemOneFn: async (arg) => {
+                const text = typeof arg === 'string' ? arg : JSON.stringify(arg ?? {});
+                if (text.includes('Speculative style nit')) {
+                    return {
+                        answers: {
+                            verdict: { choice: 'dismissed', probabilities: { confirmed: 0.08, dismissed: 0.88, uncertain: 0.04 } },
+                            has_concrete_failure: { noul: 0.1 },
+                            guards_prevent_failure: { noul: 0.8 },
+                            severity: { choice: 'NIT' },
+                        },
+                    };
+                }
+                return {
+                    answers: {
+                        verdict: { choice: 'confirmed', probabilities: { confirmed: 0.91, dismissed: 0.05, uncertain: 0.04 } },
+                        has_concrete_failure: { noul: 0.89 },
+                        guards_prevent_failure: { noul: 0.11 },
+                        severity: { choice: 'WARNING' },
+                    },
+                };
+            },
+        });
+
+        assert.equal(res.data.verdict, 'CHANGES_REQUESTED');
+        assert.ok(capturedPrompts.length >= 1);
+        const combinedPrompt = `${capturedPrompts[0].system}\n${capturedPrompts[0].user}`;
+        assert.match(combinedPrompt, /\[human_fp_guard\] Validated upstream by schema/);
+        assert.match(combinedPrompt, /\[pr_false_positive\] Avoid blocking PRs over naming preferences/);
+        assert.doesNotMatch(combinedPrompt, /UNRELATED_SWEEP_BUDGET_RULE_SHOULD_NOT_APPEAR/);
+
+        const rows = stateDb.query(
+            'SELECT kind, referee_verdict, prob_confirmed, prob_dismissed, prob_failure, prob_guards, outcome FROM pr_training_examples WHERE repo = ? AND pr_number = ? ORDER BY id',
+            ['Acme/Platform', 72]
+        );
+        assert.equal(rows.length, 2);
+        const kinds = rows.map((r) => r.kind).sort();
+        assert.deepEqual(kinds, ['primary_confirmed', 'primary_dismissed']);
+        const confirmedRow = rows.find((r) => r.kind === 'primary_confirmed');
+        assert.equal(confirmedRow.referee_verdict, 'confirmed');
+        assert.equal(confirmedRow.prob_confirmed, 0.91);
+        assert.equal(confirmedRow.outcome, 'pending');
+        const dismissedRow = rows.find((r) => r.kind === 'primary_dismissed');
+        assert.equal(dismissedRow.referee_verdict, 'dismissed');
+        assert.equal(dismissedRow.prob_dismissed, 0.88);
+        assert.equal(dismissedRow.outcome, 'false_positive');
+    } finally {
+        stateDb.close();
+        fs.rmSync(symwalDir, { recursive: true, force: true });
+    }
+});
+
+test('parseReviewerCliArgs accepts --calibration, --export-training, --harvest-feedback and rejects invalid combinations', () => {
+    const cal = parseReviewerCliArgs(['--calibration']);
+    assert.equal(cal.calibration, true);
+
+    const exp = parseReviewerCliArgs(['--export-training', '--repo', 'Acme/Platform']);
+    assert.equal(exp['export-training'], true);
+    assert.equal(exp.repo, 'Acme/Platform');
+
+    const harv = parseReviewerCliArgs(['--harvest-feedback', '--repo', 'Acme/Platform', '--pr', '42']);
+    assert.equal(harv['harvest-feedback'], true);
+    assert.equal(harv.repo, 'Acme/Platform');
+    assert.equal(harv.pr, '42');
+
+    assert.throws(() => parseReviewerCliArgs(['--calibration', '--pr', '42']));
+    assert.throws(() => parseReviewerCliArgs(['--export-training', '--daemon']));
+    assert.throws(() => parseReviewerCliArgs(['--harvest-feedback', '--repo', 'Acme/Platform']));
 });

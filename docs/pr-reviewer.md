@@ -51,3 +51,14 @@ Run `npm run pr-fix -- --repo OWNER/REPO --pr NUMBER --workdir /abs/path/to/chec
 - Edits are restricted to the finding's file, its 2-hop `relatedFiles`, or a test file in the same scope, excluding `.git/`, `.env*`, `.github/workflows/`, and `JEAN_PR_PROTECTED_PATHS`.
 - Verification commands are discovered deterministically from `node --check`, package-level `check`/`typecheck`/`test` scripts, or `--verify-script <scriptName>`. Failed checks roll back automatically before retrying.
 - Verified changes are written strictly locally to `data/staged-fixes/<repo>-pr<N>-<sha7>.patch` (and `.json` receipt) and recorded in `pr_findings`; inspect the patch and apply it locally with `git apply <patch>` when ready.
+
+## Calibration, false-positive feedback, and local training export
+
+Set `JEAN_PR_TELEMETRY=1` (and optionally `JEAN_SYMWAL_STORE_DIR=/path/to/symwal`) to capture review trajectories, System-1 confidence probabilities, human feedback, and verified fixer retries:
+
+- **Explicit feedback**: Trusted repo collaborators (`OWNER`, `MEMBER`, `COLLABORATOR`) can comment `@jean fp: <reason>` or `@jean tp` on a PR, or react with `👎` / `👍` on an inline finding. Marked false positives invalidate active `krusch-context-mcp` blockers and record `human_fp_guard` lessons + SymWAL `pr_false_positive` guardrails injected into future reviews.
+- **Merge ground truth**: When a reviewed PR merges, Jean checks whether flagged lines merged unchanged (`false_positive`) or were modified/removed (`true_positive`).
+- **Offline commands**:
+  - `npm run pr-review -- --calibration [--repo OWNER/REPO]` prints precision by `vllm-d3` confidence bucket and exportable counts.
+  - `npm run pr-review -- --export-training [--repo OWNER/REPO]` writes scrubbed, strictly local ChatML SFT (`data/distillation/pr_review_sft_local.jsonl`) and DPO (`data/distillation/pr_review_dpo_local.jsonl`) datasets.
+  - `npm run pr-review -- --harvest-feedback --repo OWNER/REPO --pr NUMBER` polls comments, reactions, and merge status on demand for a single PR.

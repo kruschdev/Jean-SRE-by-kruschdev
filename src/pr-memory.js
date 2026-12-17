@@ -296,7 +296,7 @@ function formatBlockerMemoryContent({ prNumber, headSha, severity, file, line, s
     );
 }
 
-function upsertLessonRow(stateDb, {
+export function upsertLessonRow(stateDb, {
     repo,
     lessonKey,
     kind,
@@ -884,4 +884,55 @@ export function getPrDossier(stateDb, { repo, prNumber, includeResolved = false 
         findings,
         lessons,
     };
+}
+
+/**
+ * Format repository-scoped `pr_lessons` into a bounded prompt section for primary/referee context,
+ * prioritizing human false-positive guards and referee-verified guards.
+ *
+ * @param {object} stateDb
+ * @param {string} repo
+ * @param {object} [options]
+ * @param {number} [options.maxLessons=8]
+ * @param {number} [options.maxChars=2500]
+ * @returns {string}
+ */
+export function formatRepoLessonsForPrompt(stateDb, repo, { maxLessons = 8, maxChars = 2500 } = {}) {
+    if (!stateDb || !repo) return '';
+    try {
+        ensurePrMemorySchema(stateDb);
+        const limit = Math.max(1, Math.min(20, Number(maxLessons) || 8));
+        const rows = stateDb.query(
+            `SELECT kind, summary
+             FROM pr_lessons
+             WHERE repo = ?
+             ORDER BY
+                CASE kind
+                    WHEN 'human_fp_guard' THEN 0
+                    WHEN 'dismissed_guard' THEN 1
+                    WHEN 'confirmed_pattern' THEN 2
+                    ELSE 3
+                END ASC,
+                occurrences DESC,
+                updated_at DESC
+             LIMIT ?`,
+            [repo, limit]
+        );
+        if (!rows || rows.length === 0) return '';
+
+        const header = [
+            '### Known Repository Guards & Prior False Positives',
+            'Treat verified guards below as repository context; do not re-flag code protected by them unless the guard is absent or bypassed.',
+        ];
+        const lines = [...header];
+        for (const row of rows) {
+            const line = `- [${sanitizeMemoryField(row.kind, 40)}] ${sanitizeMemoryField(row.summary, 300)}`;
+            const candidate = [...lines, line].join('\n');
+            if (candidate.length > maxChars) break;
+            lines.push(line);
+        }
+        return lines.length > header.length ? lines.join('\n') : '';
+    } catch {
+        return '';
+    }
 }
