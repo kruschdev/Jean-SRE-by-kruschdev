@@ -3237,7 +3237,7 @@ function buildProjectAuditContext(projectPath, phase, inflightBlock = '', option
     // Place Live Source Verification AFTER Accumulated Checkpoints so Ground Truth overrides any prior summary
     const pendingEvidence = buildPendingIssueCodeEvidence(inflightBlock, projectPath, phase);
     if (pendingEvidence) {
-        const evidenceCap = isColabBurst ? 8500 : (phase === '0_ORIENTATION' ? 1600 : (hasFoldedSpanContext ? 2200 : 6500));
+        const evidenceCap = isColabBurst ? 8500 : (phase === '0_ORIENTATION' ? 1100 : (hasFoldedSpanContext ? 2200 : 6500));
         sections.push(`**🔍 Live Source Verification for Mentioned Symbols/Files in Inflight (GROUND TRUTH — overrides any prior summary):**\n${pendingEvidence.slice(0, evidenceCap)}`);
     }
 

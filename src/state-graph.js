@@ -341,6 +341,9 @@ export async function getJeanSelfGraphAdapter() {
             const initOnce = async () => {
                 const store = new HydraDBStore(boltUrl, {
                     auth: ['neo4j', boltToken],
+                    maxConnectionPoolSize: 1,
+                    maxConnectionLifetime: 60 * 60 * 1000,
+                    connectionAcquisitionTimeout: 30_000,
                 });
                 const graph = new SelfGraph(store, {
                     namespace,
@@ -349,15 +352,30 @@ export async function getJeanSelfGraphAdapter() {
                     contradiction: 'supersede',
                     resolver: 'default',
                 });
-                await graph.initialize();
+                try {
+                    await graph.initialize();
+                } catch (initErr) {
+                    await store.close?.().catch?.(() => {});
+                    throw initErr;
+                }
                 return { graph, store, toJsonable, boltUrl, namespace };
             };
-            try {
-                return await initOnce();
-            } catch (firstErr) {
-                await new Promise((r) => setTimeout(r, 180));
-                return await initOnce();
+            const maxInitAttempts = 6;
+            let lastInitErr = null;
+            for (let attempt = 1; attempt <= maxInitAttempts; attempt++) {
+                try {
+                    return await initOnce();
+                } catch (err) {
+                    lastInitErr = err;
+                    const errMsg = String(err?.message || err || '');
+                    if (!BOLT_TRANSIENT_ERROR_RE.test(errMsg) || attempt === maxInitAttempts) {
+                        break;
+                    }
+                    const jitterMs = 80 * attempt + Math.floor(Math.random() * 60);
+                    await new Promise((r) => setTimeout(r, jitterMs));
+                }
             }
+            throw lastInitErr;
         } catch (err) {
             console.warn(`[JeanStateGraph] HydraDB SelfGraph unavailable (${err.message}); using PG/memory fallback.`);
             _activeAdapterPromise = null;
@@ -446,11 +464,11 @@ export async function hydrateJeanPersistentState(options = {}) {
 
     let pprEntities = [];
     let pprRelations = [];
-    const adapter = await getJeanSelfGraphAdapter();
-    if (adapter) {
+    let activeAdapter = await getJeanSelfGraphAdapter();
+    for (let attempt = 0; attempt < 2 && activeAdapter; attempt++) {
         try {
-            const retrieved = adapter.toJsonable(
-                await adapter.graph.retrieve(`${targetProject} ${query}`.slice(0, 200), {
+            const retrieved = activeAdapter.toJsonable(
+                await activeAdapter.graph.retrieve(`${targetProject} ${query}`.slice(0, 200), {
                     strategy: 'ppr',
                     budget_tokens: 650,
                     depth: 3,
@@ -462,10 +480,17 @@ export async function hydrateJeanPersistentState(options = {}) {
             pprRelations = Array.isArray(retrieved?.subgraph?.relations)
                 ? retrieved.subgraph.relations
                 : [];
+            break;
         } catch (err) {
             const msg = String(err?.message || err || '');
+            if (attempt === 0 && BOLT_TRANSIENT_ERROR_RE.test(msg)) {
+                await resetStaleSelfGraphAdapter(activeAdapter, err);
+                activeAdapter = await getJeanSelfGraphAdapter();
+                continue;
+            }
             console.warn(`[JeanStateGraph] SelfGraph PPR retrieve warning: ${msg}`);
-            await resetStaleSelfGraphAdapter(adapter, err);
+            await resetStaleSelfGraphAdapter(activeAdapter, err);
+            break;
         }
     }
 

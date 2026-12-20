@@ -1,0 +1,17 @@
+**/.git
+**/node_modules
+**/.agent
+**/.venv
+**/venv
+**/__pycache__
+**/.pytest_cache
+projects/krusch-cascade-router/benchmark
+projects/krusch-cascade-router/scratch
+projects/jean-sre/data
+projects/jean-sre/models
+projects/jean-sre/jean_sre_audit_log_*.md
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.gguf
+**/*.safetensors
