@@ -78,6 +78,8 @@ const SAFE_PROFILE_RE = /^[A-Za-z0-9._-]+$/;
 const COMPLETED_STATES = new Set(['success', 'failure']);
 const MAX_OUTPUT_TAIL_CHARS = 32_768;
 const MAX_PULL_PAGES = 10;
+const MAX_MARKER_LINE_LENGTH = 4096;
+const DEFAULT_INFRA_ERROR_COOLDOWN_MS = 15 * 60_000;
 const SSH_DEDICATED_OPTS = [
     '-o',
     'BatchMode=yes',
@@ -182,7 +184,7 @@ export function computeRequiredGatesFingerprint(gates) {
         return '';
     }
     const normalized = [...new Set(gates.map((g) => String(g ?? '').trim()).filter(Boolean))].sort();
-    return normalized.join(',');
+    return normalized.length === 0 ? '' : JSON.stringify(normalized);
 }
 
 /**
@@ -254,20 +256,36 @@ export function openLocalCiStateDb(
 export function createCiStepMarkerParser() {
     let stepsPassed = 0;
     let stepsSkipped = 0;
-    let startedSteps = 0;
+    let stepsStarted = 0;
+    let stepsFailed = 0;
     let failedStep = null;
+    const activeStarts = new Map();
+    let unmatchedOkCount = 0;
     const stepTimings = {};
     let remainder = '';
+    let inOverlongLine = false;
 
     const processLine = (rawLine) => {
         const line = rawLine.trim();
         let match;
         if ((match = line.match(/^::JEAN_CI_STEP_START::([A-Za-z0-9._-]+)$/))) {
-            startedSteps += 1;
+            stepsStarted += 1;
+            activeStarts.set(match[1], (activeStarts.get(match[1]) || 0) + 1);
         } else if ((match = line.match(/^::JEAN_CI_STEP_OK::([A-Za-z0-9._-]+)::(\d+)$/))) {
             stepsPassed += 1;
+            const count = activeStarts.get(match[1]) || 0;
+            if (count > 0) {
+                if (count === 1) {
+                    activeStarts.delete(match[1]);
+                } else {
+                    activeStarts.set(match[1], count - 1);
+                }
+            } else {
+                unmatchedOkCount += 1;
+            }
             stepTimings[match[1]] = { status: 'ok', durationMs: Number(match[2]) };
         } else if ((match = line.match(/^::JEAN_CI_STEP_FAIL::([A-Za-z0-9._-]+)::(\d+)::(\d+)$/))) {
+            stepsFailed += 1;
             failedStep = match[1];
             stepTimings[match[1]] = {
                 status: 'fail',
@@ -283,27 +301,45 @@ export function createCiStepMarkerParser() {
     return {
         push(chunk) {
             if (!chunk) return;
-            const combined = remainder + String(chunk);
+            let text = String(chunk);
+            if (inOverlongLine) {
+                const nlIdx = text.search(/\r|\n/);
+                if (nlIdx === -1) return;
+                inOverlongLine = false;
+                text = text[nlIdx] === '\r' && text[nlIdx + 1] === '\n'
+                    ? text.slice(nlIdx + 2)
+                    : text.slice(nlIdx + 1);
+                if (!text) return;
+            }
+            const combined = remainder + text;
             const lines = combined.split(/\r\n|[\r\n]/);
             remainder = lines.pop() ?? '';
             for (const line of lines) {
-                processLine(line);
+                if (line.length <= MAX_MARKER_LINE_LENGTH) {
+                    processLine(line);
+                }
             }
-            if (remainder.length > 4096) {
-                remainder = remainder.slice(-4096);
+            if (remainder.length > MAX_MARKER_LINE_LENGTH) {
+                inOverlongLine = true;
+                remainder = '';
             }
         },
         finalize() {
-            if (remainder) {
+            if (!inOverlongLine && remainder && remainder.length <= MAX_MARKER_LINE_LENGTH) {
                 processLine(remainder);
-                remainder = '';
             }
-            const stepsTotal = Math.max(startedSteps + stepsSkipped, stepsPassed + stepsSkipped + (failedStep ? 1 : 0));
+            remainder = '';
+            inOverlongLine = false;
+            const unmatchedMarkers = activeStarts.size > 0 || unmatchedOkCount > 0;
+            const stepsTotal = Math.max(stepsStarted + stepsSkipped, stepsPassed + stepsSkipped + (failedStep ? 1 : 0));
             return {
                 stepsPassed,
                 stepsSkipped,
+                stepsStarted,
+                stepsFailed,
                 stepsTotal,
                 failedStep,
+                unmatchedMarkers,
                 stepTimings,
             };
         },
@@ -1078,10 +1114,22 @@ export async function runCleanRoomCiForCommit({
         );
         const coverageComplete = expectedGates
             ? missingRequiredGates.length === 0
-            : (parsed.stepsTotal > 0 && parsed.stepsPassed > 0 && parsed.stepsSkipped === 0);
+            : (
+                parsed.stepsPassed > 0 &&
+                parsed.stepsStarted > 0 &&
+                parsed.stepsPassed === parsed.stepsStarted &&
+                parsed.stepsFailed === 0 &&
+                parsed.stepsSkipped === 0 &&
+                !parsed.unmatchedMarkers
+            );
         const passed = !isInfraError && sshResult.exitCode === 0 && !parsed.failedStep && coverageComplete;
         const statusState = passed ? 'success' : (isInfraError ? 'error' : 'failure');
         const durationSec = (durationMs / 1000).toFixed(1);
+        const missingDesc = missingRequiredGates.length > 0
+            ? missingRequiredGates.slice(0, 3).join(', ')
+            : parsed.stepsSkipped > 0
+                ? `${parsed.stepsSkipped} skipped`
+                : `${parsed.stepsStarted} started, ${parsed.stepsPassed} passed${parsed.unmatchedMarkers ? ', unmatched markers' : ''}`;
         const description = passed
             ? `Passed ${parsed.stepsPassed}/${parsed.stepsTotal} CI gates on ${cleanHost} in ${durationSec}s.`
             : sshResult.timedOut
@@ -1089,7 +1137,7 @@ export async function runCleanRoomCiForCommit({
                 : isInfraError
                     ? `Local CI worker error (exit_${sshResult.exitCode}, ${parsed.stepsPassed}/${parsed.stepsTotal} steps, ${durationSec}s).`
                     : !parsed.failedStep && sshResult.exitCode === 0 && !coverageComplete
-                        ? `Incomplete CI coverage: ${parsed.stepsPassed}/${parsed.stepsTotal} passed (missing: ${(missingRequiredGates.length > 0 ? missingRequiredGates.slice(0, 3).join(', ') : `${parsed.stepsSkipped} skipped`)}).`
+                        ? `Incomplete CI coverage: ${parsed.stepsPassed}/${parsed.stepsTotal} passed (missing: ${missingDesc}).`
                         : `Failed at gate "${parsed.failedStep || `exit_${sshResult.exitCode}`}" (${parsed.stepsPassed}/${parsed.stepsTotal} passed, ${durationSec}s).`;
 
         if (stateDb) {
@@ -1195,6 +1243,7 @@ export async function sweepRepoLocalCi({
     profile = 'full',
     requiredGates = undefined,
     maxPerSweep = envInt('JEAN_LOCAL_CI_MAX_PER_SWEEP', 1),
+    infraErrorCooldownMs = envInt('JEAN_LOCAL_CI_INFRA_ERROR_COOLDOWN_MS', DEFAULT_INFRA_ERROR_COOLDOWN_MS),
     force = false,
     postStatus = true,
     stateDb,
@@ -1236,13 +1285,26 @@ export async function sweepRepoLocalCi({
     let pageCount = 1;
     const limit = Math.max(1, Number(maxPerSweep) || 1);
 
+    const cooldownMs = Math.max(
+        0,
+        Number.isFinite(Number(infraErrorCooldownMs)) ? Number(infraErrorCooldownMs) : DEFAULT_INFRA_ERROR_COOLDOWN_MS
+    );
+    const sweepNow = Date.now();
     const isPendingCandidate = (sha) => {
         if (force || !stateDb) return true;
         const existing = stateDb.queryOne(
-            'SELECT status_state FROM ci_runs WHERE repo = ? AND head_sha = ? AND profile = ? AND required_gates_fingerprint = ?',
+            'SELECT status_state, completed_at FROM ci_runs WHERE repo = ? AND head_sha = ? AND profile = ? AND required_gates_fingerprint = ?',
             [fullName, sha, cleanProfile, requiredGatesFingerprint]
         );
-        return !(existing && COMPLETED_STATES.has(existing.status_state));
+        if (!existing) return true;
+        if (COMPLETED_STATES.has(existing.status_state)) return false;
+        if (existing.status_state === 'error' && cooldownMs > 0) {
+            const completedAt = Number(existing.completed_at);
+            if (Number.isFinite(completedAt) && (sweepNow - completedAt) >= 0 && (sweepNow - completedAt) < cooldownMs) {
+                return false;
+            }
+        }
+        return true;
     };
 
     const collectCandidates = (pullsArray) => {
@@ -1345,7 +1407,7 @@ export async function sweepRepoLocalCi({
         results.push(res);
     }
 
-    const failedResults = results.filter((r) => !r || r.ok === false);
+    const failedResults = results.filter((r) => r?.ok !== true);
     const sweepSummary = `Evaluated ${candidates.length} candidate(s), queued ${pending.length}, executed ${results.length} for ${fullName}`;
     const sweepData = {
         repo: fullName,
@@ -1461,7 +1523,7 @@ async function runCli() {
                     })
                 );
             }
-            const allOk = sweepResults.every((r) => r && r.ok !== false);
+            const allOk = sweepResults.every((r) => r?.ok === true);
             const sweepEnvelope = allOk
                 ? okEnvelope('jean.local_ci_sweep', `Swept ${repos.length} repo(s)`, { repos: sweepResults })
                 : errorEnvelope(
@@ -1497,7 +1559,7 @@ async function runCli() {
                             authProvider,
                             ...remoteRootOverride,
                         });
-                        if (!res || res.ok === false) {
+                        if (res?.ok !== true) {
                             console.error(
                                 `[jean-local-ci] Sweep failed for ${slug}: ${scrubSensitiveText(res?.summary || res?.error?.message || 'unknown error')}`
                             );

@@ -11,6 +11,7 @@ import {
     assertValidCommitSha,
     assertValidSshHost,
     computeRequiredGatesFingerprint,
+    createCiStepMarkerParser,
     listRecentLocalCiRuns,
     openLocalCiStateDb,
     parseCiStepMarkers,
@@ -401,4 +402,200 @@ test('listRecentLocalCiRuns returns rows ordered by completed_at DESC', (t) => {
     assert.equal(rows[0].head_sha, '2222222222222222222222222222222222222222');
     assert.equal(rows[0].status_state, 'failure');
     assert.equal(rows[1].head_sha, '1111111111111111111111111111111111111111');
+});
+
+test('computeRequiredGatesFingerprint uses unambiguous JSON serialization without comma collisions', () => {
+    const combined = computeRequiredGatesFingerprint(['build,test']);
+    const separate = computeRequiredGatesFingerprint(['build', 'test']);
+    assert.notEqual(combined, separate);
+    assert.equal(combined, JSON.stringify(['build,test']));
+    assert.equal(separate, JSON.stringify(['build', 'test']));
+    assert.equal(computeRequiredGatesFingerprint(['test', 'build', 'build']), separate);
+    assert.equal(computeRequiredGatesFingerprint([]), '');
+    assert.equal(computeRequiredGatesFingerprint(['   ', '']), '');
+    assert.equal(computeRequiredGatesFingerprint(null), '');
+});
+
+test('createCiStepMarkerParser drops entire overlong lines so suffixes cannot forge markers', () => {
+    // 1. Overlong prefix + forged marker split across chunks without newline
+    const parser1 = createCiStepMarkerParser();
+    parser1.push('x'.repeat(5000));
+    parser1.push('::JEAN_CI_STEP_OK::evil::1');
+    parser1.push('\r\n::JEAN_CI_STEP_START::real\n::JEAN_CI_STEP_OK::real::42\n');
+    const res1 = parser1.finalize();
+    assert.equal(res1.stepsStarted, 1);
+    assert.equal(res1.stepsPassed, 1);
+    assert.equal(res1.unmatchedMarkers, false);
+    assert.equal(res1.stepTimings.evil, undefined);
+    assert.equal(res1.stepTimings.real.durationMs, 42);
+
+    // 2. Overlong line with forged marker at EOF (no trailing newline)
+    const parser2 = createCiStepMarkerParser();
+    parser2.push('y'.repeat(4500) + '::JEAN_CI_STEP_OK::forged::9');
+    const res2 = parser2.finalize();
+    assert.equal(res2.stepsPassed, 0);
+    assert.equal(res2.stepsStarted, 0);
+    assert.equal(res2.stepTimings.forged, undefined);
+
+    // 3. Overlong line terminated by CRLF split across chunks
+    const parser3 = createCiStepMarkerParser();
+    parser3.push('z'.repeat(4200));
+    parser3.push('still-overlong::JEAN_CI_STEP_OK::bad::1\r');
+    parser3.push('\n::JEAN_CI_STEP_START::ok-gate\n::JEAN_CI_STEP_OK::ok-gate::7\n');
+    const res3 = parser3.finalize();
+    assert.equal(res3.stepsStarted, 1);
+    assert.equal(res3.stepsPassed, 1);
+    assert.equal(res3.unmatchedMarkers, false);
+    assert.equal(res3.stepTimings.bad, undefined);
+    assert.equal(res3.stepTimings['ok-gate'].durationMs, 7);
+
+    // 4. Overlong single line crossing threshold from prior chunk
+    const parser4 = createCiStepMarkerParser();
+    parser4.push('a'.repeat(4096));
+    parser4.push('::JEAN_CI_STEP_OK::cross::5');
+    const res4 = parser4.finalize();
+    assert.equal(res4.stepsPassed, 0);
+    assert.equal(res4.stepTimings.cross, undefined);
+});
+
+test('runCleanRoomCiForCommit enforces matched START/OK completion on unregistered custom profiles', async (t) => {
+    const tmpDir = makeTempDir(t);
+    const stateDb = openLocalCiStateDb(path.join(tmpDir, 'local-ci.sqlite'));
+    t.after(() => stateDb.close());
+
+    const authProvider = {
+        async resolveForRepo() {
+            return { token: 'test-token', mode: 'token', actorLogin: 'kruschdev' };
+        },
+    };
+    const posted = [];
+    const mockFetch = async (_url, init = {}) => {
+        if (init.body) posted.push(JSON.parse(init.body));
+        return new Response('{}', { status: 201 });
+    };
+
+    const cases = [
+        {
+            name: 'started without OK',
+            sha: '1000000000000000000000000000000000000001',
+            output: '::JEAN_CI_STEP_START::a\n::JEAN_CI_STEP_OK::a::10\n::JEAN_CI_STEP_START::b\n',
+            expectedOk: false,
+            expectedState: 'failure',
+        },
+        {
+            name: 'mismatched START and OK gate IDs',
+            sha: '1000000000000000000000000000000000000002',
+            output: '::JEAN_CI_STEP_START::a\n::JEAN_CI_STEP_OK::b::10\n',
+            expectedOk: false,
+            expectedState: 'failure',
+        },
+        {
+            name: 'OK without START',
+            sha: '1000000000000000000000000000000000000003',
+            output: '::JEAN_CI_STEP_OK::a::10\n',
+            expectedOk: false,
+            expectedState: 'failure',
+        },
+        {
+            name: 'duplicate START with single OK',
+            sha: '1000000000000000000000000000000000000004',
+            output: '::JEAN_CI_STEP_START::a\n::JEAN_CI_STEP_START::a\n::JEAN_CI_STEP_OK::a::10\n',
+            expectedOk: false,
+            expectedState: 'failure',
+        },
+        {
+            name: 'matching complete custom gates',
+            sha: '1000000000000000000000000000000000000005',
+            output: '::JEAN_CI_STEP_START::a\n::JEAN_CI_STEP_OK::a::10\n::JEAN_CI_STEP_START::b\n::JEAN_CI_STEP_OK::b::20\n',
+            expectedOk: true,
+            expectedState: 'success',
+        },
+    ];
+
+    for (const tc of cases) {
+        const res = await runCleanRoomCiForCommit({
+            repoSlug: 'Rough-In/Platform',
+            sha: tc.sha,
+            profile: 'custom-smoke',
+            stateDb,
+            authProvider,
+            logDir: path.join(tmpDir, 'logs'),
+            fetchImpl: mockFetch,
+            syncRunner: () => '',
+            execRunner: async () => ({ exitCode: 0, timedOut: false, output: tc.output }),
+        });
+        assert.equal(res.ok, tc.expectedOk, tc.name);
+        assert.equal(posted.at(-1).state, tc.expectedState, tc.name);
+    }
+});
+
+test('sweepRepoLocalCi respects infraErrorCooldownMs so main errors do not starve PRs and treats {} runCommit as failure', async (t) => {
+    const tmpDir = makeTempDir(t);
+    const stateDb = openLocalCiStateDb(path.join(tmpDir, 'local-ci.sqlite'));
+    t.after(() => stateDb.close());
+
+    const mainSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const prSha = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const fullFingerprint = computeRequiredGatesFingerprint(PROFILE_REQUIRED_GATES.full);
+    const authProvider = {
+        async resolveForRepo() {
+            return { token: 'test-token', mode: 'token', actorLogin: 'kruschdev' };
+        },
+    };
+    const mockFetch = async (url) => {
+        if (url.includes('/branches/main')) {
+            return new Response(JSON.stringify({ commit: { sha: mainSha } }), { status: 200 });
+        }
+        return new Response(
+            JSON.stringify([{ number: 42, draft: false, head: { sha: prSha, ref: 'feat/unstarved' } }]),
+            { status: 200 }
+        );
+    };
+
+    // Recent infra error on main (1 minute ago) must cool down so PR runs under maxPerSweep=1
+    stateDb.run(
+        `INSERT INTO ci_runs (repo, head_sha, profile, required_gates_fingerprint, pr_number, ref_name, status_state, steps_passed, steps_total, failed_step, duration_ms, log_path, summary, completed_at)
+         VALUES (?, ?, 'full', ?, NULL, 'main', 'error', 0, 0, 'runner_error', 500, '', 'ssh down', ?)`,
+        ['Rough-In/Platform', mainSha, fullFingerprint, Date.now() - 60_000]
+    );
+
+    const seen = [];
+    const malformedSweep = await sweepRepoLocalCi({
+        repoSlug: 'Rough-In/Platform',
+        maxPerSweep: 1,
+        infraErrorCooldownMs: 15 * 60_000,
+        stateDb,
+        authProvider,
+        fetchImpl: mockFetch,
+        runCommit: async ({ sha }) => {
+            seen.push(sha);
+            return {}; // malformed result without ok: true must count as failure
+        },
+    });
+    assert.deepEqual(seen, [prSha]);
+    assert.equal(malformedSweep.ok, false);
+    assert.equal(malformedSweep.error.code, 'JEAN_LOCAL_CI_SWEEP_FAILED');
+    assert.equal(malformedSweep.error.details.failedCount, 1);
+
+    // Once infra error exceeds cooldown (16 minutes ago), main becomes eligible for retry again
+    stateDb.run(
+        'UPDATE ci_runs SET completed_at = ? WHERE head_sha = ?',
+        [Date.now() - 16 * 60_000, mainSha]
+    );
+    const seenAfterCooldown = [];
+    const retrySweep = await sweepRepoLocalCi({
+        repoSlug: 'Rough-In/Platform',
+        maxPerSweep: 1,
+        infraErrorCooldownMs: 15 * 60_000,
+        stateDb,
+        authProvider,
+        fetchImpl: mockFetch,
+        runCommit: async ({ sha }) => {
+            seenAfterCooldown.push(sha);
+            return { ok: true, sha };
+        },
+    });
+    assert.deepEqual(seenAfterCooldown, [mainSha]);
+    assert.equal(retrySweep.ok, true);
+    assert.equal(retrySweep.data.failedCount, 0);
 });

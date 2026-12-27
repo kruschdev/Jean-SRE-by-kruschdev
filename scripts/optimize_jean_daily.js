@@ -813,7 +813,7 @@ async function stageFleetQuantcheck({ env, fetchImpl }) {
  * where binary `embedding_blob` (>= 4096B) already exists, checkpoint/VACUUM `.agent/context.db`,
  * and archive rotated audit logs (>7 days).
  */
-export async function stageCompactJeanContextAndLogs({ dryRun, env, fetchImpl }) {
+export async function stageCompactJeanContextAndLogs({ dryRun, env, fetchImpl, execHostImpl = runHostCommand }) {
     const primaryHost = env.JEAN_PRIMARY_HOST || 'local';
     const targetJeanDir = env.JEAN_REMOTE_PROJECT_DIR || JEAN_PROJECT_ROOT;
     const targetArchiveDir = env.JEAN_LOG_ARCHIVE_DIR || path.join(targetJeanDir, 'data', 'archives');
@@ -841,6 +841,11 @@ report = {
     "clearedRedundantTextEmbeddings": 0,
     "clearedInactiveEmbeddings": 0,
     "vacuumExecuted": False,
+    "vacuumSkippedReason": None,
+    "containerStopOk": None,
+    "containerStartOk": None,
+    "containerStopError": None,
+    "containerStartError": None,
     "archivedLogsCount": 0,
     "archiveTarPath": None,
     "removedCorruptBackups": 0,
@@ -921,18 +926,33 @@ if os.path.exists(db_path):
     ).fetchone()[0]
     conn.close()
 
+    def _run_docker_cmd(cmd):
+        try:
+            proc = subprocess.run(cmd, check=False, capture_output=True, text=True)
+            return proc.returncode == 0, (proc.stderr or proc.stdout or "").strip()[:300], proc.returncode
+        except OSError as exc:
+            return False, str(exc)[:300], None
+
     if (not dry_run) and freelist_mb >= 25.0:
         harness_ctr = ${JSON.stringify(harnessCtr)}
-        subprocess.run(["docker", "stop", "-t", "5", harness_ctr], check=False, capture_output=True)
-        try:
-            vconn = sqlite3.connect(db_path, timeout=20.0)
-            vconn.execute("PRAGMA busy_timeout = 20000;")
-            vconn.execute("VACUUM;")
-            vconn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            vconn.close()
-            report["vacuumExecuted"] = True
-        finally:
-            subprocess.run(["docker", "start", harness_ctr], check=False, capture_output=True)
+        stop_ok, stop_err, stop_rc = _run_docker_cmd(["docker", "stop", "-t", "5", harness_ctr])
+        report["containerStopOk"] = stop_ok
+        if not stop_ok:
+            report["containerStopError"] = stop_err
+            report["vacuumSkippedReason"] = f"docker stop failed (exit {stop_rc})"
+        else:
+            try:
+                vconn = sqlite3.connect(db_path, timeout=20.0)
+                vconn.execute("PRAGMA busy_timeout = 20000;")
+                vconn.execute("VACUUM;")
+                vconn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                vconn.close()
+                report["vacuumExecuted"] = True
+            finally:
+                start_ok, start_err, _ = _run_docker_cmd(["docker", "start", harness_ctr])
+                report["containerStartOk"] = start_ok
+                if not start_ok:
+                    report["containerStartError"] = start_err
 
     report["sizeAfterMb"] = round(os.path.getsize(db_path) / 1048576.0, 2)
 
@@ -972,16 +992,18 @@ print(json.dumps(report))
 `;
 
     const pyB64 = Buffer.from(pyScript, 'utf8').toString('base64');
-    const { stdout } = await runHostCommand(
+    const { stdout } = await execHostImpl(
         primaryHost,
         `python3 -c "import base64; exec(base64.b64decode('${pyB64}').decode('utf-8'))"`,
         90_000,
         { secretEnv: extractSecretEnv(filterCredentialEnv(env)) }
     );
-    const parsed = JSON.parse(stdout.split('\n').pop());
+    const parsed = JSON.parse(String(stdout || '').trim().split('\n').pop());
 
-    let harnessReady = !parsed.vacuumExecuted;
-    if (parsed.vacuumExecuted) {
+    const stopOk = parsed.containerStopOk !== false;
+    const startOk = parsed.containerStartOk !== false;
+    let harnessReady = !parsed.vacuumExecuted && stopOk && startOk;
+    if (parsed.vacuumExecuted && startOk) {
         for (let i = 0; i < 12; i++) {
             try {
                 const h = await fetchJson(`${jeanHarnessUrl}/health`, {}, 4000, fetchImpl);
@@ -997,7 +1019,7 @@ print(json.dumps(report))
     }
 
     return {
-        ok: harnessReady,
+        ok: stopOk && startOk && harnessReady,
         ...parsed,
         reclaimedMb: Number((parsed.sizeBeforeMb - parsed.sizeAfterMb).toFixed(2)),
     };

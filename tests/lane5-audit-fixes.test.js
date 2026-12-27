@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
+import { execFile as execFileCb } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { mock, test } from 'node:test';
+import { promisify } from 'node:util';
 import { Client } from '../src/node_modules/@modelcontextprotocol/sdk/dist/esm/client/index.js';
+
+const execFileAsync = promisify(execFileCb);
 
 import {
     PROFILE_REQUIRED_GATES,
@@ -605,4 +610,103 @@ test('static contract checks for lane 5 edits across pr-reviewer, pr-fixer, harn
     assert.ok(envEx.includes('LLAMA_SECOND_CHAIR_URL=http://kruschserv:18080'));
     assert.ok(envEx.includes('HYDRADB_BOLT_URL=bolt://127.0.0.1:18445'));
     assert.equal(/(?:192\.168\.|10\.10\.10\.|10\.0\.0\.)/.test(envEx), false);
+});
+
+test('stageCompactJeanContextAndLogs checks docker stop/start return codes before and after VACUUM', async (t) => {
+    const createBloatedFixture = () => {
+        const dir = makeTempDir(t, 'jean-vacuum-test-');
+        const agentDir = path.join(dir, '.agent');
+        fs.mkdirSync(agentDir, { recursive: true });
+        const dbPath = path.join(agentDir, 'context.db');
+        const db = new DatabaseSync(dbPath);
+        db.exec(`
+            CREATE TABLE ide_agent_memory (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category TEXT,
+                content TEXT,
+                status TEXT,
+                invalidated_reason TEXT,
+                embedding TEXT,
+                embedding_blob BLOB
+            );
+            CREATE TABLE bloat (id INTEGER PRIMARY KEY, payload TEXT);
+        `);
+        const insert = db.prepare('INSERT INTO bloat (payload) VALUES (?)');
+        const chunk = 'x'.repeat(1024 * 64);
+        db.exec('BEGIN');
+        for (let i = 0; i < 450; i += 1) {
+            insert.run(chunk);
+        }
+        db.exec('COMMIT');
+        db.exec('DELETE FROM bloat;');
+        db.close();
+
+        const binDir = path.join(dir, 'bin');
+        fs.mkdirSync(binDir, { recursive: true });
+        return { dir, binDir };
+    };
+
+    const writeFakeDocker = (binDir, scriptBody) => {
+        const dockerPath = path.join(binDir, 'docker');
+        fs.writeFileSync(dockerPath, `#!/usr/bin/env bash\n${scriptBody}\n`, { mode: 0o755 });
+    };
+
+    const runWithFakeBin = (binDir) => async (_host, shellCmd) => {
+        const { stdout, stderr } = await execFileAsync('bash', ['-c', shellCmd], {
+            timeout: 30_000,
+            env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+        });
+        return { stdout, stderr };
+    };
+
+    // 1. docker stop fails -> VACUUM skipped, ok=false, error captured
+    const stopFail = createBloatedFixture();
+    writeFakeDocker(stopFail.binDir, 'echo "stop failed boom" >&2\nexit 1');
+    const stopFailRes = await optMod.stageCompactJeanContextAndLogs({
+        dryRun: false,
+        env: {
+            JEAN_PRIMARY_HOST: 'local',
+            JEAN_REMOTE_PROJECT_DIR: stopFail.dir,
+            JEAN_HARNESS_CONTAINER: 'jean-harness-test',
+            JEAN_SWEEP_CONTAINER: 'jean-sweep-test',
+        },
+        fetchImpl: async () => {
+            throw new Error('should not poll health when stop failed');
+        },
+        execHostImpl: runWithFakeBin(stopFail.binDir),
+    });
+    assert.equal(stopFailRes.ok, false);
+    assert.equal(stopFailRes.containerStopOk, false);
+    assert.equal(stopFailRes.containerStartOk, null);
+    assert.equal(stopFailRes.vacuumExecuted, false);
+    assert.match(stopFailRes.containerStopError, /stop failed boom/);
+    assert.match(stopFailRes.vacuumSkippedReason, /docker stop failed/);
+
+    // 2. docker stop succeeds, VACUUM runs, docker start fails -> ok=false, error captured, health poll skipped
+    const startFail = createBloatedFixture();
+    writeFakeDocker(
+        startFail.binDir,
+        'if [ "$1" = "stop" ]; then exit 0; fi\nif [ "$1" = "start" ]; then echo "start failed boom" >&2; exit 2; fi\nexit 0'
+    );
+    let healthCalls = 0;
+    const startFailRes = await optMod.stageCompactJeanContextAndLogs({
+        dryRun: false,
+        env: {
+            JEAN_PRIMARY_HOST: 'local',
+            JEAN_REMOTE_PROJECT_DIR: startFail.dir,
+            JEAN_HARNESS_CONTAINER: 'jean-harness-test',
+            JEAN_SWEEP_CONTAINER: 'jean-sweep-test',
+        },
+        fetchImpl: async () => {
+            healthCalls += 1;
+            return new Response(JSON.stringify({ ready: true }), { status: 200 });
+        },
+        execHostImpl: runWithFakeBin(startFail.binDir),
+    });
+    assert.equal(startFailRes.ok, false);
+    assert.equal(startFailRes.containerStopOk, true);
+    assert.equal(startFailRes.vacuumExecuted, true);
+    assert.equal(startFailRes.containerStartOk, false);
+    assert.match(startFailRes.containerStartError, /start failed boom/);
+    assert.equal(healthCalls, 0);
 });
