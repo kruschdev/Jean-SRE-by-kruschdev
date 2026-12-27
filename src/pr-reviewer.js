@@ -2278,12 +2278,12 @@ export async function sweepOpenPullRequests({
             }
             listComplete = !nextUrl;
             const newEtag = listRes.headers?.get?.('etag');
-            if (newEtag && stateDb && pageCount === 1) {
+            if (newEtag && stateDb && pageCount === 1 && listComplete) {
                 stateDb.run(
                     'INSERT OR REPLACE INTO http_etags (cache_key, etag, payload_json, updated_at) VALUES (?, ?, ?, ?)',
                     [cacheKey, newEtag, JSON.stringify(openPrs), Date.now()]
                 );
-            } else if (stateDb && pageCount > 1) {
+            } else if (stateDb) {
                 stateDb.run('DELETE FROM http_etags WHERE cache_key = ?', [cacheKey]);
             }
         } else {
@@ -2340,7 +2340,7 @@ export async function sweepOpenPullRequests({
                 });
                 results.push(res);
             } catch (err) {
-                if (autoResume && stateDb && /Missing or stale verification checkpoint/i.test(err?.message || '')) {
+                if (autoResume && !dryRun && stateDb && /Missing or stale verification checkpoint/i.test(err?.message || '')) {
                     stateDb.run('DELETE FROM http_etags WHERE cache_key = ?', [
                         `verification:v1:${fullName}#${Number(prItem.number)}`,
                     ]);
@@ -2763,15 +2763,19 @@ async function runCli() {
                 }
 
                 await new Promise((resolve) => {
-                    const timer = setTimeout(resolve, pollSeconds * 1000);
-                    signals.signal.addEventListener(
-                        'abort',
-                        () => {
-                            clearTimeout(timer);
-                            resolve();
-                        },
-                        { once: true }
-                    );
+                    if (signals.signal.aborted) {
+                        resolve();
+                        return;
+                    }
+                    const onAbort = () => {
+                        clearTimeout(timer);
+                        resolve();
+                    };
+                    const timer = setTimeout(() => {
+                        signals.signal.removeEventListener('abort', onAbort);
+                        resolve();
+                    }, pollSeconds * 1000);
+                    signals.signal.addEventListener('abort', onAbort, { once: true });
                 });
             }
         });

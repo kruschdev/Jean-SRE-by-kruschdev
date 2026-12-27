@@ -1075,9 +1075,14 @@ if (isMainModule) {
         console.log(`\nUser: ${query}\n`);
         
         chatTurn(uuid, query)
-            .then(res => console.log(`\nHermes 3: ${res}\n`))
-            .catch(console.error)
-            .finally(() => process.exit(0));
+            .then(res => {
+                console.log(`\nHermes 3: ${res}\n`);
+                process.exitCode = 0;
+            })
+            .catch(err => {
+                console.error(err);
+                process.exitCode = 1;
+            });
     } else {
         const app = express();
         app.use(express.json({ limit: '2mb' }));
@@ -1135,6 +1140,9 @@ if (isMainModule) {
                 const { conversationId, message, noTools } = req.body;
                 if (!conversationId || !message) {
                     return res.status(400).json({ error: 'conversationId and message are required' });
+                }
+                if (noTools !== undefined && typeof noTools !== 'boolean') {
+                    return res.status(400).json({ error: 'noTools must be a boolean' });
                 }
                 // Only the local sweep service can mark a request as an emergency.
                 const peer = req.socket?.remoteAddress;
@@ -1211,6 +1219,7 @@ if (isMainModule) {
                 console.log(`\n[Trigger] 🚨 EMERGENCY RECEIVED: [${type}] on ${node} - ${description}`);
 
                 // 1. Write active-emergency nugget for cross-system orientation
+                let persisted = false;
                 try {
                     await callMcpTool('krusch_context_remember', {
                         key: 'active-emergency',
@@ -1222,6 +1231,7 @@ if (isMainModule) {
                         }),
                         project: 'jean-sre'
                     });
+                    persisted = true;
                     console.log(`[Trigger] Emergency nugget persisted to memory.`);
                 } catch (e) {
                     console.error(`[Trigger] Failed to write emergency nugget:`, e.message);
@@ -1246,9 +1256,21 @@ if (isMainModule) {
                     console.error(`[Trigger] Failed to signal jean-sweep:`, e.message);
                 }
 
+                if (!persisted && !signaled) {
+                    return res.status(503).json({
+                        status: 'error',
+                        message: 'Emergency trigger could not be persisted or signaled.',
+                        persisted,
+                        signaled
+                    });
+                }
+
                 res.json({
-                    status: 'success',
-                    message: 'Emergency trigger received and dispatched.',
+                    status: persisted && signaled ? 'success' : 'partial',
+                    message: persisted && signaled
+                        ? 'Emergency trigger received and dispatched.'
+                        : 'Emergency trigger partially dispatched.',
+                    persisted,
                     signaled
                 });
 

@@ -751,10 +751,10 @@ export async function runCleanRoomCiForCommit({
     }
 
     const startedAt = Date.now();
-    fs.mkdirSync(logDir, { recursive: true });
     const logPath = path.join(logDir, `${owner}__${repo}-${cleanSha.slice(0, 7)}.log`);
 
     try {
+        fs.mkdirSync(logDir, { recursive: true });
         try {
             syncRunner('git', ['-C', sourceRepo, 'cat-file', '-e', `${cleanSha}^{commit}`], { stdio: 'ignore' });
         } catch {
@@ -1162,15 +1162,19 @@ async function runCli() {
                 }
 
                 await new Promise((resolve) => {
-                    const timer = setTimeout(resolve, pollSeconds * 1000);
-                    signals.signal.addEventListener(
-                        'abort',
-                        () => {
-                            clearTimeout(timer);
-                            resolve();
-                        },
-                        { once: true }
-                    );
+                    if (signals.signal.aborted) {
+                        resolve();
+                        return;
+                    }
+                    const onAbort = () => {
+                        clearTimeout(timer);
+                        resolve();
+                    };
+                    const timer = setTimeout(() => {
+                        signals.signal.removeEventListener('abort', onAbort);
+                        resolve();
+                    }, pollSeconds * 1000);
+                    signals.signal.addEventListener('abort', onAbort, { once: true });
                 });
             }
         });

@@ -400,28 +400,41 @@ export function extractStructuredJeanConclusion(replyText = '', meta = {}) {
     const pendingIssues =
         inflightBody.match(/-\s*\*\*Pending Issues:?\*\*\s*([^\n]+)/i)?.[1]?.trim() || 'None';
 
+    const sliceWellFormed = (value, maxLen) => {
+        const str = String(value ?? '');
+        if (str.length <= maxLen) return str;
+        let end = maxLen;
+        if (end > 0) {
+            const code = str.charCodeAt(end - 1);
+            if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+        }
+        return str.slice(0, end);
+    };
     const lessonMatch = raw.match(/###\s*LESSON[^\n]*\n+([\s\S]*?)(?=\n###|\n---|$)/i);
-    const lesson = lessonMatch ? lessonMatch[1].trim().replace(/\s+/g, ' ').slice(0, 320) : '';
+    const lesson = lessonMatch ? sliceWellFormed(lessonMatch[1].trim().replace(/\s+/g, ' '), 320) : '';
 
     const verdictMatch = raw.match(/###\s*HYPOTHESIS VERDICT[^\n]*\n+([^\n#]+)/i);
-    const hypothesisVerdict = verdictMatch ? verdictMatch[1].trim().slice(0, 220) : '';
+    const hypothesisVerdict = verdictMatch ? sliceWellFormed(verdictMatch[1].trim(), 220) : '';
 
-    const isCleanPass = /\bCLEAN_PASS\b/i.test(raw);
+    const isCleanPass =
+        /^\s*(?:Verdict:\s*)?CLEAN_PASS(?:\s+verified\.?)?\s*$/im.test(raw);
     const summarySentence =
         lesson ||
         hypothesisVerdict ||
-        raw
-            .replace(/###\s*JEAN_INFLIGHT[\s\S]*/i, '')
-            .replace(/[#*`]+|(?:^|\s)[>-]+(?=\s|$)/gm, ' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 280) ||
+        sliceWellFormed(
+            raw
+                .replace(/###\s*JEAN_INFLIGHT[\s\S]*/i, '')
+                .replace(/[#*`]+|(?:^|\s)[>-]+(?=\s|$)/gm, ' ')
+                .replace(/\s+/g, ' ')
+                .trim(),
+            280
+        ) ||
         focus;
 
     return {
-        focus: focus.slice(0, 240),
-        nextGoal: nextGoal.slice(0, 240),
-        pendingIssues: pendingIssues.slice(0, 320),
+        focus: sliceWellFormed(focus, 240),
+        nextGoal: sliceWellFormed(nextGoal, 240),
+        pendingIssues: sliceWellFormed(pendingIssues, 320),
         lesson,
         hypothesisVerdict,
         verdict: isCleanPass ? 'CLEAN_PASS' : 'UPDATED',
