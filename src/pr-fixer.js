@@ -21,6 +21,7 @@ import { envOr, envInt } from '@krusch/toolkit/config';
 import { okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
 import { withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
 import { chatJson } from '@krusch/toolkit/llm';
+import { resolveColabOrSecondChairUrl } from '@krusch/toolkit/spec-verifier';
 import { scrubSensitiveText } from '@krusch/toolkit/security';
 
 import {
@@ -923,6 +924,14 @@ export async function stagePrFixes({
     const findingBudget = Math.min(6, Math.max(1, Number(maxFindings) || 3));
     const retryBudget = Math.min(3, Math.max(1, Number(maxRetries) || 2));
     const strippedEnv = buildStrippedExecEnv();
+    const isExplicitNonFleet = !/^https?:\/\/(?:192\.168\.1\.225|10\.10\.10\.2|100\.105\.135\.121|127\.0\.0\.1|localhost)(?::18080)?(?:\/|$)/i.test(String(apiUrl || '').trim());
+    const effectiveApiUrl = chatJsonFn === chatJson
+        ? normalizeCompletionsUrl(await resolveColabOrSecondChairUrl({
+            fallbackUrl: apiUrl,
+            model,
+            explicit: isExplicitNonFleet,
+        }))
+        : normalizeCompletionsUrl(apiUrl);
     const symwalGuardrails = symwalStoreDir
         ? readSymwalPrGuardrails({
             modelId: model,
@@ -984,7 +993,7 @@ export async function stagePrFixes({
                             {
                                 provider: 'ollama',
                                 model,
-                                apiUrl,
+                                apiUrl: effectiveApiUrl,
                                 temperature: 0,
                                 maxTokens: 6144,
                                 timeout: 120_000,

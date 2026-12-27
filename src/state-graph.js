@@ -11,16 +11,50 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { envOr } from '@krusch/toolkit/config';
 import { okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
+import {
+    createSecretValueMasker,
+    extractSecretEnv,
+} from '@krusch/toolkit/security';
+import {
+    createPeerWakeGuard,
+    redactAndBoundSummary,
+    TOOL_OUTPUT_DEFECT_CODES,
+    validateToolOutputContract,
+} from '@krusch/toolkit/grounded-harness';
+import {
+    computeRecallDelta,
+    fuseHeterogeneousRecall,
+} from '@krusch/toolkit/raw-rag';
+import {
+    MERGE_CONFLICT_REASONS,
+    shapeAwareThreeWayMerge,
+} from '@krusch/toolkit/memory-invalidation';
 import { pool, normalizeConversationId, setBoundedMemory, getBoundedMemory } from './db.js';
+
+export const JEAN_DEFAULT_CONFLICT_SHAPES = Object.freeze({
+    CURRENT_FOCUS_OF: Object.freeze({ maxCount: 1 }),
+    ACTIVE_CONCLUSION_FOR: Object.freeze({ maxCount: 1 }),
+    DERIVED_BY_CHAIR: Object.freeze({ maxCount: 1 }),
+});
+
+function resolveJeanStateMasker(secretEnvOverride = null) {
+    const secrets =
+        secretEnvOverride && typeof secretEnvOverride === 'object'
+            ? secretEnvOverride
+            : extractSecretEnv({ ...loadHydraEnvFallback(), ...process.env });
+    return createSecretValueMasker(secrets);
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MONOREPO_HYDRASCOPE_DIR = path.resolve(__dirname, '..', '..', 'hydrascope');
 
 let _selfGraphSdk = undefined;
+let _boltHandshakePatched = false;
 let _activeAdapterPromise = null;
 const _inMemoryTransitions = [];
 const MAX_LOCAL_TRANSITIONS = 64;
@@ -48,10 +82,137 @@ function loadHydraEnvFallback() {
     return out;
 }
 
+export function isCompleteBoltHandshakeResponse(buf) {
+    if (!buf || typeof buf.length !== 'number' || buf.length < 4) return false;
+    // HTTP error response ("HTTP")
+    if (buf[0] === 0x48 && buf[1] === 0x54 && buf[2] === 0x54 && buf[3] === 0x50) return true;
+    // Standard 4-byte Bolt V1 handshake response (anything other than ProtocolVersion(255, 1))
+    if (!(buf[3] === 0xff && buf[2] === 0x01)) return true;
+
+    let pos = 4;
+    let numVersions = 0;
+    let gotTerminator = false;
+    for (let shift = 0; shift < 5; shift++) {
+        if (pos >= buf.length) return false;
+        const b = buf[pos++];
+        numVersions += (b & 0x7f) << (7 * shift);
+        if (b < 0x80) {
+            gotTerminator = true;
+            break;
+        }
+    }
+    if (!gotTerminator || numVersions < 0 || numVersions > 1024) return true;
+
+    pos += numVersions * 4;
+    if (pos >= buf.length) return false;
+
+    for (let shift = 0; shift < 5; shift++) {
+        if (pos >= buf.length) return false;
+        const b = buf[pos++];
+        if (b < 0x80) return true;
+    }
+    return true;
+}
+
+export function wrapSplitSafeBoltHandshake(origHandshake, ChannelBufferCtor = null) {
+    if (typeof origHandshake !== 'function' || origHandshake._jeanSplitSafeHandshake) {
+        return origHandshake;
+    }
+    const splitSafeBoltHandshake = function splitSafeBoltHandshake(channel, log) {
+        if (!channel || typeof channel !== 'object') {
+            return origHandshake(channel, log);
+        }
+        const proxyChannel = new Proxy(channel, {
+            get(target, prop) {
+                const v = Reflect.get(target, prop, target);
+                return typeof v === 'function' ? v.bind(target) : v;
+            },
+            set(target, prop, value) {
+                if (prop === 'onmessage' && typeof value === 'function') {
+                    const origOnMessage = value;
+                    let chunks = [];
+                    let totalLen = 0;
+                    let flushed = false;
+                    const accumulator = (incoming) => {
+                        if (flushed) {
+                            origOnMessage(incoming);
+                            return;
+                        }
+                        let raw;
+                        if (Buffer.isBuffer(incoming?._buffer)) {
+                            const start = typeof incoming.position === 'number' ? incoming.position : 0;
+                            const end = typeof incoming.length === 'number' ? incoming.length : incoming._buffer.length;
+                            raw = incoming._buffer.subarray(start, end);
+                        } else if (Buffer.isBuffer(incoming) || incoming instanceof Uint8Array) {
+                            raw = incoming;
+                        } else {
+                            flushed = true;
+                            chunks = [];
+                            target.onmessage = origOnMessage;
+                            origOnMessage(incoming);
+                            return;
+                        }
+                        const copy = Buffer.from(raw);
+                        chunks.push(copy);
+                        totalLen += copy.length;
+                        const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalLen);
+                        if (!isCompleteBoltHandshakeResponse(combined) && totalLen < 65536) {
+                            return;
+                        }
+                        flushed = true;
+                        chunks = [];
+                        target.onmessage = origOnMessage;
+                        const outBuf =
+                            typeof ChannelBufferCtor === 'function' ? new ChannelBufferCtor(combined) : combined;
+                        origOnMessage(outBuf);
+                    };
+                    return Reflect.set(target, prop, accumulator, target);
+                }
+                return Reflect.set(target, prop, value, target);
+            },
+        });
+        return origHandshake(proxyChannel, log);
+    };
+    splitSafeBoltHandshake._jeanSplitSafeHandshake = true;
+    return splitSafeBoltHandshake;
+}
+
+export function patchNeo4jBoltSplitHandshake() {
+    if (_boltHandshakePatched) return true;
+    const reqBases = [import.meta.url, path.join(MONOREPO_HYDRASCOPE_DIR, 'package.json')];
+    for (const base of reqBases) {
+        try {
+            const req = createRequire(base);
+            const handshakeMod = req('neo4j-driver-bolt-connection/lib/bolt/handshake.js');
+            const boltIndexMod = req('neo4j-driver-bolt-connection/lib/bolt/index.js');
+            const chanBufMod = req('neo4j-driver-bolt-connection/lib/channel/channel-buf.js');
+            const ChannelBufferCtor =
+                typeof chanBufMod?.default === 'function'
+                    ? chanBufMod.default
+                    : typeof chanBufMod === 'function'
+                      ? chanBufMod
+                      : null;
+            if (typeof handshakeMod?.default === 'function') {
+                const wrapped = wrapSplitSafeBoltHandshake(handshakeMod.default, ChannelBufferCtor);
+                handshakeMod.default = wrapped;
+                if (boltIndexMod?.default && typeof boltIndexMod.default === 'object') {
+                    boltIndexMod.default.handshake = wrapped;
+                }
+                _boltHandshakePatched = true;
+                return true;
+            }
+        } catch {
+            // Try next resolution base
+        }
+    }
+    return false;
+}
+
 async function loadSelfGraphSdk() {
     if (_selfGraphSdk !== undefined) return _selfGraphSdk;
     try {
         _selfGraphSdk = await import('@hydradb/selfgraph');
+        patchNeo4jBoltSplitHandshake();
         return _selfGraphSdk;
     } catch {
         const siblingDist = path.join(
@@ -65,6 +226,7 @@ async function loadSelfGraphSdk() {
         if (fs.existsSync(siblingDist)) {
             try {
                 _selfGraphSdk = await import(pathToFileURL(siblingDist).href);
+                patchNeo4jBoltSplitHandshake();
                 return _selfGraphSdk;
             } catch {
                 _selfGraphSdk = null;
@@ -250,7 +412,7 @@ export function extractStructuredJeanConclusion(replyText = '', meta = {}) {
         hypothesisVerdict ||
         raw
             .replace(/###\s*JEAN_INFLIGHT[\s\S]*/i, '')
-            .replace(/[#*`>-]+/g, ' ')
+            .replace(/[#*`]+|(?:^|\s)[>-]+(?=\s|$)/gm, ' ')
             .replace(/\s+/g, ' ')
             .trim()
             .slice(0, 280) ||
@@ -322,7 +484,7 @@ export async function getJeanSelfGraphAdapter() {
                     },
                     {
                         type: 'DERIVED_BY_CHAIR',
-                        from: { types: ['StateConclusion'] },
+                        from: { types: ['StateConclusion'], max_count: 1 },
                         to: { types: ['ComputeChair'] },
                     },
                     {
@@ -419,19 +581,24 @@ export async function resetStaleSelfGraphAdapter(adapter, err) {
 
 async function readPgStateRecord(key) {
     const normId = normalizeConversationId(`jean_state:${key}`);
-    if (!pool) return (await getBoundedMemory(normId)) || null;
+    const localRec = (await getBoundedMemory(normId)) || null;
+    if (!pool) return localRec;
     try {
         const res = await pool.query(
             `SELECT content FROM ide_agent_memory WHERE id = $1 LIMIT 1`,
             [normId]
         );
         if (res.rows.length > 0) {
-            return JSON.parse(res.rows[0].content);
+            const pgRec = JSON.parse(res.rows[0].content);
+            if (localRec && typeof localRec.timestamp === 'string' && typeof pgRec?.timestamp === 'string' && localRec.timestamp > pgRec.timestamp) {
+                return localRec;
+            }
+            return pgRec;
         }
     } catch {
-        return (await getBoundedMemory(normId)) || null;
+        return localRec;
     }
-    return null;
+    return localRec;
 }
 
 async function writePgStateRecord(key, record) {
@@ -552,10 +719,21 @@ export async function commitJeanStateTransition(params = {}) {
     const cycle = Number.isFinite(params.cycle) ? params.cycle : null;
     const timestamp = new Date().toISOString();
 
-    const extracted = extractStructuredJeanConclusion(params.reply || '', {
+    const mask = resolveJeanStateMasker(params.secretEnv || null);
+    const maskedReply = mask(String(params.reply || ''));
+    const rawExtracted = extractStructuredJeanConclusion(maskedReply, {
         targetProject,
         phase,
     });
+    const extracted = {
+        ...rawExtracted,
+        lesson: mask(rawExtracted.lesson || ''),
+        hypothesisVerdict: mask(rawExtracted.hypothesisVerdict || ''),
+        summary: mask(rawExtracted.summary || ''),
+        focus: mask(rawExtracted.focus || ''),
+        nextGoal: mask(rawExtracted.nextGoal || ''),
+        pendingIssues: mask(rawExtracted.pendingIssues || ''),
+    };
 
     const projSlug = slugifyId(targetProject, 'fleet');
     const chairSlug = slugifyId(routedModel, 'chair');
@@ -727,14 +905,16 @@ export async function getJeanGraphStatus(options = {}) {
         targetProject,
         query: options.query || targetProject,
     });
-    const adapter = await getJeanSelfGraphAdapter();
+    const mask = resolveJeanStateMasker(options.secretEnv || null);
+    let adapter = await getJeanSelfGraphAdapter();
     let readiness = null;
     if (adapter) {
         try {
             readiness = adapter.toJsonable(await adapter.graph.readiness());
         } catch (err) {
-            readiness = { ready: false, error: err.message };
+            readiness = { ready: false, reachable: false, error: mask(String(err?.message || err)) };
             await resetStaleSelfGraphAdapter(adapter, err);
+            adapter = null;
         }
     }
     return okEnvelope('jean.state.status', `Jean Persistent State active (${_inMemoryTransitions.length} recent transitions)`, {
@@ -753,11 +933,112 @@ export async function getJeanGraphStatus(options = {}) {
 }
 
 /**
- * Attach `/state` inspection route onto Jean's Express app without shifting `harness.js` line anchors.
+ * Deterministic post-MCP-tool output contract audit for Jean SRE (`arXiv:2611.37877` EchoMERIT).
  */
-export function registerJeanStateRoutes(app, authMiddleware) {
+export function validateJeanToolOutput(payload, contract = {}) {
+    return validateToolOutputContract(payload, contract);
+}
+
+/**
+ * Fuse heterogeneous Jean recall channels (HydraDB PPR graph + Tier-1 working memory + PG state)
+ * and optionally compute incremental recall delta against a prior turn snapshot.
+ */
+export function fuseJeanStateRecall({
+    channels = {},
+    candidates = null,
+    previousSnapshot = null,
+    fusionOptions = {},
+    deltaOptions = {},
+} = {}) {
+    let flatCandidates = [];
+    if (Array.isArray(candidates)) {
+        flatCandidates = candidates;
+    } else if (channels && typeof channels === 'object' && !Array.isArray(channels)) {
+        for (const [channelName, entries] of Object.entries(channels)) {
+            if (!Array.isArray(entries)) continue;
+            for (const entry of entries) {
+                if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+                    flatCandidates.push({
+                        ...entry,
+                        provider: entry.provider || channelName,
+                    });
+                }
+            }
+        }
+    }
+    const fused = fuseHeterogeneousRecall(flatCandidates, fusionOptions);
+    let delta = null;
+    if (previousSnapshot) {
+        const normalizedPrev = Array.isArray(previousSnapshot)
+            ? computeRecallDelta(previousSnapshot, null, deltaOptions).snapshot
+            : previousSnapshot;
+        delta = computeRecallDelta(fused.selected || [], normalizedPrev, deltaOptions);
+    }
+    return {
+        ...fused,
+        delta,
+    };
+}
+
+/**
+ * Reconcile concurrent multi-chair Jean sweep conclusion triples using shape-aware 3-way KG merge
+ * (`arXiv:2611.34870`): flags `maxCount: 1` conflicts on `CURRENT_FOCUS_OF` / `ACTIVE_CONCLUSION_FOR`
+ * while losslessly unioning additive `USES_GOLDEN_BRICK` / `EVALUATES_TARGET` edges.
+ */
+export function mergeJeanConclusionBranches({
+    base = [],
+    ours = [],
+    theirs = [],
+    shapes = null,
+} = {}) {
+    const mergedShapes = {
+        ...JEAN_DEFAULT_CONFLICT_SHAPES,
+        ...(shapes && typeof shapes === 'object' && !Array.isArray(shapes) ? shapes : {}),
+    };
+    return shapeAwareThreeWayMerge({
+        base: Array.isArray(base) ? base : [],
+        ours: Array.isArray(ours) ? ours : [],
+        theirs: Array.isArray(theirs) ? theirs : [],
+        shapes: mergedShapes,
+    });
+}
+
+export { TOOL_OUTPUT_DEFECT_CODES, MERGE_CONFLICT_REASONS };
+
+// Use the same nonempty-namespace criterion as SelfGraph readiness, without
+// building a PPR subgraph or enumerating all records for schema lint.
+async function probeJeanGraph(getAdapter) {
+    const adapter = await getAdapter();
+    if (!adapter) return { selfGraphConnected: false, readiness: { reachable: false, ready: false } };
+    try {
+        const page = await adapter.graph.entities.list({ limit: 1 });
+        if (!Array.isArray(page?.items)) throw new Error('Invalid SelfGraph page');
+        return { selfGraphConnected: true, readiness: { reachable: true, ready: page.items.length > 0 } };
+    } catch (err) {
+        await resetStaleSelfGraphAdapter(adapter, err);
+        return { selfGraphConnected: false, readiness: { reachable: false, ready: false } };
+    }
+}
+
+/**
+ * Attach `/state` inspection and QM/EchoMERIT/Radar governance routes onto Jean's Express app
+ * without shifting `harness.js` line anchors.
+ */
+export function registerJeanStateRoutes(app, authMiddleware, options = {}) {
+    const maxPeerWakes = Number.isInteger(options.maxConsecutiveWakes) && options.maxConsecutiveWakes > 0
+        ? options.maxConsecutiveWakes
+        : 8;
+    const peerWakeGuard = createPeerWakeGuard({ maxConsecutiveWakes: maxPeerWakes });
+    const mask = resolveJeanStateMasker(options.secretEnv || null);
+
     app.get('/state', authMiddleware, async (req, res) => {
         try {
+            if (req.query?.mode === 'readiness') {
+                const data = await probeJeanGraph(options.getGraphAdapter ?? getJeanSelfGraphAdapter);
+                // Return the probe result, including negative readiness, to the scheduler.
+                return res.status(200).json(okEnvelope('jean.state.readiness', data.readiness.ready
+                    ? 'Graph ready' : 'Graph unavailable or empty', data));
+            }
             const targetProject =
                 typeof req.query?.project === 'string' && req.query.project.trim()
                     ? req.query.project.trim()
@@ -769,7 +1050,130 @@ export function registerJeanStateRoutes(app, authMiddleware) {
             const envelope = await getJeanGraphStatus({ targetProject, query });
             res.status(envelope.ok ? 200 : 503).json(envelope);
         } catch (err) {
-            res.status(500).json(errorEnvelope('JEAN_STATE_ERROR', err.message, null, 'jean.state.status'));
+            res.status(500).json(errorEnvelope('JEAN_STATE_ERROR', mask(err.message), null, 'jean.state.status'));
         }
+    });
+
+    app.post('/state/validate-tool-output', authMiddleware, (req, res) => {
+        const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+        if (!Object.prototype.hasOwnProperty.call(body, 'payload')) {
+            return res.status(400).json(
+                errorEnvelope('VALIDATION_ERROR', 'payload is required', null, 'jean.state.validate_tool_output')
+            );
+        }
+        const contract =
+            body.contract && typeof body.contract === 'object' && !Array.isArray(body.contract)
+                ? body.contract
+                : {};
+        const report = validateJeanToolOutput(body.payload, contract);
+        return res.status(200).json(
+            okEnvelope(
+                'jean.state.validate_tool_output',
+                report.valid
+                    ? 'Tool output passed deterministic contract verification'
+                    : `Tool output flagged (${report.status}, ${report.defects.length} defect(s))`,
+                report
+            )
+        );
+    });
+
+    app.post('/state/recall-fuse', authMiddleware, (req, res) => {
+        const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+        if (!body.channels || typeof body.channels !== 'object' || Array.isArray(body.channels)) {
+            return res.status(400).json(
+                errorEnvelope('VALIDATION_ERROR', 'channels object is required', null, 'jean.state.recall_fuse')
+            );
+        }
+        try {
+            const report = fuseJeanStateRecall({
+                channels: body.channels,
+                previousSnapshot: body.previousSnapshot ?? null,
+                fusionOptions: body.options || {},
+                deltaOptions: body.deltaOptions || {},
+            });
+            return res.status(200).json(
+                okEnvelope(
+                    'jean.state.recall_fuse',
+                    `Fused ${report.selected.length} recall item(s)`,
+                    report
+                )
+            );
+        } catch (err) {
+            return res.status(400).json(
+                errorEnvelope('VALIDATION_ERROR', mask(err.message), null, 'jean.state.recall_fuse')
+            );
+        }
+    });
+
+    app.post('/state/merge-conclusions', authMiddleware, (req, res) => {
+        const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+        try {
+            const report = mergeJeanConclusionBranches({
+                base: body.base,
+                ours: body.ours,
+                theirs: body.theirs,
+                shapes: body.shapes,
+            });
+            return res.status(200).json(
+                okEnvelope(
+                    'jean.state.merge_conclusions',
+                    report.clean
+                        ? `Cleanly merged ${report.mergedTriples.length} triple(s)`
+                        : `Flagged ${report.conflicts.length} shape conflict(s) across ${report.mergedTriples.length} merged triple(s)`,
+                    report
+                )
+            );
+        } catch (err) {
+            return res.status(400).json(
+                errorEnvelope('VALIDATION_ERROR', mask(err.message), null, 'jean.state.merge_conclusions')
+            );
+        }
+    });
+
+    app.post('/state/peer-wake', authMiddleware, (req, res) => {
+        const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+        const peerId = typeof body.peerId === 'string' && body.peerId.trim() ? body.peerId.trim() : 'jean-sweep';
+        if (body.humanTurn === true) {
+            peerWakeGuard.recordHumanTurn(peerId);
+            return res.status(200).json(
+                okEnvelope('jean.state.peer_wake', `Reset consecutive peer wakes for ${peerId}`, {
+                    peerId,
+                    allowed: true,
+                    count: peerWakeGuard.getCount(peerId),
+                    maxConsecutiveWakes: peerWakeGuard.maxConsecutiveWakes,
+                })
+            );
+        }
+        const wakeVerdict = peerWakeGuard.recordPeerWake(peerId);
+        const maxChars =
+            Number.isInteger(body.maxSummaryChars) && body.maxSummaryChars >= 32
+                ? body.maxSummaryChars
+                : 600;
+        const summaryReport =
+            typeof body.summary === 'string'
+                ? redactAndBoundSummary(body.summary, mask, maxChars)
+                : null;
+        if (!wakeVerdict.allowed) {
+            return res.status(429).json({
+                ...errorEnvelope(
+                    wakeVerdict.code || 'PEER_WAKE_LIMIT_EXCEEDED',
+                    `Peer wake breaker tripped for ${peerId} (${wakeVerdict.code})`,
+                    { peerId, ...wakeVerdict, redactedSummary: summaryReport },
+                    'jean.state.peer_wake'
+                ),
+                data: { peerId, ...wakeVerdict, redactedSummary: summaryReport },
+            });
+        }
+        return res.status(200).json(
+            okEnvelope(
+                'jean.state.peer_wake',
+                `Peer wake ${wakeVerdict.count}/${wakeVerdict.maxConsecutiveWakes} permitted for ${peerId}`,
+                {
+                    peerId,
+                    ...wakeVerdict,
+                    redactedSummary: summaryReport,
+                }
+            )
+        );
     });
 }

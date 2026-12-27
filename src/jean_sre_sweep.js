@@ -32,8 +32,8 @@ try {
 const PERSONA_CONFIG = resolveModelConfig('persona', config);
 const EXECUTOR_CONFIG = resolveModelConfig('executor', config);
 
-const THINKER_MODEL = envOr('PERSONA_MODEL', PERSONA_CONFIG.model, 'inkling-2-mini:ud-iq4_xs-dspark');
-const WORKER_MODEL = envOr('EXECUTOR_MODEL', EXECUTOR_CONFIG.model, 'inkling-2-mini:ud-iq4_xs-dspark');
+const THINKER_MODEL = envOr('PERSONA_MODEL', PERSONA_CONFIG.model, 'qwen4-35b-a3b:arete-wave82');
+const WORKER_MODEL = envOr('EXECUTOR_MODEL', EXECUTOR_CONFIG.model, 'qwen4-35b-a3b:arete-wave82');
 
 const thinkerNodeName = config.tasks?.persona?.node || 'kruschdev';
 const thinkerNode = config.nodes?.[thinkerNodeName]?.name || 'Dual RTX 2080 Ti NVLink';
@@ -474,6 +474,7 @@ async function callTool(name, args = {}, options = {}) {
                 body: JSON.stringify({
                     name,
                     args,
+                    timeoutMs,
                     ...(options.modelId ? { modelId: options.modelId } : {})
                 }),
                 signal: controller.signal
@@ -487,7 +488,8 @@ async function callTool(name, args = {}, options = {}) {
         } catch (e) {
             clearTimeout(timeout);
             console.error(`[Tool] ${name} failed (attempt ${attempt + 1}): ${e.message}`);
-            if (attempt < maxRetries) {
+            const isAbort = e?.name === 'AbortError' || /aborted/i.test(e?.message || '');
+            if (attempt < maxRetries && !isAbort) {
                 await sleep(options.retryDelayMs ?? 5000);
                 continue;
             }
@@ -775,7 +777,8 @@ async function loadContext(inflightBlock = '', targetProject = null) {
                     /(?:\*\*#(\d+)\*\*\s*\[bug\]|\*\*\[#(\d+)\s*\|\s*bug\]\*\*):\s*((?:\[[^\]]+\]\s*)?(?:Fixed|Resolved|Hardened|Remediated|Added|Updated)\b)/gi,
                     (_, id1, id2, verb) => `**#${id1 || id2}** [historical_fixed_bug — ALREADY RESOLVED, do NOT copy into Pending Issues]: ${verb}`
                 );
-            return `#### ${label}\n${annotated.slice(0, 1800)}`;
+            const sliced = annotated.slice(0, 1800);
+            return `#### ${label}\n${typeof sliced.toWellFormed === 'function' ? sliced.toWellFormed() : sliced}`;
         }
         try {
             const parsed = JSON.parse(rawStr);
@@ -797,7 +800,7 @@ async function loadContext(inflightBlock = '', targetProject = null) {
             return '';
         } catch {
             return typeof raw === 'string' && !raw.includes('No memories') && (!projectFilter || raw.toLowerCase().includes(`[${projectFilter.toLowerCase()}]`))
-                ? `#### ${label}\n${raw.slice(0, 1200)}`
+                ? `#### ${label}\n${typeof raw.toWellFormed === 'function' ? raw.slice(0, 1200).toWellFormed() : raw.slice(0, 1200)}`
                 : '';
         }
     };
@@ -1454,6 +1457,31 @@ function parseMcpToolAction(rawAction, projectPath, reasonText) {
     };
 }
 
+function unwrapJsonArrayActionArg(rawVal, { preferLastOnPair = false } = {}) {
+    let trimmed = String(rawVal || '').trim().replace(/^[`' "*]+|[`' "*]+$/g, '');
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+        let items = null;
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (Array.isArray(parsed)) {
+                items = parsed.map((v) => String(v ?? '').trim()).filter(Boolean);
+            }
+        } catch {
+            items = [...trimmed.matchAll(/["']([^"']+)["']/g)].map((x) => x[1].trim()).filter(Boolean);
+        }
+        if (items && items.length > 0) {
+            if (preferLastOnPair) {
+                trimmed = items.length >= 2 ? items[1] : items[0];
+            } else if (items.length >= 2 && !/[/.:]/.test(items[0]) && /[/.:]/.test(items[1])) {
+                trimmed = items[1];
+            } else {
+                trimmed = items[0];
+            }
+        }
+    }
+    return trimmed.replace(/^[`' "*]+|[`' "*]+$/g, '').trim();
+}
+
 function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
     const parts = String(taskStr || '').split(/\*\*Reason\*\*\s*:|\bReason\s*:/i);
     const nodeHintMatch = parts[0].match(/\bnode\s*["']?\s*:\s*["']([a-zA-Z0-9_-]+)["']/i);
@@ -1500,11 +1528,13 @@ function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
     // 2. Tier 2 AST Symbol Search (search_symbols / krusch_git_search_symbols)
     if (!isExplicitShell && /\b(?:krusch_git_)?search_symbols\b/i.test(rawAction)) {
         const afterSym = rawAction.replace(/^[\s\S]*?\b(?:krusch_git_)?search_symbols\b[\]`'"*]*[\s:(]*/i, '').replace(/\)\s*$/, '').trim();
-        const m = afterSym.match(/^`([^`]+)`|^"([^"]+)"|^'([^']+)'|^(\{[\s\S]*?\})|^([^\s`*]+)/);
-        let query = (m ? (m[1] || m[2] || m[3] || m[4] || m[5]) : afterSym).trim().replace(/^[`' "*]+|[`' "*]+$/g, '');
+        const m = afterSym.match(/^`([^`]+)`|^"([^"]+)"|^'([^']+)'|^(\{[\s\S]*?\})|^(\[[\s\S]*?\])|^([^\s`*]+)/);
+        let query = (m ? (m[1] || m[2] || m[3] || m[4] || m[5] || m[6]) : afterSym).trim().replace(/^[`' "*]+|[`' "*]+$/g, '');
         if (query.startsWith('{')) {
             const obj = parseLooseJsonObject(query, '');
             query = String(obj.query || obj.symbol || obj.name || obj.target || query).trim();
+        } else {
+            query = unwrapJsonArrayActionArg(query, { preferLastOnPair: true });
         }
         return {
             kind: 'search_symbols',
@@ -1517,11 +1547,13 @@ function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
     // 3. Tier 2 AST Dependency Graph (dependency_graph / krusch_git_dependency_graph)
     if (!isExplicitShell && /\b(?:krusch_git_)?dependency_graph\b/i.test(rawAction)) {
         const afterDep = rawAction.replace(/^[\s\S]*?\b(?:krusch_git_)?dependency_graph\b[\]`'"*]*[\s:(]*/i, '').replace(/\)\s*$/, '').trim();
-        const m = afterDep.match(/^`([^`]+)`|^"([^"]+)"|^'([^']+)'|^(\{[\s\S]*?\})|^([^\s`*]+)/);
-        let target = (m ? (m[1] || m[2] || m[3] || m[4] || m[5]) : afterDep).trim().replace(/^[`' "*]+|[`' "*]+$/g, '');
+        const m = afterDep.match(/^`([^`]+)`|^"([^"]+)"|^'([^']+)'|^(\{[\s\S]*?\})|^(\[[\s\S]*?\])|^([^\s`*]+)/);
+        let target = (m ? (m[1] || m[2] || m[3] || m[4] || m[5] || m[6]) : afterDep).trim().replace(/^[`' "*]+|[`' "*]+$/g, '');
         if (target.startsWith('{')) {
             const obj = parseLooseJsonObject(target, '');
             target = String(obj.symbol || obj.target || obj.file_path || obj.query || target).trim();
+        } else {
+            target = unwrapJsonArrayActionArg(target, { preferLastOnPair: true });
         }
         return {
             kind: 'dependency_graph',
@@ -1534,8 +1566,8 @@ function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
     // 4. Explicit read_file action (supports optional :start-end line range)
     if (!isExplicitShell && /\bread_file\b/i.test(rawAction)) {
         let afterRead = rawAction.replace(/^[\s\S]*?\bread_file\b[\]`'"*]*[\s:(]*/i, '').trim();
-        const m = afterRead.match(/^`([^`]+)`|^"([^"]+)"|^'([^']+)'|^([^\s`*]+)/);
-        let rawTarget = (m ? (m[1] || m[2] || m[3] || m[4]) : afterRead).trim().replace(/^[`' "*]+|[`' "*]+$/g, '');
+        const m = afterRead.match(/^`([^`]+)`|^"([^"]+)"|^'([^']+)'|^(\[[\s\S]*?\])|^([^\s`*]+)/);
+        let rawTarget = unwrapJsonArrayActionArg(m ? (m[1] || m[2] || m[3] || m[4] || m[5]) : afterRead, { preferLastOnPair: false });
         let startLine = 1;
         let endLine = null;
         const rangeMatch = rawTarget.match(/^(.*?):(\d+)(?:-(\d+))?$/);
@@ -1569,7 +1601,7 @@ function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
         const innerMcp = parseMcpToolAction(shellCommand, projectPath, reasonText);
         if (innerMcp) return innerMcp;
         if (/^read_file\s+/i.test(shellCommand)) {
-            let rawTarget = shellCommand.replace(/^read_file\s+/i, '').trim().replace(/^[`'"]+|[`'"]+$/g, '');
+            let rawTarget = unwrapJsonArrayActionArg(shellCommand.replace(/^read_file\s+/i, ''), { preferLastOnPair: false });
             let startLine = 1;
             let endLine = null;
             const rangeMatch = rawTarget.match(/^(.*?):(\d+)(?:-(\d+))?$/);
@@ -1593,7 +1625,7 @@ function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
             };
         }
         if (/^(?:krusch_git_)?search_symbols\s+/i.test(shellCommand)) {
-            const query = shellCommand.replace(/^(?:krusch_git_)?search_symbols\s+/i, '').trim().replace(/^[`'"]+|[`'"]+$/g, '');
+            const query = unwrapJsonArrayActionArg(shellCommand.replace(/^(?:krusch_git_)?search_symbols\s+/i, ''), { preferLastOnPair: true });
             return {
                 kind: 'search_symbols',
                 query,

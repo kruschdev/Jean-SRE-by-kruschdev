@@ -27,6 +27,7 @@ import { withSingleInstanceLock, attachDaemonSignals } from '@krusch/toolkit/cli
 import { systemOne } from '@krusch/toolkit/decide';
 import { createApiServer, okEnvelope, errorEnvelope } from '@krusch/toolkit/http';
 import { chatJson } from '@krusch/toolkit/llm';
+import { resolveColabOrSecondChairUrl } from '@krusch/toolkit/spec-verifier';
 import { safeFetch, scrubSensitiveText, readJsonWithTimeout, readTextWithTimeout } from '@krusch/toolkit/security';
 import { openSqliteDb } from '@krusch/toolkit/sqlite';
 
@@ -65,6 +66,7 @@ const GITHUB_API_VERSION = '2022-11-28';
 const USER_AGENT = 'jean-sre-pr-reviewer/1.1';
 const REPO_SLUG_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const APP_SLUG_RE = /^[A-Za-z0-9-]+$/;
+const HEX_OBJECT_SHA_RE = /^[0-9a-f]{40}$/i;
 export const SECRET_ADDITION_RE =
     /(?:AIzaSy[A-Za-z0-9_-]{33}|sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN (?:RSA |OPENSSH |EC )?PRIVATE KEY-----)/;
 
@@ -125,6 +127,141 @@ function buildGitHubHeaders(token = null, extra = {}) {
 function normalizeCompletionsUrl(rawUrl) {
     const trimmed = String(rawUrl || 'http://127.0.0.1:18080').trim().replace(/\/+$/, '');
     return trimmed.endsWith('/v1/chat/completions') ? trimmed : `${trimmed}/v1/chat/completions`;
+}
+
+function defaultGitSyncRunner(cmd, args, opts = {}) {
+    return execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, ...opts });
+}
+
+/**
+ * Parse `JEAN_PR_LOCAL_REPOS` (`owner/repo=/abs/path,...`) into a normalized lookup Map.
+ *
+ * @param {string} [rawEnv]
+ * @returns {Map<string, string>}
+ */
+export function parseLocalRepoMap(rawEnv = envOr('JEAN_PR_LOCAL_REPOS', '')) {
+    const map = new Map();
+    for (const rawEntry of String(rawEnv || '').split(',')) {
+        const entry = rawEntry.trim();
+        if (!entry) continue;
+        const eqIdx = entry.indexOf('=');
+        if (eqIdx <= 0) {
+            throw new Error(`Invalid JEAN_PR_LOCAL_REPOS entry (expected owner/repo=/abs/path): "${entry}"`);
+        }
+        const slug = entry.slice(0, eqIdx).trim();
+        const repoPath = entry.slice(eqIdx + 1).trim();
+        const { fullName } = parseRepoSlug(slug);
+        if (!path.isAbsolute(repoPath)) {
+            throw new Error(`JEAN_PR_LOCAL_REPOS path must be absolute for ${fullName}: "${repoPath}"`);
+        }
+        map.set(fullName, path.resolve(repoPath));
+    }
+    return map;
+}
+
+/**
+ * Synthesize a complete untruncated 3-dot unified diff from a local git repository without
+ * touching its working tree, index, or local branches (`cat-file`, refspec-less `fetch`, `diff`).
+ *
+ * @param {{ localRepoDir: string|null, baseSha: string, headSha: string, prNum?: number, gitSyncRunner?: Function }} params
+ * @returns {{ diffText: string, omittedPatchEntries: Array, unlistedFilesCount: number }|null}
+ */
+export function synthesizeLocalGitPullRequestDiff({
+    localRepoDir,
+    baseSha,
+    headSha,
+    prNum,
+    gitSyncRunner = defaultGitSyncRunner,
+}) {
+    const cleanBase = String(baseSha || '').trim();
+    const cleanHead = String(headSha || '').trim();
+    if (!localRepoDir || !HEX_OBJECT_SHA_RE.test(cleanBase) || !HEX_OBJECT_SHA_RE.test(cleanHead)) {
+        return null;
+    }
+    if (!fs.existsSync(localRepoDir)) {
+        return null;
+    }
+
+    const ensureCommit = (sha, refFallback = null) => {
+        try {
+            gitSyncRunner('git', ['-C', localRepoDir, 'cat-file', '-e', `${sha}^{commit}`], { stdio: 'ignore', timeout: 10_000 });
+            return true;
+        } catch {
+            try {
+                gitSyncRunner('git', ['-C', localRepoDir, 'fetch', '--no-tags', '--quiet', 'origin', sha], { stdio: 'ignore', timeout: 30_000 });
+            } catch {
+                if (!refFallback) return false;
+                try {
+                    gitSyncRunner('git', ['-C', localRepoDir, 'fetch', '--no-tags', '--quiet', 'origin', refFallback], { stdio: 'ignore', timeout: 30_000 });
+                } catch {
+                    return false;
+                }
+            }
+            try {
+                gitSyncRunner('git', ['-C', localRepoDir, 'cat-file', '-e', `${sha}^{commit}`], { stdio: 'ignore', timeout: 10_000 });
+                return true;
+            } catch {
+                return false;
+            }
+        }
+    };
+
+    const prRef = Number.isInteger(prNum) && prNum > 0 ? `refs/pull/${prNum}/head` : null;
+    if (!ensureCommit(cleanBase) || !ensureCommit(cleanHead, prRef)) {
+        return null;
+    }
+
+    const diffText = gitSyncRunner(
+        'git',
+        ['-C', localRepoDir, 'diff', '--no-ext-diff', '--no-color', '--find-renames', '--unified=3', `${cleanBase}...${cleanHead}`],
+        { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 30_000 }
+    );
+    if (typeof diffText !== 'string' || !/^(?:diff --git |\+\+\+ )/m.test(diffText)) {
+        return null;
+    }
+
+    return {
+        diffText,
+        omittedPatchEntries: [],
+        unlistedFilesCount: 0,
+    };
+}
+
+function readLocalGitBlobAtCommit({ localRepoDir, sha, filePath, gitSyncRunner = defaultGitSyncRunner }) {
+    const cleanSha = String(sha || '').trim();
+    if (
+        !localRepoDir ||
+        !HEX_OBJECT_SHA_RE.test(cleanSha) ||
+        typeof filePath !== 'string' ||
+        filePath.length === 0 ||
+        filePath.length >= 400 ||
+        filePath.startsWith('-') ||
+        filePath.startsWith('/') ||
+        filePath.includes('..') ||
+        filePath.includes('\0')
+    ) {
+        return { hit: false, content: null };
+    }
+    try {
+        const sizeOut = gitSyncRunner('git', ['-C', localRepoDir, 'cat-file', '-s', `${cleanSha}:${filePath}`], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 5_000,
+        });
+        const sizeBytes = Number(String(sizeOut || '').trim());
+        if (!Number.isFinite(sizeBytes) || sizeBytes > 1_000_000) {
+            return { hit: true, content: null };
+        }
+        const content = gitSyncRunner('git', ['-C', localRepoDir, 'cat-file', '-p', `${cleanSha}:${filePath}`], {
+            encoding: 'utf8',
+            maxBuffer: 1_050_000,
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 5_000,
+        });
+        return { hit: true, content: typeof content === 'string' ? content : null };
+    } catch {
+        return { hit: false, content: null };
+    }
 }
 
 export function resolveProtectedPatterns(rawEnv = envOr('JEAN_PR_PROTECTED_PATHS', '')) {
@@ -742,6 +879,36 @@ function verificationCache(stateDb, key, inputs, resume) {
     };
 }
 
+function buildCacheFingerprintInputs({
+    fullName,
+    prNum,
+    headSha,
+    pr,
+    diffText,
+    omittedPatchEntries,
+    unlistedFilesCount,
+    baseGovernanceText,
+    isPrivateRepo,
+    protectedPatterns,
+    settings,
+    trace,
+    dryRun,
+    resume,
+}) {
+    const inputs = omittedPatchEntries.length > 0 || unlistedFilesCount > 0
+        ? [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText,
+            omittedPatchEntries, unlistedFilesCount, baseGovernanceText,
+            isPrivateRepo, protectedPatterns, settings, PRIMARY_PROMPT, REFEREE_PROMPT]
+        : [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText, baseGovernanceText,
+            isPrivateRepo, protectedPatterns, settings, PRIMARY_PROMPT, REFEREE_PROMPT];
+    // Dry resumes validate the same checkpoint without emitting telemetry.
+    if (trace?.apply || (dryRun && resume && process.env.JEAN_PR_PHASE3A === '1' &&
+        process.env.JEAN_PR_PHASE3B === '1')) {
+        inputs.push('compact-review-v1');
+    }
+    return inputs;
+}
+
 function resolveProbabilityEnv(name, fallback, min, max) {
     const raw = process.env[name];
     if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
@@ -838,6 +1005,17 @@ async function runReviewChecks({
     } = {
         ...reviewSettings(), ...options,
     };
+    const isExplicitNonFleet = Boolean(
+        options.secondChairUrl &&
+        !/^https?:\/\/(?:192\.168\.1\.225|10\.10\.10\.2|100\.105\.135\.121)(?::18080)?(?:\/|$)/i.test(String(options.secondChairUrl).trim())
+    );
+    const effectiveSecondChairUrl = chatJsonFn === chatJson
+        ? await resolveColabOrSecondChairUrl({
+            fallbackUrl: secondChairUrl,
+            model: primaryModel,
+            explicit: isExplicitNonFleet,
+        })
+        : secondChairUrl;
     const fullDiff = String(diffText || '');
     const findings = runDeterministicDiffGuards(fullDiff, { isPrivateRepo, protectedPatterns });
     if (omittedPatchEntries.length > 0) {
@@ -959,7 +1137,7 @@ async function runReviewChecks({
                 ].join('\n\n');
                 inputChars = input.length;
                 response = await ask(PRIMARY_PROMPT, input, {
-                    provider: 'ollama', model: primaryModel, apiUrl: normalizeCompletionsUrl(secondChairUrl),
+                    provider: 'ollama', model: primaryModel, apiUrl: normalizeCompletionsUrl(effectiveSecondChairUrl),
                     temperature: 0.2,
                 }, index);
             }
@@ -1238,7 +1416,7 @@ async function runReviewChecks({
             getSourceLines: evidenceFor.getSourceLines,
             protectedMatchers: protectedPatterns.map(globToRegExp),
             model: primaryModel,
-            apiUrl: normalizeCompletionsUrl(secondChairUrl),
+            apiUrl: normalizeCompletionsUrl(effectiveSecondChairUrl),
             chatJsonFn,
             secretRe: SECRET_ADDITION_RE,
         });
@@ -1535,6 +1713,8 @@ export async function reviewPullRequest({
     contextEngine,
     projectMap,
     protectedPatterns = resolveProtectedPatterns(),
+    localRepoMap = parseLocalRepoMap(),
+    gitSyncRunner = defaultGitSyncRunner,
     fetchImpl: request = safeFetch,
     chatJsonFn = chatJson,
     systemOneFn = systemOne,
@@ -1557,6 +1737,7 @@ export async function reviewPullRequest({
     }
 
     const { owner, repo, fullName } = parseRepoSlug(repoSlug);
+    const localRepoDir = localRepoMap instanceof Map ? localRepoMap.get(fullName) || null : null;
     const auth = await authProvider.resolveForRepo(fullName);
 
     const prRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/pulls/${prNum}`, {
@@ -1655,21 +1836,43 @@ export async function reviewPullRequest({
         let diffText = '';
         let omittedPatchEntries = [];
         let unlistedFilesCount = 0;
+        let usedLocalGitDiff = false;
         if (diffRes.status === 406) {
             await diffRes.body?.cancel?.().catch?.(() => {});
-            const fallback = await fetchPullRequestFilesDiff({
-                owner,
-                repo,
-                prNum,
-                changedFilesCount: Number(pr.changed_files) || 0,
-                token: auth.token,
-                fetchImpl,
-            });
-            diffText = fallback.diffText;
-            omittedPatchEntries = fallback.omittedPatchEntries;
-            unlistedFilesCount = fallback.unlistedFilesCount;
-            if (!diffText && omittedPatchEntries.length === 0) {
-                throw new Error('GitHub returned an empty pull request file list on HTTP 406 fallback');
+            let localFallback = null;
+            if (localRepoDir) {
+                try {
+                    localFallback = synthesizeLocalGitPullRequestDiff({
+                        localRepoDir,
+                        baseSha: pr.base?.sha,
+                        headSha,
+                        prNum,
+                        gitSyncRunner,
+                    });
+                } catch {
+                    localFallback = null;
+                }
+            }
+            if (localFallback) {
+                diffText = localFallback.diffText;
+                omittedPatchEntries = localFallback.omittedPatchEntries;
+                unlistedFilesCount = localFallback.unlistedFilesCount;
+                usedLocalGitDiff = true;
+            } else {
+                const fallback = await fetchPullRequestFilesDiff({
+                    owner,
+                    repo,
+                    prNum,
+                    changedFilesCount: Number(pr.changed_files) || 0,
+                    token: auth.token,
+                    fetchImpl,
+                });
+                diffText = fallback.diffText;
+                omittedPatchEntries = fallback.omittedPatchEntries;
+                unlistedFilesCount = fallback.unlistedFilesCount;
+                if (!diffText && omittedPatchEntries.length === 0) {
+                    throw new Error('GitHub returned an empty pull request file list on HTTP 406 fallback');
+                }
             }
         } else if (!diffRes.ok) {
             throw new Error(`Failed to fetch diff for ${fullName}#${prNum} (${diffRes.status})`);
@@ -1704,18 +1907,66 @@ export async function reviewPullRequest({
         }
         const governanceText = [baseGovernanceText, ...extraGovernance].filter(Boolean).join('\n\n');
         const trace = dryRun ? null : createPhase3('github');
-        const cacheFingerprintInputs = omittedPatchEntries.length > 0 || unlistedFilesCount > 0
-            ? [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText,
-                omittedPatchEntries, unlistedFilesCount, governanceText,
-                isPrivateRepo, protectedPatterns, settings, PRIMARY_PROMPT, REFEREE_PROMPT]
-            : [fullName, prNum, headSha, pr.base?.sha, pr.base?.ref, pr.title, pr.body, diffText, governanceText,
-                isPrivateRepo, protectedPatterns, settings, PRIMARY_PROMPT, REFEREE_PROMPT];
-        // Dry resumes validate the same checkpoint without emitting telemetry.
-        if (trace?.apply || (dryRun && resume && process.env.JEAN_PR_PHASE3A === '1' &&
-            process.env.JEAN_PR_PHASE3B === '1')) cacheFingerprintInputs.push('compact-review-v1');
+        const checkpointKey = `verification:v1:${fullName}#${prNum}`;
+        let cacheFingerprintInputs = buildCacheFingerprintInputs({
+            fullName,
+            prNum,
+            headSha,
+            pr,
+            diffText,
+            omittedPatchEntries,
+            unlistedFilesCount,
+            baseGovernanceText,
+            isPrivateRepo,
+            protectedPatterns,
+            settings,
+            trace,
+            dryRun,
+            resume,
+        });
+        if (usedLocalGitDiff && resume && stateDb) {
+            const ckptRow = stateDb.queryOne('SELECT etag, payload_json FROM http_etags WHERE cache_key = ?', [checkpointKey]);
+            if (ckptRow) {
+                const localTag = reviewDigest([reviewDigest(cacheFingerprintInputs), ckptRow.payload_json]);
+                if (ckptRow.etag !== localTag) {
+                    try {
+                        const legacyFallback = await fetchPullRequestFilesDiff({
+                            owner,
+                            repo,
+                            prNum,
+                            changedFilesCount: Number(pr.changed_files) || 0,
+                            token: auth.token,
+                            fetchImpl,
+                        });
+                        if (legacyFallback.diffText || legacyFallback.omittedPatchEntries.length > 0) {
+                            diffText = legacyFallback.diffText;
+                            omittedPatchEntries = legacyFallback.omittedPatchEntries;
+                            unlistedFilesCount = legacyFallback.unlistedFilesCount;
+                            cacheFingerprintInputs = buildCacheFingerprintInputs({
+                                fullName,
+                                prNum,
+                                headSha,
+                                pr,
+                                diffText,
+                                omittedPatchEntries,
+                                unlistedFilesCount,
+                                baseGovernanceText,
+                                isPrivateRepo,
+                                protectedPatterns,
+                                settings,
+                                trace,
+                                dryRun,
+                                resume,
+                            });
+                        }
+                    } catch {
+                        // Leave local diff inputs so verificationCache rejects mismatched/corrupt checkpoints normally
+                    }
+                }
+            }
+        }
         const cache = stateDb && (resume || !dryRun) && verificationCache(
-            stateDb, `verification:v1:${fullName}#${prNum}`,
-            cacheFingerprintInputs, resume
+            stateDb, checkpointKey, cacheFingerprintInputs, resume
         );
         if (resume) await pending();
         const before = countReviewProgress(cache?.progress);
@@ -1728,6 +1979,17 @@ export async function reviewPullRequest({
             governanceText,
             isPrivateRepo,
             readSource: async file => {
+                if (localRepoDir) {
+                    const localBlob = readLocalGitBlobAtCommit({
+                        localRepoDir,
+                        sha: headSha,
+                        filePath: file,
+                        gitSyncRunner,
+                    });
+                    if (localBlob.hit) {
+                        return localBlob.content;
+                    }
+                }
                 const encoded = file.split('/').map(encodeURIComponent).join('/');
                 const url = `${GITHUB_API_BASE}/repos/${owner}/${repo}/contents/${encoded}?ref=${encodeURIComponent(headSha)}`;
                 const response = await fetchImpl(url, {
@@ -1956,6 +2218,8 @@ export async function sweepOpenPullRequests({
     contextEngine,
     projectMap,
     protectedPatterns = resolveProtectedPatterns(),
+    localRepoMap = parseLocalRepoMap(),
+    gitSyncRunner = defaultGitSyncRunner,
     fetchImpl = safeFetch,
     chatJsonFn = chatJson,
     systemOneFn = systemOne,
@@ -2031,12 +2295,26 @@ export async function sweepOpenPullRequests({
         for (const prItem of openPrs) {
             if (prItem.draft) continue;
             const headSha = prItem.head?.sha;
+            let autoResume = false;
             if (!force && stateDb && headSha) {
                 const already = stateDb.queryOne(
-                    'SELECT 1 FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?',
+                    'SELECT verdict, summary FROM pr_reviews WHERE repo = ? AND pr_number = ? AND head_sha = ?',
                     [fullName, Number(prItem.number), headSha]
                 );
-                if (already) continue;
+                if (already) {
+                    const canAutoResume =
+                        already.verdict === 'INCOMPLETE' &&
+                        typeof already.summary === 'string' &&
+                        already.summary.includes('Verification budget exhausted') &&
+                        !/timed out|failed or returned invalid evidence/i.test(already.summary) &&
+                        Boolean(
+                            stateDb.queryOne('SELECT 1 FROM http_etags WHERE cache_key = ?', [
+                                `verification:v1:${fullName}#${Number(prItem.number)}`,
+                            ])
+                        );
+                    if (!canAutoResume) continue;
+                    autoResume = true;
+                }
             }
             try {
                 const res = await reviewPullRequest({
@@ -2045,6 +2323,7 @@ export async function sweepOpenPullRequests({
                     stateDb,
                     authProvider,
                     force,
+                    ...(autoResume ? { resume: true, resumeChecks: 18 } : {}),
                     dryRun,
                     memoryEnabled,
                     suggestionsEnabled,
@@ -2053,12 +2332,19 @@ export async function sweepOpenPullRequests({
                     contextEngine,
                     projectMap,
                     protectedPatterns,
+                    localRepoMap,
+                    gitSyncRunner,
                     fetchImpl,
                     chatJsonFn,
                     systemOneFn,
                 });
                 results.push(res);
             } catch (err) {
+                if (autoResume && stateDb && /Missing or stale verification checkpoint/i.test(err?.message || '')) {
+                    stateDb.run('DELETE FROM http_etags WHERE cache_key = ?', [
+                        `verification:v1:${fullName}#${Number(prItem.number)}`,
+                    ]);
+                }
                 results.push(
                     errorEnvelope(
                         'PR_REVIEW_FAILED',

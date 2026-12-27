@@ -5,6 +5,8 @@ description: Closed-loop GPU VRAM, container health, and OpenTelemetry trace sel
 
 # 🐳 Infrastructure Self-Healing & Tuning Workflow (/jean-self-healing-infra)
 
+> Last updated: 2026-11-30
+
 The system-level reliability playbook. Code-named `/jean-self-healing-infra`, this advanced manual enables **Jean SRE** and fleet workers to dynamically poll hardware performance telemetry, analyze GPU VRAM allocations, optimize LLM weight pinnings, execute container bounces, and run OpenTelemetry latency optimizations.
 
 ---
@@ -37,7 +39,7 @@ Monitor host loads, temperatures, and physical memory footprint across active fl
   ssh kruschdev "nvidia-smi --query-gpu=temperature.gpu,utilization.gpu,utilization.memory,memory.total,memory.free --format=csv,noheader"
   ```
   > [!IMPORTANT]
-  > **Thermal Gating**: If any node GPU crosses `85°C`, instantly halt intensive processing, invoke dynamic offloading (see `/jean-thermal-rescale`), and send a warning card to the human loop gate.
+  > **Thermal Gating**: If any node GPU crosses `85°C` (or CPU crosses `95°C`), instantly halt intensive processing, invoke dynamic offloading (see `/thermal-emergency`), and send a warning card to the human loop gate.
 
 ### Phase 2: VRAM Allocation Audits
 Determine which LLM weights and `llama-server` containers are currently active in physical GPU VRAM across all 3 primary nodes, verify `100% GPU` (`0% CPU`) residency, and confirm `kruschdev:11434` has `0` loaded Ollama models:
@@ -63,11 +65,12 @@ If a staging or production container is unresponsive or continuously failing hea
 3. Verify status: `docker ps | grep $CONTAINER_NAME`.
 
 ### Phase 5: OpenTelemetry / HALO Trace Optimizations
-For deep trace analysis, execute the HALO optimization suite to pinpoint latency bottlenecks, database transaction lockups, or thread blockages:
-// turbo
+For deep trace analysis, execute the HALO optimization suite (takes no CLI flags) to pinpoint latency bottlenecks, database transaction lockups, or thread blockages:
 ```bash
-bash /home/krusch/homelab/projects/halo/run_halo.sh --analyze-latency
+bash /home/krusch/homelab/projects/halo/run_halo.sh
 ```
+> [!NOTE]
+> `run_halo.sh` accepts no `--analyze-latency` flag; ensure `HOMELAB_ROOT` resolves dynamically to the active node's repo root and override `OPENAI_BASE_URL` / `HALO_MODEL` to target an active 3-Chair endpoint (e.g. `http://127.0.0.1:11434/v1` with `gemma4:e2b` on `krusch` or `http://192.168.1.225:18080/v1` with `qwen3-coder-30b-moe:latest`) rather than legacy `/home/kruschdev` or `qwen2.5-coder:1.5b` defaults.
 
 ### Phase 6: Nuggets Memory Persistence
 Record successfully applied hardware parameters as permanent operational hints:
@@ -79,8 +82,8 @@ Record successfully applied hardware parameters as permanent operational hints:
 
 | Symptom | Cause | Solution |
 | :--- | :--- | :--- |
-| GPU stats command fails | NVIDIA driver desync or host GPU offline | Restart nvidia drivers: `sudo systemctl restart nvidia-persistenced` or reboot target host node |
-| Container fails to recover after restart | Port binding collision or corrupted volume lockfile | Force-kill container, remove lockfiles from staging volumes, and restart via `docker-compose up -d --force-recreate` |
+| GPU stats command fails | NVIDIA driver desync or host GPU offline | Escalate via `/jean-loop-gate` for explicit human approval before restarting `nvidia-persistenced` (`sudo systemctl restart nvidia-persistenced`) or rebooting (**NEVER run autonomous `sudo` on `kruschserv`**) |
+| Container fails to recover after restart | Port binding collision or corrupted volume lockfile | Force-kill container, remove lockfiles from staging volumes, and restart via `docker compose up -d --force-recreate` |
 | Trace analyzer cannot locate trace logs | OpenTelemetry daemon is not running on the target node | Verify collector status: `docker ps | grep otel-collector` and verify config bindings |
 
 ---
@@ -113,4 +116,3 @@ When executing autonomous infrastructure sweeps across the 3 primary compute nod
   - `audit_agent_self_state({"node": "<node>"})`
   - `detect_memory_anomaly({"node": "<node>"})`
   - `verify_state_integrity({"node": "<node>"})`
-

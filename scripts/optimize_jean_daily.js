@@ -7,7 +7,7 @@
  *   1. 3-Chair All-VRAM Residency & Context Pinning (`gemma4:e2b`, `qwen3-coder-30b-moe`, `inkling-2-mini`, `snowflake-arctic-embed2`)
  *   2. Live Fleet Quantcheck & Behavioral Canary Gate (`/quantcheck`)
  *   3. SQLite `context.db` Deduplication, Embedding-Blob Compaction & Rotated Audit Log Archival
- *   4. Persistent Graph Mind (`GET /state` HydraDB SelfGraph PPR) & Optional Procedural WAL Compaction
+ *   4. Persistent Graph Mind (`GET /state?mode=readiness`) & Optional Procedural WAL Compaction
  *   5. ModularRSI + Self-Improvement Memory (SIM) Contrastive Trajectory Attribution (`arXiv:2609.14857`, `arXiv:2611.18856`)
  *   6. Zero-Cost Local SkillOpt Playbook Calibration via 1st Chair (`$0.00`)
  *   7. Portable SFT Trace Sync & SHA-256-Sealed Daily Optimization Receipt
@@ -16,6 +16,7 @@
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -24,10 +25,25 @@ import { defineCli, withSingleInstanceLock, appendJsonlRecord } from '../../../l
 import { okEnvelope, errorEnvelope } from '../../../lib/http.js';
 import { createPgPool } from '../../../lib/pg.js';
 import {
+    createSecretValueMasker,
+    extractSecretEnv,
+    MaskedExecutionError,
+} from '../../../lib/security.js';
+import {
+    extractLoadSample,
+    formatSandboxLoadAlert,
+    wrapCommandWithLoadProbe,
+} from '../../../lib/grounded-harness.js';
+import {
+    computePairedCriterionRegret,
     createModularRsiHarness,
+    createRejectionLedger,
     createSelfImprovementMemory,
+    summarizeDetourCohort,
+    tagAllFailRolloutGroups,
 } from '../../../lib/modular-rsi.js';
 import { proposeSkillEdits, applySkillPatch } from '../../../lib/skillopt.js';
+import { runDailyPrTrainingExport } from '../src/pr-telemetry.js';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -40,6 +56,7 @@ const DEFAULT_HISTORY_PATH = path.join(WORKSPACE_ROOT, 'data', 'jean_daily_optim
 const DEFAULT_LOCK_PATH = path.join(WORKSPACE_ROOT, 'data', 'jean_daily_optimize.lock');
 const DEFAULT_SIM_PATH = path.join(JEAN_PROJECT_ROOT, 'data', 'jean_sim_memory.json');
 const DEFAULT_RSI_SPECS_PATH = path.join(JEAN_PROJECT_ROOT, 'data', 'jean_rsi_specs.json');
+const DEFAULT_REJECTION_LEDGER_PATH = path.join(JEAN_PROJECT_ROOT, 'data', 'jean_rsi_rejections.jsonl');
 const DEFAULT_SKILL_PATH = path.join(JEAN_PROJECT_ROOT, 'skills', 'jean-mcp-code-audit', 'SKILL.md');
 
 const THERMAL_LIMIT_C = 85;
@@ -75,13 +92,28 @@ export const SAFE_SOURCE_SYNC_EXCLUDES = Object.freeze([
     '*INFLIGHT*.md',
 ]);
 
+function shellQuote(val) {
+    return `'${String(val).replace(/'/g, "'\\''")}'`;
+}
+
+function isLocalHost(host) {
+    return !host || host === 'local' || host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
 /**
  * Build non-destructive `rsync` arguments (never `--delete`) enforcing strict exclusions
  * for databases, credentials, runtime caches, and build artifacts.
  */
 export function buildSafeSourceSyncArgs({ srcDir, destSpec, dryRun = false }) {
-    const cleanRel = String(srcDir || '').replace(/^\/+|\/+$/g, '');
-    if (!cleanRel || cleanRel.includes('..') || /^benchmarks\b/i.test(cleanRel)) {
+    const cleanRel = path.posix.normalize(String(srcDir || '').trim().replace(/^\/+|\/+$/g, ''));
+    if (
+        !cleanRel ||
+        cleanRel === '.' ||
+        cleanRel === '..' ||
+        cleanRel.startsWith('../') ||
+        cleanRel.includes('/../') ||
+        /^benchmarks(?:\/|$)/i.test(cleanRel)
+    ) {
         throw new Error(`Unsafe or excluded source sync relative path: "${srcDir}"`);
     }
     const args = ['-az'];
@@ -97,28 +129,40 @@ async function stageWorkspaceSourceParity({ dryRun, env }) {
     const primaryHost = env.JEAN_PRIMARY_HOST || '';
     const remoteWorkspaceRoot = env.JEAN_REMOTE_WORKSPACE_ROOT || '';
     const rawTargets = String(env.JEAN_SOURCE_SYNC_TARGETS || '').trim();
-    if (!primaryHost || primaryHost === 'local' || !remoteWorkspaceRoot || !rawTargets) {
+    if (isLocalHost(primaryHost) || !remoteWorkspaceRoot || !rawTargets) {
         return { ok: true, skipped: true, syncedTargets: 0, targets: [] };
     }
 
+    const secretEnv = extractSecretEnv(env);
+    const workspaceReal = fs.realpathSync(WORKSPACE_ROOT);
     const targets = rawTargets
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
     const synced = [];
     for (const rel of targets) {
-        const localAbs = path.join(WORKSPACE_ROOT, rel);
-        if (!fs.existsSync(localAbs) || !fs.statSync(localAbs).isDirectory()) continue;
-        if (!dryRun) {
-            await runHostCommand(primaryHost, `mkdir -p ${JSON.stringify(path.join(remoteWorkspaceRoot, rel))}`, 10_000);
-        }
         const rsyncArgs = buildSafeSourceSyncArgs({
             srcDir: rel,
             destSpec: `${primaryHost}:${remoteWorkspaceRoot}`,
             dryRun,
         });
+        const cleanRel = path.posix.normalize(rel.replace(/^\/+|\/+$/g, ''));
+        const localAbs = path.join(WORKSPACE_ROOT, cleanRel);
+        if (!fs.existsSync(localAbs) || !fs.statSync(localAbs).isDirectory()) continue;
+        const localReal = fs.realpathSync(localAbs);
+        if (localReal !== workspaceReal && !localReal.startsWith(`${workspaceReal}${path.sep}`)) {
+            throw new Error(`Source sync target escapes workspace root: "${rel}"`);
+        }
+        if (!dryRun) {
+            await runHostCommand(
+                primaryHost,
+                `mkdir -p -- ${shellQuote(path.posix.join(remoteWorkspaceRoot, cleanRel))}`,
+                10_000,
+                { secretEnv }
+            );
+        }
         await execFileAsync('rsync', rsyncArgs, { timeout: 60_000, maxBuffer: 4 * 1024 * 1024 });
-        synced.push(rel);
+        synced.push(cleanRel);
     }
 
     return {
@@ -173,7 +217,8 @@ export function evaluateChairResidencyPlan(psModels = []) {
     for (const m of Array.isArray(psModels) ? psModels : []) {
         const name = String(m?.name || m?.model || '').trim();
         if (!name) continue;
-        const fullGpu = !m.size || !m.size_vram || m.size_vram >= m.size * 0.99;
+        const hasKnownSize = typeof m.size === 'number' && m.size > 0;
+        const fullGpu = !hasKnownSize || typeof m.size_vram !== 'number' || m.size_vram >= m.size * 0.99;
         if (name === 'gemma4:e2b') {
             if (fullGpu) thirdChairResident = true;
         } else if (name.startsWith('snowflake-arctic-embed2')) {
@@ -280,20 +325,65 @@ export function analyzeJeanSweepLogHealth(rawLogs = '') {
     };
 }
 
-async function runHostCommand(host, shellCmd, timeoutMs = 30_000) {
-    if (!host || host === 'local' || host === '127.0.0.1' || host === 'localhost') {
-        const { stdout, stderr } = await execFileAsync('bash', ['-lc', shellCmd], {
-            timeout: timeoutMs,
-            maxBuffer: 8 * 1024 * 1024,
-        });
-        return { stdout: stdout.trim(), stderr: stderr.trim() };
+export async function runHostCommand(host, shellCmd, timeoutMs = 30_000, opts = {}) {
+    const safeOpts = opts && typeof opts === 'object' ? opts : {};
+    const mask =
+        typeof safeOpts.masker === 'function'
+            ? safeOpts.masker
+            : createSecretValueMasker(
+                  safeOpts.secretEnv && typeof safeOpts.secretEnv === 'object'
+                      ? safeOpts.secretEnv
+                      : extractSecretEnv(process.env)
+              );
+    const probeLoad =
+        safeOpts.probeLoad === true || process.env.JEAN_HOST_LOAD_PROBE === 'true';
+    const effectiveCmd = probeLoad
+        ? wrapCommandWithLoadProbe(shellCmd, safeOpts.loadProbeOptions)
+        : shellCmd;
+    const execRunner = typeof safeOpts.execImpl === 'function' ? safeOpts.execImpl : execFileAsync;
+
+    try {
+        let rawStdout = '';
+        let rawStderr = '';
+        if (isLocalHost(host)) {
+            const out = await execRunner('bash', ['-lc', effectiveCmd], {
+                timeout: timeoutMs,
+                maxBuffer: 8 * 1024 * 1024,
+            });
+            rawStdout = String(out?.stdout ?? '');
+            rawStderr = String(out?.stderr ?? '');
+        } else {
+            const out = await execRunner(
+                'ssh',
+                ['-o', 'ConnectTimeout=6', '-o', 'BatchMode=yes', host, effectiveCmd],
+                { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
+            );
+            rawStdout = String(out?.stdout ?? '');
+            rawStderr = String(out?.stderr ?? '');
+        }
+
+        let cleanStdout = rawStdout;
+        let loadSample = null;
+        let commandMs = null;
+        let loadAlert = null;
+        if (probeLoad) {
+            const extracted = extractLoadSample(rawStdout, safeOpts.loadProbeOptions);
+            cleanStdout = extracted.stdout;
+            loadSample = extracted.sample ?? null;
+            commandMs = extracted.commandMs ?? null;
+            loadAlert = loadSample
+                ? formatSandboxLoadAlert(loadSample, safeOpts.loadAlertOptions)
+                : null;
+        }
+
+        return {
+            stdout: mask(cleanStdout.trim()),
+            stderr: mask(rawStderr.trim()),
+            ...(probeLoad ? { loadSample, commandMs, loadAlert } : {}),
+        };
+    } catch (err) {
+        throw new MaskedExecutionError(err, mask);
     }
-    const { stdout, stderr } = await execFileAsync(
-        'ssh',
-        ['-o', 'ConnectTimeout=6', '-o', 'BatchMode=yes', host, shellCmd],
-        { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
-    );
-    return { stdout: stdout.trim(), stderr: stderr.trim() };
 }
 
 async function fetchJson(url, options = {}, timeoutMs = 20_000, fetchImpl = globalThis.fetch) {
@@ -418,16 +508,29 @@ export async function stageThreeChairResidency({
 
     if (!dryRun) {
         for (const staleModel of plan.evictModels) {
-            await fetchJson(
-                `${thirdChairUrl}/api/generate`,
-                {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ model: staleModel, prompt: '', stream: false, keep_alive: 0 }),
-                },
-                15_000,
-                fetchImpl
-            );
+            try {
+                await fetchJson(
+                    `${thirdChairUrl}/api/generate`,
+                    {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ model: staleModel, prompt: '', stream: false, keep_alive: 0 }),
+                    },
+                    15_000,
+                    fetchImpl
+                );
+            } catch {
+                await fetchJson(
+                    `${thirdChairUrl}/api/embed`,
+                    {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ model: staleModel, input: '', keep_alive: 0 }),
+                    },
+                    15_000,
+                    fetchImpl
+                );
+            }
             actions.push(`evicted:${staleModel}@third-chair`);
         }
 
@@ -444,7 +547,7 @@ export async function stageThreeChairResidency({
                         options: { num_ctx: EMBED_CONTEXT_LENGTH },
                     }),
                 },
-                30_000,
+                90_000,
                 fetchImpl
             );
             actions.push('pinned:snowflake-arctic-embed2:latest(8192)@third-chair');
@@ -483,7 +586,7 @@ export async function stageThreeChairResidency({
                         options: { num_ctx: EMBED_CONTEXT_LENGTH },
                     }),
                 },
-                30_000,
+                90_000,
                 fetchImpl
             );
             actions.push('pinned:snowflake-arctic-embed2:latest(8192)@second-chair');
@@ -625,7 +728,7 @@ async function stageFleetQuantcheck({ env, fetchImpl }) {
  * where binary `embedding_blob` (>= 4096B) already exists, checkpoint/VACUUM `.agent/context.db`,
  * and archive rotated audit logs (>7 days).
  */
-async function stageCompactJeanContextAndLogs({ dryRun, env }) {
+async function stageCompactJeanContextAndLogs({ dryRun, env, fetchImpl }) {
     const primaryHost = env.JEAN_PRIMARY_HOST || 'local';
     const targetJeanDir = env.JEAN_REMOTE_PROJECT_DIR || JEAN_PROJECT_ROOT;
     const targetArchiveDir = env.JEAN_LOG_ARCHIVE_DIR || path.join(targetJeanDir, 'data', 'archives');
@@ -780,15 +883,20 @@ print(json.dumps(report))
     const { stdout } = await runHostCommand(
         primaryHost,
         `python3 -c "import base64; exec(base64.b64decode('${pyB64}').decode('utf-8'))"`,
-        90_000
+        90_000,
+        { secretEnv: extractSecretEnv(env) }
     );
     const parsed = JSON.parse(stdout.split('\n').pop());
 
+    let harnessReady = !parsed.vacuumExecuted;
     if (parsed.vacuumExecuted) {
         for (let i = 0; i < 12; i++) {
             try {
-                const h = await fetchJson(`${jeanHarnessUrl}/health`, {}, 4000);
-                if (h?.ready) break;
+                const h = await fetchJson(`${jeanHarnessUrl}/health`, {}, 4000, fetchImpl);
+                if (h?.ready) {
+                    harnessReady = true;
+                    break;
+                }
             } catch {
                 // Waiting for harness readiness
             }
@@ -797,18 +905,41 @@ print(json.dumps(report))
     }
 
     return {
-        ok: true,
+        ok: harnessReady,
         ...parsed,
         reclaimedMb: Number((parsed.sizeBeforeMb - parsed.sizeAfterMb).toFixed(2)),
     };
 }
 
 /**
- * Stage 4: Verify HydraDB Persistent Mind (`GET /state`) and run optional procedural WAL compaction hook.
+ * Stage 4: Verify HydraDB Persistent Mind (`GET /state?mode=readiness`) and run optional procedural WAL compaction hook.
  */
 async function stagePersistentMindHygiene({ dryRun, env, fetchImpl }) {
     const jeanHarnessUrl = env.JEAN_AGENT_URL || 'http://127.0.0.1:3005';
-    const stateRes = await fetchJson(`${jeanHarnessUrl}/state`, {}, 15_000, fetchImpl);
+    let stateRes;
+    try {
+        stateRes = await fetchJson(`${jeanHarnessUrl}/state?mode=readiness`, {}, 15_000, fetchImpl);
+    } catch (error) {
+        // Keep an unavailable graph distinct from a successful readiness check.
+        // Skip the maintenance hook, but preserve the other stages and the receipt.
+        return {
+            ok: false,
+            selfGraphConnected: false,
+            reason: error?.name === 'TimeoutError' ? 'Graph status timed out after 15s' : 'Graph status request failed',
+            proceduralStoreCompaction: null,
+        };
+    }
+    const readiness = stateRes?.data?.readiness;
+    if (stateRes?.ok !== true || stateRes.data?.selfGraphConnected !== true ||
+        readiness?.reachable !== true || readiness?.ready !== true) {
+        return {
+            ok: false,
+            selfGraphConnected: stateRes?.data?.selfGraphConnected === true,
+            reason: readiness?.reachable === true && readiness.ready === false
+                ? 'Graph namespace empty' : 'Graph unavailable',
+            proceduralStoreCompaction: null,
+        };
+    }
     const compactScript = env.JEAN_LOCAL_PROCEDURAL_COMPACT_SCRIPT
         ? path.resolve(env.JEAN_LOCAL_PROCEDURAL_COMPACT_SCRIPT)
         : '';
@@ -824,12 +955,11 @@ async function stagePersistentMindHygiene({ dryRun, env, fetchImpl }) {
         proceduralCompaction = JSON.parse(stdout);
     }
 
-    const readiness = stateRes?.data?.readiness || {};
     return {
-        ok: Boolean(stateRes?.ok && stateRes?.data?.selfGraphConnected && readiness.reachable !== false),
-        selfGraphConnected: Boolean(stateRes?.data?.selfGraphConnected),
-        hydraCounts: readiness.counts || {},
-        schemaLintCount: Array.isArray(readiness.lint) ? readiness.lint.length : 0,
+        ok: true,
+        selfGraphConnected: true,
+        hydraCounts: readiness.counts ?? null,
+        schemaLintCount: Array.isArray(readiness.lint) ? readiness.lint.length : null,
         latestTransition: stateRes?.data?.latestState
             ? {
                   targetProject: stateRes.data.latestState.targetProject,
@@ -843,22 +973,69 @@ async function stagePersistentMindHygiene({ dryRun, env, fetchImpl }) {
 }
 
 /**
- * Stage 5: Run ModularRSI + Self-Improvement Memory (SIM) contrastive trajectory attribution
- * across recent failed/blocked trajectories (`arXiv:2609.14857` & `arXiv:2611.18856`).
+ * Stage 5: Run ModularRSI + Self-Improvement Memory (SIM) + GUARD Regret/Soft-HURT gating
+ * across recent failed/blocked trajectories (`arXiv:2609.14857`, `arXiv:2611.18856`, `arXiv:2611.23476`).
  */
 export function runJeanModularRsiPass({
     trajectories = [],
     initialSimState = {},
     initialRsiSpecs = {},
     round = 1,
+    prevCriterionVerdicts = null,
+    currCriterionVerdicts = null,
+    rejectedCandidateVerdicts = null,
+    incumbentTaskScores = null,
+    candidateTaskScoresByModule = null,
+    candidateScoreEvaluator = null,
+    initialRejectionLedger = null,
+    softHurtOptions = {},
+    pruneIdleLessonRounds = 0,
 } = {}) {
     const sim = createSelfImprovementMemory(initialSimState);
+    const rejectionLedger = initialRejectionLedger && typeof initialRejectionLedger.recordRejection === 'function'
+        ? initialRejectionLedger
+        : createRejectionLedger(initialRejectionLedger || {});
     const harness = createModularRsiHarness(initialRsiSpecs, {
         sim,
+        rejectionLedger,
         domain: 'sre-autonomous-sweep',
         benchmark: 'jean-24x7-sweep',
         policyModel: 'inkling-2-mini:ud-iq4_xs-dspark',
     });
+
+    const normalizedDetourInputs = trajectories.map((traj, idx) => {
+        const safeTraj = traj && typeof traj === 'object' ? traj : {};
+        return {
+            ...safeTraj,
+            taskId: String(safeTraj.taskId || `traj_${idx}`),
+            passed:
+                typeof safeTraj.passed === 'boolean'
+                    ? safeTraj.passed
+                    : safeTraj.success === true,
+            actualSteps:
+                safeTraj.actualSteps
+                ?? safeTraj.actionCount
+                ?? (Array.isArray(safeTraj.steps) ? safeTraj.steps.length : 1),
+            criteriaPassed:
+                safeTraj.criteriaPassed ?? (safeTraj.success === true ? 1 : 0),
+            criteriaTotal: safeTraj.criteriaTotal ?? 1,
+        };
+    });
+    const detourCohort = summarizeDetourCohort(normalizedDetourInputs);
+    const allFailRolloutGroups = tagAllFailRolloutGroups(normalizedDetourInputs);
+
+    const derivedCurrVerdicts = currCriterionVerdicts || trajectories.reduce((acc, traj, idx) => {
+        if (!traj || typeof traj !== 'object') return acc;
+        const key = String(traj.taskId || `traj_${idx}`);
+        acc[key] = Boolean(traj.success);
+        return acc;
+    }, Object.create(null));
+
+    const regretAnalysis = computePairedCriterionRegret(
+        prevCriterionVerdicts,
+        derivedCurrVerdicts,
+        rejectedCandidateVerdicts ? { rejectedCandidateVerdicts } : {}
+    );
 
     const failed = trajectories.filter((t) => t && t.success === false);
     const passedIds = trajectories.filter((t) => t && t.success === true).map((t) => String(t.taskId));
@@ -880,10 +1057,42 @@ export function runJeanModularRsiPass({
     }
 
     const appliedPatches = [];
+    const rejectedPatches = [];
     let sampleIdx = 0;
     for (const [moduleName, group] of byModule.entries()) {
         sampleIdx += 1;
-        const patchResult = harness.applyRsiPatch(
+
+        let gateInput = null;
+        if (typeof candidateScoreEvaluator === 'function') {
+            const evaluated = candidateScoreEvaluator({
+                moduleName,
+                suggestedPatch: group.attr.suggestedPatch,
+                deficiencyType: group.attr.deficiencyType,
+                trajectories,
+                currentSpecs: harness.getAllSpecs(),
+            });
+            if (evaluated && evaluated.incumbentScores && evaluated.candidateScores) {
+                gateInput = {
+                    incumbentScores: evaluated.incumbentScores,
+                    candidateScores: evaluated.candidateScores,
+                    gateOptions: { ...softHurtOptions, ...(evaluated.gateOptions || {}) },
+                    iffCondition: evaluated.iffCondition || null,
+                };
+            }
+        } else if (
+            incumbentTaskScores &&
+            candidateTaskScoresByModule &&
+            Object.hasOwn(candidateTaskScoresByModule, moduleName) &&
+            candidateTaskScoresByModule[moduleName]
+        ) {
+            gateInput = {
+                incumbentScores: incumbentTaskScores,
+                candidateScores: candidateTaskScoresByModule[moduleName],
+                gateOptions: softHurtOptions,
+            };
+        }
+
+        const evalOutcome = harness.evaluateAndApplyRsiPatch(
             moduleName,
             group.attr.suggestedPatch,
             group.attr.rationale,
@@ -896,25 +1105,63 @@ export function runJeanModularRsiPass({
                 passed: passedIds.length,
                 total: Math.max(1, trajectories.length),
                 files: ['projects/jean-sre/src/harness.js', 'projects/jean-sre/src/jean_sre_sweep.js'],
-            }
+            },
+            gateInput
         );
-        appliedPatches.push({
-            moduleName,
-            toVersion: patchResult.version,
-            deficiencyType: group.attr.deficiencyType,
-            affectedTasks: group.taskIds.length,
-            problemId: patchResult.simEntry?.problemId || null,
-        });
+
+        if (evalOutcome.applied && evalOutcome.patchResult) {
+            appliedPatches.push({
+                moduleName,
+                toVersion: evalOutcome.patchResult.version,
+                deficiencyType: group.attr.deficiencyType,
+                affectedTasks: group.taskIds.length,
+                problemId: evalOutcome.patchResult.simEntry?.problemId || null,
+                gateDecision: evalOutcome.decision,
+                gateReason: evalOutcome.reason,
+                meanGain: evalOutcome.gateResult ? evalOutcome.gateResult.meanGain : null,
+                hurtPenalty: evalOutcome.gateResult ? evalOutcome.gateResult.hurtPenalty : null,
+            });
+        } else {
+            rejectedPatches.push({
+                moduleName,
+                deficiencyType: group.attr.deficiencyType,
+                affectedTasks: group.taskIds.length,
+                decision: evalOutcome.decision,
+                reason: evalOutcome.reason,
+                needsIffRepair: Boolean(evalOutcome.gateResult?.needsIffRepair),
+                meanGain: evalOutcome.gateResult ? evalOutcome.gateResult.meanGain : null,
+                hurtPenalty: evalOutcome.gateResult ? evalOutcome.gateResult.hurtPenalty : null,
+                hurtIds: evalOutcome.gateResult?.hurtIds || [],
+                helpedIds: evalOutcome.gateResult?.helpedIds || [],
+                fingerprint: evalOutcome.rejectionEntry?.fingerprint || null,
+            });
+        }
     }
+
+    const lessonPruning =
+        Number.isInteger(pruneIdleLessonRounds) && pruneIdleLessonRounds > 0
+            ? sim.pruneUnusedLessons({
+                  currentRound: round,
+                  maxIdleRounds: pruneIdleLessonRounds,
+              })
+            : null;
 
     return {
         totalTrajectories: trajectories.length,
         failedTrajectories: failed.length,
         attributions,
         appliedPatches,
+        rejectedPatches,
+        regretAnalysis,
+        detourCohort,
+        allFailRolloutGroups,
+        lessonPruning,
         updatedSpecs: harness.getAllSpecs(),
         updatedSim: sim.toJSON(),
         simSummary: sim.getSummary(),
+        updatedRejectionLedger: rejectionLedger.toJSON(),
+        updatedRejectionLedgerJsonl: rejectionLedger.toJsonl(),
+        rejectionLedgerSummary: rejectionLedger.getSummary(),
     };
 }
 
@@ -956,8 +1203,11 @@ export async function runDailyJeanOptimization(options = {}) {
         ? await options.mockStages.residency()
         : await stageThreeChairResidency({ dryRun, env, fetchImpl });
 
+    const isOverheated = Array.isArray(stages.residency?.overheated) && stages.residency.overheated.length > 0;
     if (skipQuantcheck) {
         stages.quantcheck = { ok: true, skipped: true, summary: 'Skipped via --skip-quantcheck' };
+    } else if (isOverheated) {
+        stages.quantcheck = { ok: false, skipped: true, summary: 'Skipped due to GPU thermal guard (>=85C)' };
     } else {
         stages.quantcheck = options.mockStages?.quantcheck
             ? await options.mockStages.quantcheck()
@@ -966,7 +1216,7 @@ export async function runDailyJeanOptimization(options = {}) {
 
     stages.contextCompaction = options.mockStages?.contextCompaction
         ? await options.mockStages.contextCompaction()
-        : await stageCompactJeanContextAndLogs({ dryRun, env });
+        : await stageCompactJeanContextAndLogs({ dryRun, env, fetchImpl });
 
     stages.persistentMind = options.mockStages?.persistentMind
         ? await options.mockStages.persistentMind()
@@ -1037,12 +1287,20 @@ export async function runDailyJeanOptimization(options = {}) {
 
     const simPath = options.simPath || DEFAULT_SIM_PATH;
     const rsiSpecsPath = options.rsiSpecsPath || DEFAULT_RSI_SPECS_PATH;
+    const rejectionLedgerPath = options.rejectionLedgerPath
+        || (options.simPath
+            ? path.join(path.dirname(simPath), 'jean_rsi_rejections.jsonl')
+            : DEFAULT_REJECTION_LEDGER_PATH);
     const existingSim = fs.existsSync(simPath)
         ? JSON.parse(fs.readFileSync(simPath, 'utf8'))
         : {};
     const existingSpecs = fs.existsSync(rsiSpecsPath)
         ? JSON.parse(fs.readFileSync(rsiSpecsPath, 'utf8'))
         : {};
+    const existingLedger = createRejectionLedger();
+    if (fs.existsSync(rejectionLedgerPath)) {
+        existingLedger.loadJsonl(fs.readFileSync(rejectionLedgerPath, 'utf8'));
+    }
     const nextRound =
         (existingSim?.problems?.reduce(
             (mx, p) => Math.max(mx, ...(p.attempts || []).map((a) => a.round || 0)),
@@ -1054,13 +1312,22 @@ export async function runDailyJeanOptimization(options = {}) {
         trajectories: combinedTrajectories,
         initialSimState: existingSim,
         initialRsiSpecs: existingSpecs,
+        initialRejectionLedger: existingLedger,
         round: nextRound,
+        candidateScoreEvaluator: options.candidateScoreEvaluator || null,
+        incumbentTaskScores: options.incumbentTaskScores || null,
+        candidateTaskScoresByModule: options.candidateTaskScoresByModule || null,
+        softHurtOptions: options.softHurtOptions || {},
     });
 
     if (!dryRun) {
         fs.mkdirSync(path.dirname(simPath), { recursive: true });
         fs.writeFileSync(simPath, `${JSON.stringify(rsiOutcome.updatedSim, null, 2)}\n`, 'utf8');
         fs.writeFileSync(rsiSpecsPath, `${JSON.stringify(rsiOutcome.updatedSpecs, null, 2)}\n`, 'utf8');
+        if (rsiOutcome.rejectionLedgerSummary.activeCount > 0 || fs.existsSync(rejectionLedgerPath)) {
+            fs.mkdirSync(path.dirname(rejectionLedgerPath), { recursive: true });
+            fs.writeFileSync(rejectionLedgerPath, rsiOutcome.updatedRejectionLedgerJsonl, 'utf8');
+        }
     }
 
     stages.modularRsi = {
@@ -1072,13 +1339,17 @@ export async function runDailyJeanOptimization(options = {}) {
         totalTrajectories: rsiOutcome.totalTrajectories,
         failedTrajectories: rsiOutcome.failedTrajectories,
         appliedPatches: rsiOutcome.appliedPatches,
+        rejectedPatches: rsiOutcome.rejectedPatches,
+        regretSummary: rsiOutcome.regretAnalysis.summary,
+        rejectionLedgerSummary: rsiOutcome.rejectionLedgerSummary,
         simSummary: rsiOutcome.simSummary,
     };
 
     const skillPath = options.skillPath || DEFAULT_SKILL_PATH;
     const actionableFailures = combinedTrajectories.filter((t) => !t.success && t.feedback);
-    if (enableSkillOpt && actionableFailures.length >= 2 && fs.existsSync(skillPath)) {
+    if (enableSkillOpt && !isOverheated && actionableFailures.length >= 2 && fs.existsSync(skillPath)) {
         const backupSkill = fs.readFileSync(skillPath, 'utf8');
+        let patchedOnDisk = false;
         try {
             const firstChairUrl = env.LLAMA_FIRST_CHAIR_URL || 'http://127.0.0.1:18080';
             const edits = await proposeSkillEdits(
@@ -1097,6 +1368,7 @@ export async function runDailyJeanOptimization(options = {}) {
             );
             let applied = false;
             if (!dryRun && edits.length > 0) {
+                patchedOnDisk = true;
                 const updated = await applySkillPatch(skillPath, edits);
                 if (!validateSkillMarkdownIntegrity(updated)) {
                     fs.writeFileSync(skillPath, backupSkill, 'utf8');
@@ -1111,7 +1383,9 @@ export async function runDailyJeanOptimization(options = {}) {
                 applied,
             };
         } catch (err) {
-            fs.writeFileSync(skillPath, backupSkill, 'utf8');
+            if (!dryRun && patchedOnDisk) {
+                fs.writeFileSync(skillPath, backupSkill, 'utf8');
+            }
             stages.playbookCalibration = {
                 ok: true,
                 skippedReason: `Local SkillOpt skipped safely: ${err.message.slice(0, 120)}`,
@@ -1125,16 +1399,34 @@ export async function runDailyJeanOptimization(options = {}) {
             evaluatedFailures: actionableFailures.length,
             proposedEdits: 0,
             applied: false,
-            note: 'Zero recurring trajectory failures >= 2; playbook already calibrated.',
+            note: isOverheated
+                ? 'Skipped SkillOpt due to GPU thermal guard (>=85C).'
+                : 'Zero recurring trajectory failures >= 2; playbook already calibrated.',
         };
     }
 
-    if (!dryRun && !options.skipRemoteSync && primaryHost && primaryHost !== 'local') {
+    const isSameHostAlias =
+        typeof primaryHost === 'string' && primaryHost.trim().toLowerCase() === os.hostname().toLowerCase();
+    if (
+        !dryRun &&
+        !options.skipRemoteSync &&
+        !isLocalHost(primaryHost) &&
+        (!isSameHostAlias || path.resolve(remoteJeanDir) !== JEAN_PROJECT_ROOT)
+    ) {
         try {
-            await runHostCommand(primaryHost, `mkdir -p ${JSON.stringify(path.join(remoteJeanDir, 'data'))}`, 8000);
+            await runHostCommand(
+                primaryHost,
+                `mkdir -p -- ${shellQuote(path.posix.join(remoteJeanDir, 'data'))}`,
+                8000,
+                { secretEnv: extractSecretEnv(env) }
+            );
+            const scpFiles = [simPath, rsiSpecsPath];
+            if (fs.existsSync(rejectionLedgerPath)) {
+                scpFiles.push(rejectionLedgerPath);
+            }
             await execFileAsync(
                 'scp',
-                ['-q', simPath, rsiSpecsPath, `${primaryHost}:${path.join(remoteJeanDir, 'data')}/`],
+                ['-q', ...scpFiles, `${primaryHost}:${path.join(remoteJeanDir, 'data')}/`],
                 { timeout: 15_000 }
             );
             if (stages.playbookCalibration?.applied) {
@@ -1153,10 +1445,22 @@ export async function runDailyJeanOptimization(options = {}) {
         }
     }
 
+    if (options.mockStages?.prTrainingExport) {
+        stages.prTrainingExport = await options.mockStages.prTrainingExport();
+    } else if (options.mockStages && dryRun) {
+        stages.prTrainingExport = { ok: true, skipped: true, dryRun: true, reason: 'Skipped during mocked dry-run' };
+    } else {
+        stages.prTrainingExport = runDailyPrTrainingExport({
+            dbPath: options.prDbPath || env.JEAN_PR_DB_PATH || path.join(JEAN_PROJECT_ROOT, 'data', 'pr-reviewer.sqlite'),
+            outDir: options.prDistillationDir || path.join(JEAN_PROJECT_ROOT, 'data', 'distillation'),
+            dryRun,
+        });
+    }
+
     const durationSec = Number(((Date.now() - startedAtMs) / 1000).toFixed(2));
     const allStagesOk = Object.values(stages).every((s) => s && s.ok !== false);
 
-    const summaryText = `Jean SRE daily optimization ${allStagesOk ? 'PASSED' : 'DEGRADED'} in ${durationSec}s: sourceSync=${stages.sourceSync?.syncedTargets ?? 0} targets, 3-Chair residency verified, quantcheck=${stages.quantcheck.totalLiveProbed ?? 'skipped'} live models, context.db reclaimed ${stages.contextCompaction.reclaimedMb ?? 0}MB (now ${stages.contextCompaction.sizeAfterMb ?? 0}MB), SIM problems=${stages.modularRsi.simSummary.problemCount}.`;
+    const summaryText = `Jean SRE daily optimization ${allStagesOk ? 'PASSED' : 'DEGRADED'} in ${durationSec}s: sourceSync=${stages.sourceSync?.syncedTargets ?? 0} targets, residency=${stages.residency.ok ? 'ok' : 'degraded'}, graph=${stages.persistentMind.reason || (stages.persistentMind.ok ? 'ready' : 'degraded')}, quantcheck=${stages.quantcheck.totalLiveProbed ?? 'skipped'} live models, context.db reclaimed ${stages.contextCompaction.reclaimedMb ?? 0}MB (now ${stages.contextCompaction.sizeAfterMb ?? 0}MB), SIM problems=${stages.modularRsi.simSummary.problemCount}.`;
 
     if (!dryRun && pgHandle) {
         try {

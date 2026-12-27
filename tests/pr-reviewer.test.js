@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,6 +12,7 @@ import {
     escapeHtml,
     sliceUtf16Safe,
     parseRepoSlug,
+    parseLocalRepoMap,
     parseReviewerCliArgs,
     mintGitHubAppJwt,
     openReviewStateDb,
@@ -25,7 +27,7 @@ import {
     parseNextLinkHeader,
     resolveSystemOneThresholds,
 } from '../src/pr-reviewer.js';
-import { parseProjectMap, getPrDossier, upsertLessonRow } from '../src/pr-memory.js';
+import { parseProjectMap, getPrDossier, upsertLessonRow, formatRepoLessonsForPrompt } from '../src/pr-memory.js';
 import { recordSymwalPrGuardrail } from '../src/pr-symwal.js';
 
 function jsonResponse(status, body, extraHeaders = {}) {
@@ -2186,4 +2188,460 @@ test('System-1 default 0.85/0.75 cutoffs downgrade 0.78/0.79 to ADVISORY while >
     assert.equal(blocked.telemetryRows.length, 1);
     assert.equal(blocked.telemetryRows[0].kind, 'primary_confirmed');
     assert.equal(blocked.telemetryRows[0].outcome, 'pending');
+});
+
+test('parseLocalRepoMap and HTTP 406 local-git diff + blob fallback synthesize full untruncated diffs and fall back on git errors', async () => {
+    const parsedMap = parseLocalRepoMap('Acme/Platform=/tmp/repo-a, Foo/Bar=/tmp/repo-b');
+    assert.equal(parsedMap.get('Acme/Platform'), path.resolve('/tmp/repo-a'));
+    assert.equal(parsedMap.get('Foo/Bar'), path.resolve('/tmp/repo-b'));
+    assert.throws(() => parseLocalRepoMap('Acme/Platform=relative/path'), /must be absolute/);
+    assert.throws(() => parseLocalRepoMap('bad-entry-without-equals'), /Invalid JEAN_PR_LOCAL_REPOS/);
+
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-pr-local-git-'));
+    const stateDb = openReviewStateDb(':memory:');
+    try {
+        const git = (args) => execFileSync('git', ['-C', repoDir, ...args], { encoding: 'utf8' }).trim();
+        git(['init']);
+        git(['config', 'user.name', 'Test User']);
+        git(['config', 'user.email', 'test@example.com']);
+        fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(repoDir, 'src', 'app.js'), 'export function run(v) {\n  return v;\n}\n');
+        git(['add', '.']);
+        git(['commit', '-m', 'base commit']);
+        const baseSha = git(['rev-parse', 'HEAD']);
+
+        fs.writeFileSync(path.join(repoDir, 'src', 'app.js'), 'export function run(v) {\n  return v.trim();\n}\n');
+        git(['add', '.']);
+        git(['commit', '-m', 'head commit']);
+        const headSha = git(['rev-parse', 'HEAD']);
+
+        const contentsRequests = [];
+        const localRepoMap = new Map([['Acme/Platform', repoDir]]);
+        const prPayload = {
+            number: 88,
+            state: 'open',
+            title: 'Large 406 local git fallback',
+            body: 'Verify full diff',
+            html_url: 'https://github.com/Acme/Platform/pull/88',
+            user: { login: 'dev-user' },
+            base: { ref: 'main', sha: baseSha, repo: { full_name: 'Acme/Platform', private: true } },
+            head: { ref: 'feat/local-diff', sha: headSha, repo: { full_name: 'Acme/Platform' } },
+            changed_files: 1,
+        };
+
+        const fetchImpl = async (url, init = {}) => {
+            if (url.includes('/contents/')) {
+                contentsRequests.push(url);
+                return jsonResponse(404, '');
+            }
+            if (init.method === 'POST' && url.endsWith('/pulls/88/reviews')) {
+                return jsonResponse(200, { id: 8801, html_url: 'https://github.com/Acme/Platform/pull/88#review' });
+            }
+            if (init.method === 'POST' && url.includes('/statuses/')) {
+                return jsonResponse(201, {});
+            }
+            if (url.endsWith('/pulls/88')) {
+                if ((init.headers?.Accept || '').includes('diff')) {
+                    return jsonResponse(406, { message: 'Sorry, the diff exceeded the maximum number of lines (20000).' });
+                }
+                return jsonResponse(200, prPayload);
+            }
+            if (url.endsWith('/pulls/88/files?per_page=100')) {
+                return jsonResponse(200, [{ filename: 'src/app.js', status: 'modified', patch: '@@ -1,3 +1,3 @@\n export function run(v) {\n-  return v;\n+  return v.trim();\n }' }]);
+            }
+            return jsonResponse(404, {});
+        };
+
+        const res = await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 88,
+            stateDb,
+            localRepoMap,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl,
+            chatJsonFn: async () => ({
+                summary: 'Reviewed full local diff.',
+                findings: [{
+                    severity: 'WARNING',
+                    file: 'src/app.js',
+                    line: 2,
+                    rule: 'NULL-DEREF',
+                    trigger: 'run(undefined)',
+                    description: 'Calling v.trim() throws when v is undefined.',
+                }],
+            }),
+            systemOneFn: async () => ({
+                answers: {
+                    verdict: { choice: 'dismissed', probabilities: { confirmed: 0.05, dismissed: 0.91, uncertain: 0.04 } },
+                    has_concrete_failure: { noul: 0.1 },
+                    guards_prevent_failure: { noul: 0.85 },
+                    severity: { choice: 'NIT' },
+                },
+            }),
+        });
+
+        assert.equal(res.data.verdict, 'APPROVED');
+        assert.equal(res.data.coverage.omittedPatches, 0);
+        assert.equal(res.data.coverage.omitted, 0);
+        assert.ok(contentsRequests.every((u) => !u.includes('/contents/src/app.js')));
+
+        // When gitSyncRunner fails, HTTP 406 cleanly falls back to GitHub /pulls/88/files
+        const fallbackRes = await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 88,
+            stateDb,
+            force: true,
+            localRepoMap,
+            gitSyncRunner: () => {
+                throw new Error('git unavailable');
+            },
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl,
+            chatJsonFn: async () => ({ summary: 'Reviewed /files fallback.', findings: [] }),
+        });
+        assert.equal(fallbackRes.data.verdict, 'APPROVED');
+    } finally {
+        stateDb.close();
+        fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+});
+
+test('reviewPullRequest --resume stays compatible with legacy /files 406 checkpoints even after localRepoMap is enabled', async () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-pr-legacy-resume-'));
+    const stateDb = openReviewStateDb(':memory:');
+    try {
+        const git = (args) => execFileSync('git', ['-C', repoDir, ...args], { encoding: 'utf8' }).trim();
+        git(['init']);
+        git(['config', 'user.name', 'Test User']);
+        git(['config', 'user.email', 'test@example.com']);
+        fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(repoDir, 'src', 'legacy.js'), 'export function f(x) {\n  return 0;\n}\n');
+        git(['add', '.']);
+        git(['commit', '-m', 'base']);
+        const baseSha = git(['rev-parse', 'HEAD']);
+
+        const bodyLines = Array.from({ length: 8 }, (_, i) => `export const v${i} = x => x.k${i} + ${i};`);
+        const fullHead = bodyLines.join('\n') + '\n';
+        fs.writeFileSync(path.join(repoDir, 'src', 'legacy.js'), fullHead);
+        git(['add', '.']);
+        git(['commit', '-m', 'head']);
+        const headSha = git(['rev-parse', 'HEAD']);
+
+        const legacyPatch = `@@ -1,3 +1,${bodyLines.length} @@\n-export function f(x) {\n-  return 0;\n-}\n` + bodyLines.map((l) => `+${l}`).join('\n');
+        const prPayload = {
+            number: 89,
+            state: 'open',
+            title: 'Legacy 406 checkpoint',
+            body: '',
+            html_url: 'https://github.com/Acme/Platform/pull/89',
+            user: { login: 'dev-user' },
+            base: { ref: 'main', sha: baseSha, repo: { full_name: 'Acme/Platform', private: true } },
+            head: { ref: 'feat/legacy-406', sha: headSha, repo: { full_name: 'Acme/Platform' } },
+            changed_files: 2,
+        };
+
+        const fetchImpl = async (url, init = {}) => {
+            if (url.includes('/contents/src/legacy.js')) return new Response(fullHead, { status: 200 });
+            if (url.includes('/contents/')) return jsonResponse(404, '');
+            if (init.method === 'POST' && url.endsWith('/pulls/89/reviews')) {
+                return jsonResponse(200, { id: 8901, html_url: 'https://github.com/Acme/Platform/pull/89#review' });
+            }
+            if (init.method === 'POST' && url.includes('/statuses/')) return jsonResponse(201, {});
+            if (url.endsWith('/pulls/89')) {
+                if ((init.headers?.Accept || '').includes('diff')) return jsonResponse(406, 'too large');
+                return jsonResponse(200, prPayload);
+            }
+            if (url.endsWith('/pulls/89/files?per_page=100')) {
+                return jsonResponse(200, [
+                    { filename: 'src/legacy.js', status: 'modified', patch: legacyPatch },
+                    { filename: 'src/huge.bin', status: 'modified' },
+                ]);
+            }
+            return jsonResponse(404, {});
+        };
+
+        let primaryCalls = 0;
+        const findings = bodyLines.map((lineText, idx) => ({
+            severity: 'WARNING',
+            file: 'src/legacy.js',
+            line: idx + 1,
+            rule: `R${idx}`,
+            trigger: `f${idx}(null)`,
+            description: `Dereferences null at ${lineText}`,
+        }));
+
+        const firstRun = await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 89,
+            stateDb,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl,
+            chatJsonFn: async () => {
+                primaryCalls += 1;
+                return { summary: 'Checked legacy', findings };
+            },
+            systemOneFn: async () => ({
+                answers: {
+                    verdict: { choice: 'dismissed', probabilities: { confirmed: 0.04, dismissed: 0.92, uncertain: 0.04 } },
+                    has_concrete_failure: { noul: 0.05 },
+                    guards_prevent_failure: { noul: 0.9 },
+                    severity: { choice: 'NIT' },
+                },
+            }),
+        });
+        assert.equal(firstRun.data.verdict, 'INCOMPLETE');
+        assert.equal(firstRun.data.coverage.omittedPatches, 1);
+
+        const resumedRun = await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 89,
+            resume: true,
+            resumeChecks: 12,
+            stateDb,
+            localRepoMap: new Map([['Acme/Platform', repoDir]]),
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl,
+            chatJsonFn: async () => assert.fail('must reuse completed primary window on resume'),
+            systemOneFn: async () => ({
+                answers: {
+                    verdict: { choice: 'dismissed', probabilities: { confirmed: 0.04, dismissed: 0.92, uncertain: 0.04 } },
+                    has_concrete_failure: { noul: 0.05 },
+                    guards_prevent_failure: { noul: 0.9 },
+                    severity: { choice: 'NIT' },
+                },
+            }),
+        });
+        assert.equal(primaryCalls, 1);
+        assert.equal(resumedRun.data.verdict, 'COMMENT');
+        assert.equal(resumedRun.data.coverage.reusedWindows, 1);
+        assert.equal(resumedRun.data.coverage.reusedChecks, 6);
+    } finally {
+        stateDb.close();
+        fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+});
+
+test('sweepOpenPullRequests auto-resumes budget-exhausted INCOMPLETE checkpoints cleanly without looping on timeout failures', async () => {
+    const stateDb = openReviewStateDb(':memory:');
+    try {
+        const makeSrcLines = Array.from({ length: 8 }, (_, i) => `export const f${i} = x => x.p${i};`);
+        const srcCode = makeSrcLines.join('\n') + '\n';
+        const diff90 = [
+            'diff --git a/src/auto.js b/src/auto.js',
+            'new file mode 100644',
+            '--- /dev/null',
+            '+++ b/src/auto.js',
+            `@@ -0,0 +1,${makeSrcLines.length} @@`,
+            ...makeSrcLines.map((l) => `+${l}`),
+            '',
+        ].join('\n');
+
+        const pr90 = {
+            number: 90,
+            draft: false,
+            state: 'open',
+            title: 'Auto resume budget',
+            body: '',
+            html_url: 'https://github.com/Acme/Platform/pull/90',
+            user: { login: 'dev-user' },
+            base: { ref: 'main', sha: '1111111111111111111111111111111111111111', repo: { full_name: 'Acme/Platform', private: true } },
+            head: { ref: 'feat/auto-resume', sha: '2222222222222222222222222222222222222222', repo: { full_name: 'Acme/Platform' } },
+            changed_files: 1,
+        };
+        const pr91 = {
+            number: 91,
+            draft: false,
+            state: 'open',
+            title: 'Timed out incomplete',
+            body: '',
+            html_url: 'https://github.com/Acme/Platform/pull/91',
+            user: { login: 'dev-user' },
+            base: { ref: 'main', sha: '1111111111111111111111111111111111111111', repo: { full_name: 'Acme/Platform', private: true } },
+            head: { ref: 'feat/timeout-no-auto', sha: '3333333333333333333333333333333333333333', repo: { full_name: 'Acme/Platform' } },
+            changed_files: 1,
+        };
+
+        stateDb.run(
+            'INSERT INTO pr_reviews (repo, pr_number, head_sha, verdict, status_state, findings_count, review_id, auth_mode, model_chain, summary, reviewed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+            ['Acme/Platform', 91, pr91.head.sha, 'INCOMPLETE', 'error', 1, 910, 'github-app', 'qwen', 'Referee timed out. Retry with --force.', Date.now()]
+        );
+
+        const fetchImpl = async (url, init = {}) => {
+            if (url.includes('/pulls?state=open&per_page=100')) return jsonResponse(200, [pr90, pr91]);
+            if (url.endsWith('/pulls/90')) {
+                if ((init.headers?.Accept || '').includes('diff')) return new Response(diff90, { status: 200 });
+                return jsonResponse(200, pr90);
+            }
+            if (url.includes('/contents/src/auto.js')) return new Response(srcCode, { status: 200 });
+            if (init.method === 'POST' && url.endsWith('/pulls/90/reviews')) {
+                return jsonResponse(200, { id: 9001, html_url: 'https://github.com/Acme/Platform/pull/90#review' });
+            }
+            if (init.method === 'POST' && url.includes('/statuses/')) return jsonResponse(201, {});
+            return jsonResponse(404, {});
+        };
+
+        const findings = makeSrcLines.map((l, idx) => ({
+            severity: 'WARNING',
+            file: 'src/auto.js',
+            line: idx + 1,
+            rule: `R${idx}`,
+            trigger: `f${idx}(null)`,
+            description: `Unsafe access on ${l}`,
+        }));
+
+        let primaryCalls = 0;
+        const sweep1 = await sweepOpenPullRequests({
+            repos: ['Acme/Platform'],
+            stateDb,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl,
+            chatJsonFn: async () => {
+                primaryCalls += 1;
+                return { summary: 'Checked auto.js', findings };
+            },
+            systemOneFn: async () => ({
+                answers: {
+                    verdict: { choice: 'dismissed', probabilities: { confirmed: 0.03, dismissed: 0.93, uncertain: 0.04 } },
+                    has_concrete_failure: { noul: 0.05 },
+                    guards_prevent_failure: { noul: 0.9 },
+                    severity: { choice: 'NIT' },
+                },
+            }),
+        });
+        assert.equal(sweep1.data.actionsCount, 1);
+        assert.equal(sweep1.data.results[0].data.verdict, 'INCOMPLETE');
+
+        const sweep2 = await sweepOpenPullRequests({
+            repos: ['Acme/Platform'],
+            stateDb,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl,
+            chatJsonFn: async () => assert.fail('must reuse window during auto-resume'),
+            systemOneFn: async () => ({
+                answers: {
+                    verdict: { choice: 'dismissed', probabilities: { confirmed: 0.03, dismissed: 0.93, uncertain: 0.04 } },
+                    has_concrete_failure: { noul: 0.05 },
+                    guards_prevent_failure: { noul: 0.9 },
+                    severity: { choice: 'NIT' },
+                },
+            }),
+        });
+        assert.equal(primaryCalls, 1);
+        assert.equal(sweep2.data.actionsCount, 1);
+        assert.equal(sweep2.data.results[0].data.verdict, 'APPROVED');
+        assert.equal(sweep2.data.results[0].data.coverage.reusedChecks, 6);
+
+        const sweep3 = await sweepOpenPullRequests({
+            repos: ['Acme/Platform'],
+            stateDb,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl,
+            chatJsonFn: async () => assert.fail('no pending review after auto-resume completed'),
+        });
+        assert.equal(sweep3.data.actionsCount, 0);
+    } finally {
+        stateDb.close();
+    }
+});
+
+test('reviewPullRequest --resume stays valid with memoryEnabled=true and telemetryEnabled=true when pass1 mutates pr_lessons', async () => {
+    const stateDb = openReviewStateDb(':memory:');
+    try {
+        const makeSrcLines = Array.from({ length: 8 }, (_, i) => `export const g${i} = x => x.m${i};`);
+        const srcCode = makeSrcLines.join('\n') + '\n';
+        const diff92 = [
+            'diff --git a/src/memresume.js b/src/memresume.js',
+            'new file mode 100644',
+            '--- /dev/null',
+            '+++ b/src/memresume.js',
+            `@@ -0,0 +1,${makeSrcLines.length} @@`,
+            ...makeSrcLines.map((l) => `+${l}`),
+            '',
+        ].join('\n');
+
+        const pr92 = {
+            number: 92,
+            state: 'open',
+            title: 'Memory-enabled resume checkpoint stability',
+            body: '',
+            html_url: 'https://github.com/Acme/Platform/pull/92',
+            user: { login: 'dev-user' },
+            base: { ref: 'main', sha: '1111111111111111111111111111111111111111', repo: { full_name: 'Acme/Platform', private: true } },
+            head: { ref: 'feat/mem-resume', sha: '4444444444444444444444444444444444444444', repo: { full_name: 'Acme/Platform' } },
+            changed_files: 1,
+        };
+
+        const fetchImpl = async (url, init = {}) => {
+            if (url.endsWith('/pulls/92')) {
+                if ((init.headers?.Accept || '').includes('diff')) return new Response(diff92, { status: 200 });
+                return jsonResponse(200, pr92);
+            }
+            if (url.includes('/contents/src/memresume.js')) return new Response(srcCode, { status: 200 });
+            if (init.method === 'POST' && url.endsWith('/pulls/92/reviews')) {
+                return jsonResponse(200, { id: 9201, html_url: 'https://github.com/Acme/Platform/pull/92#review' });
+            }
+            if (init.method === 'POST' && url.includes('/statuses/')) return jsonResponse(201, {});
+            return jsonResponse(404, {});
+        };
+
+        const findings = makeSrcLines.map((l, idx) => ({
+            severity: 'WARNING',
+            file: 'src/memresume.js',
+            line: idx + 1,
+            rule: `MEM_RULE_${idx}`,
+            trigger: `g${idx}(null)`,
+            description: `Dereferences null at ${l}`,
+        }));
+
+        const beforeLessonsLen = formatRepoLessonsForPrompt(stateDb, 'Acme/Platform').length;
+        const pass1 = await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 92,
+            stateDb,
+            memoryEnabled: true,
+            telemetryEnabled: true,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl,
+            chatJsonFn: async () => ({ summary: 'Checked memresume.js', findings }),
+            systemOneFn: async () => ({
+                answers: {
+                    verdict: { choice: 'dismissed', probabilities: { confirmed: 0.04, dismissed: 0.92, uncertain: 0.04 } },
+                    has_concrete_failure: { noul: 0.05 },
+                    guards_prevent_failure: { noul: 0.9 },
+                    severity: { choice: 'NIT' },
+                },
+            }),
+        });
+        assert.equal(pass1.data.verdict, 'INCOMPLETE');
+        assert.equal(pass1.data.coverage.pendingWork, true);
+        const afterLessonsLen = formatRepoLessonsForPrompt(stateDb, 'Acme/Platform').length;
+        assert.notEqual(afterLessonsLen, beforeLessonsLen);
+
+        const pass2 = await reviewPullRequest({
+            repoSlug: 'Acme/Platform',
+            prNumber: 92,
+            resume: true,
+            resumeChecks: 12,
+            stateDb,
+            memoryEnabled: true,
+            telemetryEnabled: true,
+            authProvider: { resolveForRepo: async () => ({ token: 'test', mode: 'github-app' }) },
+            fetchImpl,
+            chatJsonFn: async () => assert.fail('must reuse window even after pass1 updated pr_lessons'),
+            systemOneFn: async () => ({
+                answers: {
+                    verdict: { choice: 'dismissed', probabilities: { confirmed: 0.04, dismissed: 0.92, uncertain: 0.04 } },
+                    has_concrete_failure: { noul: 0.05 },
+                    guards_prevent_failure: { noul: 0.9 },
+                    severity: { choice: 'NIT' },
+                },
+            }),
+        });
+        assert.equal(pass2.data.verdict, 'APPROVED');
+        assert.equal(pass2.data.coverage.pendingWork, false);
+        assert.equal(pass2.data.coverage.reusedWindows, 1);
+        assert.equal(pass2.data.coverage.reusedChecks, 6);
+    } finally {
+        stateDb.close();
+    }
 });

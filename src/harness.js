@@ -1,7 +1,7 @@
 import { createPhase3 } from './phase3.js';
 import { createInferenceTimer, inferenceReviewParkMs, withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
 import { getHistory, saveHistory, pool } from './db.js';
-import { getMcpTools, callMcpTool, getConnectedServers, initMcpClients } from './mcp-client.js';
+import { getMcpTools, callMcpTool, getConnectedServers, getMcpHealth, reconnectMissingMcpServers, initMcpClients } from './mcp-client.js';
 import { chat, resolveModelConfig } from '@krusch/toolkit/llm';
 import express from 'express';
 import crypto from 'crypto';
@@ -20,8 +20,8 @@ const HOMELAB_ROOT = envOr('HOMELAB_PATH', null, join(os.homedir(), 'homelab'));
 
 export const DEFAULT_HARNESS_CONFIG = {
     models: {
-        persona: { provider: 'three-chair', model: 'inkling-2-mini:ud-iq4_xs-dspark' },
-        executor: { provider: 'three-chair', model: 'inkling-2-mini:ud-iq4_xs-dspark' },
+        persona: { provider: 'three-chair', model: 'qwen4-35b-a3b:arete-wave82' },
+        executor: { provider: 'three-chair', model: 'qwen4-35b-a3b:arete-wave82' },
     },
 };
 
@@ -55,7 +55,7 @@ const config = await loadSafeHarnessConfig(projectRoot);
 const PERSONA_CONFIG = resolveModelConfig('persona', config);
 const EXECUTOR_CONFIG = resolveModelConfig('executor', config);
 
-const PERSONA_MODEL = envOr('PERSONA_MODEL', PERSONA_CONFIG.model, 'inkling-2-mini:ud-iq4_xs-dspark');
+const PERSONA_MODEL = envOr('PERSONA_MODEL', PERSONA_CONFIG.model, 'qwen4-35b-a3b:arete-wave82');
 const PERSONA_PROVIDER = envOr('PERSONA_PROVIDER', PERSONA_CONFIG.provider, 'three-chair');
 const PERSONA_OLLAMA_URL = envOr(
     'PERSONA_OLLAMA_URL',
@@ -63,7 +63,7 @@ const PERSONA_OLLAMA_URL = envOr(
     'http://127.0.0.1:18080'
 );
 
-const EXECUTOR_MODEL = envOr('EXECUTOR_MODEL', EXECUTOR_CONFIG.model, 'inkling-2-mini:ud-iq4_xs-dspark');
+const EXECUTOR_MODEL = envOr('EXECUTOR_MODEL', EXECUTOR_CONFIG.model, 'qwen4-35b-a3b:arete-wave82');
 const EXECUTOR_PROVIDER = envOr('EXECUTOR_PROVIDER', EXECUTOR_CONFIG.provider, 'three-chair');
 const EXECUTOR_OLLAMA_URL = envOr(
     'EXECUTOR_OLLAMA_URL',
@@ -245,12 +245,20 @@ const supportsNativeTools = (modelName) => {
     return true;
 };
 
+function toWellFormedText(val) {
+    if (typeof val !== 'string' || val.length === 0) return val;
+    if (typeof val.isWellFormed === 'function' && val.isWellFormed()) return val;
+    return typeof val.toWellFormed === 'function'
+        ? val.toWellFormed()
+        : val.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+}
+
 function sanitizeMessagesForOllama(messages) {
     return messages.map(msg => {
         if (msg.role === 'tool') {
             return {
                 role: 'user',
-                content: `[MCP Tool Result]:\n${msg.content}`
+                content: toWellFormedText(`[MCP Tool Result]:\n${msg.content}`)
             };
         }
         if (msg.role === 'assistant') {
@@ -260,10 +268,14 @@ function sanitizeMessagesForOllama(messages) {
             }
             if (newMsg.content === undefined || newMsg.content === null || newMsg.content.trim() === '') {
                 newMsg.content = '[Executed system diagnostics tools]';
+            } else if (typeof newMsg.content === 'string') {
+                newMsg.content = toWellFormedText(newMsg.content);
             }
             return newMsg;
         }
-        return msg;
+        return typeof msg.content === 'string'
+            ? { ...msg, content: toWellFormedText(msg.content) }
+            : msg;
     });
 }
 
@@ -298,12 +310,13 @@ RULES (NON-NEGOTIABLE):
 5. Do NOT output <think> tags, filler prose, or bare Referee JSON envelopes unless explicitly asked for JSON.`;
 
 function prunePromptForContext(text, maxChars = 32000) {
-    if (!text || text.length <= maxChars) return text;
+    if (!text) return text;
+    if (text.length <= maxChars) return toWellFormedText(text);
     console.warn(`[Persona] Pruning input message from ${text.length} chars to ${maxChars} chars to stay within 16K context budget`);
     const headChars = Math.floor(maxChars * 0.50);
     const tailChars = Math.floor(maxChars * 0.46);
     const out = `${text.slice(0, headChars)}\n\n... [TRUNCATED ${text.length - (headChars + tailChars)} CHARS FOR 16K CONTEXT BUDGET] ...\n\n${text.slice(-tailChars)}`;
-    return typeof out.toWellFormed === 'function' ? out.toWellFormed() : out;
+    return toWellFormedText(out);
 }
 
 const SYNONYMS = {
@@ -1152,8 +1165,15 @@ if (isMainModule) {
         // Direct MCP tool calling — bypasses the LLM for deterministic tool execution.
         // Used by jean_sre_sweep.js to programmatically load context (Ralph loop pattern).
         app.post('/tool', requireJeanAuth, async (req, res) => {
+            const reqAbort = new AbortController();
+            const onResClose = () => {
+                if (!res.writableEnded) {
+                    reqAbort.abort(new Error('Client closed /tool request'));
+                }
+            };
+            res.on('close', onResClose);
             try {
-                const { name, args, modelId } = req.body;
+                const { name, args, modelId, timeoutMs } = req.body;
                 if (!name) {
                     return res.status(400).json({ error: 'name is required' });
                 }
@@ -1162,11 +1182,21 @@ if (isMainModule) {
                     console.warn(`[Compliance Gate] 🛑 /tool call ${name} blocked: ${complianceResult.reason}`);
                     return res.status(403).json({ error: `[COMPLIANCE VIOLATION]: ${complianceResult.reason}` });
                 }
-                const result = await callMcpTool(name, args || {}, { modelId: modelId || PERSONA_MODEL });
-                res.json({ result });
+                const result = await callMcpTool(name, args || {}, {
+                    modelId: modelId || PERSONA_MODEL,
+                    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+                    signal: reqAbort.signal,
+                });
+                if (!res.writableEnded) {
+                    res.json({ result });
+                }
             } catch (error) {
                 console.error('Tool call error:', error.message);
-                res.status(500).json({ error: error.message });
+                if (!res.writableEnded) {
+                    res.status(500).json({ error: error.message });
+                }
+            } finally {
+                res.off('close', onResClose);
             }
         });
 
@@ -1230,6 +1260,10 @@ if (isMainModule) {
 
         app.get('/health', async (req, res) => {
             const servers = getConnectedServers();
+            const mcpHealth = getMcpHealth();
+            if (mcpHealth.missing.length > 0) {
+                reconnectMissingMcpServers().catch(() => {});
+            }
             const wantsRefresh = req.query?.refresh === '1' || req.query?.refresh === 'true';
             let forceRefresh = false;
             if (wantsRefresh) {
@@ -1260,10 +1294,14 @@ if (isMainModule) {
                     }
                 } catch {}
             }
-            res.json({ 
-                status: 'ok', 
+            const isDegraded = mcpHealth.expected.length > 0 && mcpHealth.degraded;
+            res.status(isDegraded ? 503 : 200).json({ 
+                status: isDegraded ? 'degraded' : 'ok', 
                 mcp_servers: servers,
-                ready: servers.length > 0,
+                missing_mcp_servers: mcpHealth.missing,
+                missing_required_mcp_servers: mcpHealth.missingRequired,
+                degraded: isDegraded,
+                ready: servers.length > 0 && !isDegraded,
                 persona_model: personaTarget.model,
                 executor_model: EXECUTOR_MODEL,
                 colab_piggyback: {

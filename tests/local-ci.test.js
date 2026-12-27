@@ -1,0 +1,345 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+
+import {
+    LOCAL_CI_STATUS_CONTEXT,
+    assertSafeRemoteDataPath,
+    assertValidCommitSha,
+    assertValidSshHost,
+    listRecentLocalCiRuns,
+    openLocalCiStateDb,
+    parseCiStepMarkers,
+    runCleanRoomCiForCommit,
+    sweepRepoLocalCi,
+} from '../src/local-ci.js';
+
+function makeTempDir(t, prefix = 'jean-local-ci-test-') {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    return dir;
+}
+
+test('assertSafeRemoteDataPath enforces /mnt/data*, /mnt/data2*, and /dev/shm/* OS drive protection', () => {
+    assert.equal(
+        assertSafeRemoteDataPath('/mnt/data/Antigravity_Workspace/roughin-local-ci/'),
+        '/mnt/data/Antigravity_Workspace/roughin-local-ci'
+    );
+    assert.equal(assertSafeRemoteDataPath('/mnt/data2/ci'), '/mnt/data2/ci');
+    assert.equal(assertSafeRemoteDataPath('/dev/shm/roughin-local-ci/'), '/dev/shm/roughin-local-ci');
+
+    for (const bad of [
+        '',
+        '/',
+        '/mnt/data',
+        '/mnt/data2/',
+        '/dev/shm',
+        '/dev/shm/',
+        '/dev/sda1/ci',
+        '/tmp/ci',
+        '/home/agent/ci',
+        '/mnt/nvme/ci',
+        '/mnt/data/../etc/passwd',
+        '/dev/shm/../tmp/ci',
+        '/mnt/data/ci && rm -rf /',
+        '/mnt/data/ci with spaces',
+    ]) {
+        assert.throws(() => assertSafeRemoteDataPath(bad), /Unsafe|OS Drive Protection/);
+    }
+});
+
+test('assertValidCommitSha and assertValidSshHost block malformed inputs and flag injection', () => {
+    const goodSha = '621C37A1F83FEAC8D80FE52A87F11420C5DF16CC';
+    assert.equal(assertValidCommitSha(goodSha), goodSha.toLowerCase());
+    assert.equal(assertValidSshHost('kruschdev'), 'kruschdev');
+
+    for (const badSha of ['', '621c37a', 'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz', '621c37a1f83feac8d80fe52a87f11420c5df16cc;id']) {
+        assert.throws(() => assertValidCommitSha(badSha), /Invalid commit SHA/);
+    }
+    for (const badHost of ['', '-oProxyCommand=id', 'user@kruschdev', 'kruschdev;id']) {
+        assert.throws(() => assertValidSshHost(badHost), /Invalid SSH host/);
+    }
+});
+
+test('parseCiStepMarkers tallies passed, skipped, total, and failed step', () => {
+    const okOut = [
+        '::JEAN_CI_STEP_START::install',
+        '::JEAN_CI_STEP_OK::install::1200',
+        '::JEAN_CI_STEP_START::build-packages',
+        '::JEAN_CI_STEP_OK::build-packages::3400',
+        '::JEAN_CI_STEP_SKIP::roughin-network',
+    ].join('\n');
+    const parsedOk = parseCiStepMarkers(okOut);
+    assert.equal(parsedOk.stepsPassed, 2);
+    assert.equal(parsedOk.stepsSkipped, 1);
+    assert.equal(parsedOk.stepsTotal, 3);
+    assert.equal(parsedOk.failedStep, null);
+    assert.equal(parsedOk.stepTimings['build-packages'].durationMs, 3400);
+
+    const failOut = [
+        '::JEAN_CI_STEP_START::install',
+        '::JEAN_CI_STEP_OK::install::500',
+        '::JEAN_CI_STEP_START::folio',
+        '::JEAN_CI_STEP_FAIL::folio::1::900',
+    ].join('\n');
+    const parsedFail = parseCiStepMarkers(failOut);
+    assert.equal(parsedFail.stepsPassed, 1);
+    assert.equal(parsedFail.stepsTotal, 2);
+    assert.equal(parsedFail.failedStep, 'folio');
+    assert.equal(parsedFail.stepTimings.folio.exitCode, 1);
+});
+
+test('runCleanRoomCiForCommit handles pending -> success, cache hit, failure, and unexpected error', async (t) => {
+    const tmpDir = makeTempDir(t);
+    const stateDb = openLocalCiStateDb(path.join(tmpDir, 'local-ci.sqlite'));
+    t.after(() => stateDb.close());
+
+    const authProvider = {
+        async resolveForRepo() {
+            return { token: 'test-token', mode: 'token', actorLogin: 'kruschdev' };
+        },
+    };
+
+    const postedStatuses = [];
+    const mockFetch = async (url, init = {}) => {
+        const body = init.body ? JSON.parse(init.body) : null;
+        postedStatuses.push({ url, state: body?.state, context: body?.context, description: body?.description });
+        return new Response(JSON.stringify({ id: postedStatuses.length }), { status: 201 });
+    };
+
+    const shaSuccess = '1111111111111111111111111111111111111111';
+    let execCalls = 0;
+    const okRes = await runCleanRoomCiForCommit({
+        repoSlug: 'Rough-In/Platform',
+        sha: shaSuccess,
+        refName: 'main',
+        stateDb,
+        authProvider,
+        logDir: path.join(tmpDir, 'logs'),
+        fetchImpl: mockFetch,
+        syncRunner: () => '',
+        execRunner: async () => {
+            execCalls += 1;
+            return {
+                exitCode: 0,
+                timedOut: false,
+                output: '::JEAN_CI_STEP_START::install\n::JEAN_CI_STEP_OK::install::100\n::JEAN_CI_STEP_START::folio\n::JEAN_CI_STEP_OK::folio::250\n',
+            };
+        },
+    });
+
+    assert.equal(okRes.ok, true);
+    assert.equal(execCalls, 1);
+    assert.equal(postedStatuses.length, 2);
+    assert.equal(postedStatuses[0].context, LOCAL_CI_STATUS_CONTEXT);
+    assert.equal(postedStatuses[0].state, 'pending');
+    assert.equal(postedStatuses[1].state, 'success');
+    assert.match(postedStatuses[1].description, /Passed 2\/2 CI gates/);
+
+    const cachedRes = await runCleanRoomCiForCommit({
+        repoSlug: 'Rough-In/Platform',
+        sha: shaSuccess,
+        stateDb,
+        authProvider,
+        logDir: path.join(tmpDir, 'logs'),
+        fetchImpl: mockFetch,
+        syncRunner: () => '',
+        execRunner: async () => {
+            execCalls += 1;
+            return { exitCode: 0, timedOut: false, output: '' };
+        },
+    });
+    assert.equal(cachedRes.skipped, true);
+    assert.equal(execCalls, 1);
+
+    postedStatuses.length = 0;
+    const shaFail = '2222222222222222222222222222222222222222';
+    const failRes = await runCleanRoomCiForCommit({
+        repoSlug: 'Rough-In/Platform',
+        sha: shaFail,
+        prNumber: 57,
+        stateDb,
+        authProvider,
+        logDir: path.join(tmpDir, 'logs'),
+        fetchImpl: mockFetch,
+        syncRunner: () => '',
+        execRunner: async () => ({
+            exitCode: 1,
+            timedOut: false,
+            output: '::JEAN_CI_STEP_START::install\n::JEAN_CI_STEP_OK::install::50\n::JEAN_CI_STEP_START::walls\n::JEAN_CI_STEP_FAIL::walls::1::90\n',
+        }),
+    });
+    assert.equal(failRes.ok, false);
+    assert.equal(postedStatuses[0].state, 'pending');
+    assert.equal(postedStatuses[1].state, 'failure');
+    assert.match(postedStatuses[1].description, /Failed at gate "walls"/);
+
+    postedStatuses.length = 0;
+    const shaErr = '3333333333333333333333333333333333333333';
+    await assert.rejects(
+        () =>
+            runCleanRoomCiForCommit({
+                repoSlug: 'Rough-In/Platform',
+                sha: shaErr,
+                stateDb,
+                authProvider,
+                logDir: path.join(tmpDir, 'logs'),
+                fetchImpl: mockFetch,
+                syncRunner: () => '',
+                execRunner: async () => {
+                    throw new Error('ssh connection reset');
+                },
+            }),
+        /ssh connection reset/
+    );
+    assert.equal(postedStatuses[0].state, 'pending');
+    assert.equal(postedStatuses[1].state, 'error');
+    assert.match(postedStatuses[1].description, /Local CI runner error/);
+
+    postedStatuses.length = 0;
+    const shaReboot = '4444444444444444444444444444444444444444';
+    let pushAttempts = 0;
+    let bootstrapCalls = 0;
+    const rebootRes = await runCleanRoomCiForCommit({
+        repoSlug: 'Rough-In/Platform',
+        sha: shaReboot,
+        remoteRoot: '/dev/shm/roughin-local-ci',
+        stateDb,
+        authProvider,
+        logDir: path.join(tmpDir, 'logs'),
+        fetchImpl: mockFetch,
+        bootstrapWorker: async ({ remoteRoot }) => {
+            bootstrapCalls += 1;
+            assert.equal(remoteRoot, '/dev/shm/roughin-local-ci');
+            return { ok: true };
+        },
+        syncRunner: (cmd, args) => {
+            if (cmd === 'git' && args.includes('push')) {
+                pushAttempts += 1;
+                if (pushAttempts === 1) {
+                    throw new Error('fatal: /dev/shm/roughin-local-ci/repo.git does not appear to be a git repository');
+                }
+            }
+            if (cmd === 'ssh' && args.includes('test')) {
+                throw new Error('missing tmpfs worker');
+            }
+            return '';
+        },
+        execRunner: async () => ({
+            exitCode: 0,
+            timedOut: false,
+            output: '::JEAN_CI_STEP_START::install\n::JEAN_CI_STEP_OK::install::80\n',
+        }),
+    });
+    assert.equal(rebootRes.ok, true);
+    assert.equal(bootstrapCalls, 1);
+    assert.equal(pushAttempts, 2);
+});
+
+test('sweepRepoLocalCi uses ETag 304 cache and prioritizes main HEAD within maxPerSweep', async (t) => {
+    const tmpDir = makeTempDir(t);
+    const stateDb = openLocalCiStateDb(path.join(tmpDir, 'local-ci.sqlite'));
+    t.after(() => stateDb.close());
+
+    const mainSha = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    const prSha1 = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+    const prSha2 = 'cccccccccccccccccccccccccccccccccccccccc';
+
+    const authProvider = {
+        async resolveForRepo() {
+            return { token: 'test-token', mode: 'token', actorLogin: 'kruschdev' };
+        },
+    };
+
+    let pollPass = 0;
+    const etagsSeen = [];
+    const mockFetch = async (url, init = {}) => {
+        const ifNoneMatch = init.headers?.['If-None-Match'] || null;
+        if (ifNoneMatch) etagsSeen.push(ifNoneMatch);
+
+        if (pollPass >= 2 && ifNoneMatch) {
+            return new Response(null, { status: 304 });
+        }
+        if (url.includes('/branches/main')) {
+            return new Response(JSON.stringify({ commit: { sha: mainSha } }), {
+                status: 200,
+                headers: { etag: '"etag-main-1"' },
+            });
+        }
+        return new Response(
+            JSON.stringify([
+                { number: 99, draft: true, head: { sha: 'dddddddddddddddddddddddddddddddddddddddd', ref: 'draft' } },
+                { number: 58, draft: false, head: { sha: prSha1, ref: 'feat/pr58' } },
+                { number: 57, draft: false, head: { sha: prSha2, ref: 'feat/pr57' } },
+            ]),
+            { status: 200, headers: { etag: '"etag-pulls-1"' } }
+        );
+    };
+
+    const executed = [];
+    const fakeRunCommit = async ({ sha, prNumber, refName }) => {
+        executed.push({ sha, prNumber, refName });
+        stateDb.run(
+            `
+                INSERT INTO ci_runs (
+                    repo, head_sha, profile, pr_number, ref_name, status_state,
+                    steps_passed, steps_total, failed_step, duration_ms, log_path, summary, completed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `,
+            ['Rough-In/Platform', sha, 'full', prNumber, refName, 'success', 21, 21, null, 1000, '', 'ok', Date.now()]
+        );
+        return { ok: true, sha };
+    };
+
+    pollPass = 1;
+    const sweep1 = await sweepRepoLocalCi({
+        repoSlug: 'Rough-In/Platform',
+        maxPerSweep: 1,
+        stateDb,
+        authProvider,
+        fetchImpl: mockFetch,
+        runCommit: fakeRunCommit,
+    });
+    assert.equal(sweep1.data.candidatesCount, 3);
+    assert.equal(sweep1.data.pendingCount, 3);
+    assert.equal(sweep1.data.actionsCount, 1);
+    assert.deepEqual(executed[0], { sha: mainSha, prNumber: null, refName: 'main' });
+
+    pollPass = 2;
+    const sweep2 = await sweepRepoLocalCi({
+        repoSlug: 'Rough-In/Platform',
+        maxPerSweep: 1,
+        stateDb,
+        authProvider,
+        fetchImpl: mockFetch,
+        runCommit: fakeRunCommit,
+    });
+    assert.ok(etagsSeen.includes('"etag-main-1"'));
+    assert.ok(etagsSeen.includes('"etag-pulls-1"'));
+    assert.equal(sweep2.data.pendingCount, 2);
+    assert.equal(sweep2.data.actionsCount, 1);
+    assert.deepEqual(executed[1], { sha: prSha1, prNumber: 58, refName: 'feat/pr58' });
+});
+
+test('listRecentLocalCiRuns returns rows ordered by completed_at DESC', (t) => {
+    const tmpDir = makeTempDir(t);
+    const stateDb = openLocalCiStateDb(path.join(tmpDir, 'local-ci.sqlite'));
+    t.after(() => stateDb.close());
+
+    const insertSql = `
+        INSERT INTO ci_runs (
+            repo, head_sha, profile, pr_number, ref_name, status_state,
+            steps_passed, steps_total, failed_step, duration_ms, log_path, summary, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `;
+    stateDb.run(insertSql, ['Rough-In/Platform', '1111111111111111111111111111111111111111', 'full', null, 'main', 'success', 21, 21, null, 800000, '/tmp/1.log', 'older', 1000]);
+    stateDb.run(insertSql, ['Rough-In/Platform', '2222222222222222222222222222222222222222', 'full', 58, 'feat/new', 'failure', 5, 21, 'zero-leaks', 12000, '/tmp/2.log', 'newer', 2000]);
+
+    const rows = listRecentLocalCiRuns(stateDb, 10);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].head_sha, '2222222222222222222222222222222222222222');
+    assert.equal(rows[0].status_state, 'failure');
+    assert.equal(rows[1].head_sha, '1111111111111111111111111111111111111111');
+});

@@ -111,6 +111,39 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
         assert.strictEqual(rangedRead.kind, 'read_file');
         assert.strictEqual(rangedRead.startLine, 120);
         assert.strictEqual(rangedRead.endLine, 260);
+
+        const arrayRead = parseExecutableAction(
+            '**Action**: `read_file` `["src/lib/emailClient.js:1-80"]` **Reason**: Audit client.',
+            '/home/krusch/homelab/projects/krusch-dev-site'
+        );
+        assert.strictEqual(arrayRead.kind, 'read_file');
+        assert.strictEqual(arrayRead.filePath, '/home/krusch/homelab/projects/krusch-dev-site/src/lib/emailClient.js');
+        assert.strictEqual(arrayRead.startLine, 1);
+        assert.strictEqual(arrayRead.endLine, 80);
+
+        const pairArrayRead = parseExecutableAction(
+            '**Action**: `read_file` `["krusch-dev-site", "src/lib/config.js:10-40"]`',
+            '/home/krusch/homelab/projects/krusch-dev-site'
+        );
+        assert.strictEqual(pairArrayRead.kind, 'read_file');
+        assert.strictEqual(pairArrayRead.filePath, '/home/krusch/homelab/projects/krusch-dev-site/src/lib/config.js');
+        assert.strictEqual(pairArrayRead.startLine, 10);
+        assert.strictEqual(pairArrayRead.endLine, 40);
+
+        const arraySym = parseExecutableAction(
+            '**Action**: `search_symbols` `["krusch-dev-site", "export"]`',
+            '/home/krusch/homelab/projects/krusch-dev-site'
+        );
+        assert.strictEqual(arraySym.kind, 'search_symbols');
+        assert.strictEqual(arraySym.query, 'export');
+        assert.strictEqual(arraySym.command, 'search_symbols export');
+
+        const arrayDep = parseExecutableAction(
+            '**Action**: `dependency_graph` `["krusch-dev-site", "sendEmail"]`',
+            '/home/krusch/homelab/projects/krusch-dev-site'
+        );
+        assert.strictEqual(arrayDep.kind, 'dependency_graph');
+        assert.strictEqual(arrayDep.target, 'sendEmail');
     });
 
     test('buildPendingIssueCodeEvidence prioritizes explicit file:line citations, refutes non-existent cross-project files, and routeWorkflow pins non-infra cycles to CODE_AUDIT', () => {
@@ -343,6 +376,238 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
         );
         assert.strictEqual(parsed?.kind, 'run_shell_command');
         assert.ok(String(parsed?.command || '').includes('grep -rn "read_file" src/harness.js'));
+    });
+
+    test('McpClientManager.callTool forwards bounded timeoutMs and combined AbortSignal to client.callTool', async () => {
+        const { McpClientManager, resolveToolCallTimeoutMs } = await import('../src/mcp-client.js');
+
+        assert.strictEqual(resolveToolCallTimeoutMs(undefined), 60_000);
+        assert.strictEqual(resolveToolCallTimeoutMs(-5), 60_000);
+        assert.strictEqual(resolveToolCallTimeoutMs(250), 1_000);
+        assert.strictEqual(resolveToolCallTimeoutMs(15_000), 15_000);
+        assert.strictEqual(resolveToolCallTimeoutMs(999_999), 120_000);
+
+        const manager = new McpClientManager();
+        const captured = [];
+        manager.clients.symwal = {
+            tools: [{ name: 'symwal_bundle', inputSchema: { properties: { model_id: { type: 'string' } } } }],
+            client: {
+                async callTool(params, resultSchema, options) {
+                    captured.push({ params, resultSchema, options });
+                    return { content: [{ type: 'text', text: '{"ok":true}' }] };
+                },
+            },
+        };
+
+        const ac = new AbortController();
+        const out = await manager.callTool(
+            'symwal_bundle',
+            { query: 'main' },
+            { modelId: 'qwen4-35b-a3b:arete-wave82', timeoutMs: 15_000, signal: ac.signal }
+        );
+        assert.strictEqual(out, '{"ok":true}');
+        assert.strictEqual(captured.length, 1);
+        assert.strictEqual(captured[0].params.name, 'symwal_bundle');
+        assert.strictEqual(captured[0].params.arguments.model_id, 'qwen4-35b-a3b:arete-wave82');
+        assert.strictEqual(captured[0].resultSchema, undefined);
+        assert.strictEqual(captured[0].options.timeout, 15_000);
+        assert.ok(captured[0].options.signal instanceof AbortSignal);
+        assert.strictEqual(captured[0].options.signal.aborted, false);
+        ac.abort(new Error('caller cancelled'));
+        assert.strictEqual(captured[0].options.signal.aborted, true);
+    });
+
+    test('McpClientManager lazy reconnects configured-but-missing servers, respects cooldownMs, and reports health degradation', async () => {
+        const { McpClientManager } = await import('../src/mcp-client.js');
+
+        const manager = new McpClientManager();
+        manager.registerServer('symwal', {
+            command: 'node',
+            args: ['mock-symwal.js'],
+            timeoutMs: 5000,
+            required: true,
+        });
+        manager.registerServer('krusch-fs', {
+            command: 'python3',
+            args: ['-m', 'krusch_fs.mcp'],
+            timeoutMs: 5000,
+            required: false,
+        });
+
+        const initialHealth = manager.getHealth();
+        assert.deepStrictEqual(initialHealth.connected, []);
+        assert.deepStrictEqual(initialHealth.missing.sort(), ['krusch-fs', 'symwal']);
+        assert.deepStrictEqual(initialHealth.missingRequired, ['symwal']);
+        assert.strictEqual(initialHealth.degraded, true);
+
+        let connectAttempts = 0;
+        manager.connect = async (name) => {
+            connectAttempts += 1;
+            if (name === 'symwal' && connectAttempts === 1) {
+                manager.clients[name] = {
+                    tools: [{ name: 'symwal_bundle', inputSchema: { properties: {} } }],
+                    client: {
+                        async callTool() {
+                            return { content: [{ type: 'text', text: '{"ok":true,"reconnected":true}' }] };
+                        },
+                        async close() {},
+                    },
+                };
+                return;
+            }
+            throw new Error('simulated spawn failure');
+        };
+
+        // First callTool triggers lazy reconnect for symwal
+        const out = await manager.callTool('symwal_bundle', { query: 'main' });
+        assert.strictEqual(out, '{"ok":true,"reconnected":true}');
+        assert.strictEqual(connectAttempts, 1);
+
+        const afterConnectHealth = manager.getHealth();
+        assert.deepStrictEqual(afterConnectHealth.connected, ['symwal']);
+        assert.deepStrictEqual(afterConnectHealth.missing, ['krusch-fs']);
+        assert.deepStrictEqual(afterConnectHealth.missingRequired, []);
+        assert.strictEqual(afterConnectHealth.degraded, false);
+
+        // Simulate disconnect eviction after the server had been running past cooldownMs -> degraded again
+        delete manager.clients.symwal;
+        manager.lastConnectAttemptMs.symwal = Date.now() - 31_000;
+        assert.strictEqual(manager.getHealth().degraded, true);
+
+        // Reconnect fails -> cooldown blocks immediate retry
+        await assert.rejects(() => manager.callTool('symwal_bundle', { query: 'main' }), /No registered MCP server/);
+        assert.strictEqual(connectAttempts, 2);
+        await assert.rejects(() => manager.callTool('symwal_bundle', { query: 'main' }), /No registered MCP server/);
+        assert.strictEqual(connectAttempts, 2, 'cooldownMs must suppress immediate duplicate reconnect attempts');
+    });
+
+    test('local-sweep-extension.mjs resolveSweepChairModels routes 0_ORIENTATION to gemma4:e2b and defaults to qwen4', async () => {
+        const extUrl = new URL('../.agent/local-sweep-extension.mjs', import.meta.url);
+        if (!fs.existsSync(extUrl)) {
+            return;
+        }
+        const { resolveSweepChairModels } = await import(extUrl.href);
+        const orient = resolveSweepChairModels({ phase: '0_ORIENTATION' });
+        assert.strictEqual(orient.effectiveThinkerModel, 'gemma4:e2b');
+        assert.strictEqual(orient.effectiveWorkerModel, 'gemma4:e2b');
+
+        const mid = resolveSweepChairModels({ phase: '1.3_CRITICAL_PATH' });
+        assert.strictEqual(mid.effectiveThinkerModel, 'qwen4-35b-a3b:arete-wave82');
+        assert.strictEqual(mid.effectiveWorkerModel, 'qwen4-35b-a3b:arete-wave82');
+
+        const synth = resolveSweepChairModels({ phase: '2_MASTER_BACKLOG' });
+        assert.strictEqual(synth.effectiveThinkerModel, 'qwen4-35b-a3b:arete-wave82');
+        assert.strictEqual(synth.effectiveWorkerModel, 'qwen4-35b-a3b:arete-wave82');
+    });
+
+    test('local-sweep-extension.mjs emits compact headers, logs server timing, and parses both compact and legacy fallback headers', async () => {
+        const extUrl = new URL('../.agent/local-sweep-extension.mjs', import.meta.url);
+        if (!fs.existsSync(extUrl)) {
+            return;
+        }
+        const os = await import('node:os');
+        const path = await import('node:path');
+        const { beforeThinker, beforeImplementer, clearSweepExtensionCaches } = await import(extUrl.href);
+
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-compact-ext-'));
+        try {
+            fs.mkdirSync(path.join(tmpRoot, 'src'), { recursive: true });
+            const srcLines = Array.from({ length: 24 }, (_, i) => `export const line_${i} = ${i};`).join('\n');
+            fs.writeFileSync(path.join(tmpRoot, 'src', 'app.js'), srcLines, 'utf8');
+            const telemetryPath = path.join(tmpRoot, 'telemetry.jsonl');
+
+            const block = await beforeThinker({
+                cycle: 101,
+                targetProject: 'demo-compact',
+                projectPath: tmpRoot,
+                phase: '1.3_CRITICAL_PATH',
+                inflightBlock: 'Check `src/app.js:1-20`',
+                telemetryLogPath: telemetryPath,
+                callTool: async (toolName) => {
+                    if (toolName === 'symwal_bundle') {
+                        return JSON.stringify({
+                            ok: true,
+                            data: {
+                                indexed_symbols: 42,
+                                indexed_call_edges: 128,
+                                query_ms: 17.5,
+                                persistent_model_guardrails: [
+                                    { pattern_key: 'avoid_repeat_phase_commands', scope: 'global', rule: 'Target uninspected spans.' },
+                                ],
+                                active_ticket: { ticket_id: 9, spec: 'BUG-01@src/app.js:10' },
+                                superseded_tombstones: [
+                                    {
+                                        ticket_id: 4,
+                                        prior_spec: 'BUG-00@src/app.js:1',
+                                        why_superseded_DO_NOT_REPEAT: 'Refuted by unit tests',
+                                    },
+                                ],
+                                certified_spans: ['src/app.js:1-20 (CLEAN_PASS sweep cycle 100)'],
+                                ppr_bridge_symbols: ['src/app.js:1-20 | run -> function run()'],
+                                source_matches: ['src/app.js:1-20 | line_0 -> export const line_0'],
+                                already_shown_in_prior_init: ['src/old.js:1-15'],
+                                auto_peek: {},
+                            },
+                        });
+                    }
+                    return JSON.stringify({
+                        ok: true,
+                        data: {
+                            query_ms: 6.2,
+                            peeks: { 'src/app.js:1-20': srcLines },
+                        },
+                    });
+                },
+            });
+
+            assert.ok(block.length <= 2600, `Expected <= 2600 chars, got ${block.length}`);
+            assert.ok(block.includes('**🧭 Grounding (42s/128e):**'), 'Expected compact Grounding header');
+            assert.ok(block.includes('- **Guardrails:**'), 'Expected compact Guardrails header');
+            assert.ok(block.includes('- **Ticket #9:**'), 'Expected compact Ticket header');
+            assert.ok(block.includes('- **Tombstones (DO NOT REPEAT):**'), 'Expected compact Tombstones header');
+            assert.ok(block.includes('- **PPR:** '), 'Expected compact PPR header');
+            assert.ok(block.includes('- **Certified Clean:** '), 'Expected compact Certified Clean header');
+            assert.ok(block.includes('- **Deduped (1):** '), 'Expected compact Deduped header');
+            assert.ok(block.includes('- **AST:** '), 'Expected compact AST header');
+            assert.ok(block.includes('- **Peek (`src/app.js:1-20`):**'), 'Expected compact Peek header');
+
+            const records = fs.readFileSync(telemetryPath, 'utf8').trim().split('\n').map((ln) => JSON.parse(ln));
+            assert.strictEqual(records.length, 1);
+            assert.strictEqual(records[0].server_bundle_ms, 17.5);
+            assert.strictEqual(records[0].server_peek_ms, 6.2);
+
+            clearSweepExtensionCaches();
+            const compactFallback = await beforeImplementer({
+                cycle: 102,
+                targetProject: 'demo-compact',
+                phase: '2_MASTER_BACKLOG',
+                isSynthesisPhase: true,
+                localExtContext: [
+                    '- **Tombstones (DO NOT REPEAT):** #4 [BUG-00@src/app.js:1] -> Refuted by unit tests',
+                    '- **Certified Clean:** src/app.js:1-20',
+                ].join('\n'),
+            });
+            assert.ok(compactFallback.includes('BUG-00@src/app.js:1'));
+            assert.ok(compactFallback.includes('src/app.js:1-20'));
+            assert.ok(compactFallback.includes('### 4. NOT FLAGGED'));
+
+            const legacyFallback = await beforeImplementer({
+                cycle: 103,
+                targetProject: 'demo-compact',
+                phase: '2_MASTER_BACKLOG',
+                isSynthesisPhase: true,
+                localExtContext: [
+                    '- **Superseded Tombstones (DO NOT REPEAT):** #5 [BUG-02@src/app.js:5] -> Legacy refuted',
+                    '- **SHA-256 Certified Clean Spans:** src/app.js:2-21',
+                ].join('\n'),
+            });
+            assert.ok(legacyFallback.includes('BUG-02@src/app.js:5'));
+            assert.ok(legacyFallback.includes('src/app.js:2-21'));
+            assert.ok(legacyFallback.includes('### 4. NOT FLAGGED'));
+        } finally {
+            clearSweepExtensionCaches();
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
     });
 });
 

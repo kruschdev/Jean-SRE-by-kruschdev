@@ -89,15 +89,106 @@ export function buildMcpChildEnv(extraEnv = {}, ambientEnv = process.env) {
   return projected;
 }
 
-class McpClientManager {
+const DEFAULT_MCP_TOOL_TIMEOUT_MS = 60_000;
+const MIN_MCP_TOOL_TIMEOUT_MS = 1_000;
+const MAX_MCP_TOOL_TIMEOUT_MS = 120_000;
+
+export function resolveToolCallTimeoutMs(rawTimeoutMs) {
+  const parsed = Number(rawTimeoutMs);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return DEFAULT_MCP_TOOL_TIMEOUT_MS;
+  }
+  return Math.min(MAX_MCP_TOOL_TIMEOUT_MS, Math.max(MIN_MCP_TOOL_TIMEOUT_MS, Math.round(parsed)));
+}
+
+export class McpClientManager {
   constructor() {
     this.clients = Object.create(null); // Map of name -> { client, tools }
     this.connecting = Object.create(null);
+    this.serverConfigs = Object.create(null); // Map of name -> { command, args, env, cwd, timeoutMs, required }
+    this.lastConnectAttemptMs = Object.create(null);
   }
 
-  async connect(name, command, args, env = {}, cwd = undefined, timeoutMs = 6000) {
+  registerServer(name, { command, args = [], env = {}, cwd = undefined, timeoutMs = 15000, required = false } = {}) {
+    this.serverConfigs[name] = {
+      command,
+      args: Array.isArray(args) ? [...args] : [],
+      env: (env && typeof env === 'object') ? { ...env } : {},
+      cwd,
+      timeoutMs,
+      required: Boolean(required),
+    };
+  }
+
+  findMatchingServer(normalizedInput, pool) {
+    let serverName = null;
+    let convertedToolName = null;
+    for (const name of Object.keys(pool || {})) {
+      if (normalizedInput.startsWith(name + '-')) {
+        if (!serverName || name.length > serverName.length) {
+          serverName = name;
+          convertedToolName = normalizedInput.substring(name.length + 1);
+        }
+      }
+    }
+    return serverName ? { serverName, convertedToolName } : null;
+  }
+
+  async ensureServerConnected(name, { force = false, cooldownMs = 30_000 } = {}) {
+    if (this.clients[name]) return true;
+    if (this.connecting[name]) {
+      try {
+        await this.connecting[name];
+      } catch {
+        // Ignored; return live state below
+      }
+      return Boolean(this.clients[name]);
+    }
+    const spec = this.serverConfigs[name];
+    if (!spec) return false;
+    const now = Date.now();
+    if (!force && (now - (this.lastConnectAttemptMs[name] || 0) < cooldownMs)) {
+      return false;
+    }
+    this.lastConnectAttemptMs[name] = now;
+    try {
+      await this.connect(name, spec.command, spec.args, spec.env, spec.cwd, spec.timeoutMs);
+    } catch (err) {
+      console.error(`[MCP] Reconnect to ${name} failed: ${err.message}`);
+    }
+    return Boolean(this.clients[name]);
+  }
+
+  getHealth() {
+    const connected = Object.keys(this.clients);
+    const expected = Object.keys(this.serverConfigs);
+    const missing = expected.filter((name) => !this.clients[name]);
+    const missingRequired = expected.filter((name) => this.serverConfigs[name]?.required && !this.clients[name]);
+    return {
+      connected,
+      expected,
+      missing,
+      missingRequired,
+      degraded: missingRequired.length > 0,
+    };
+  }
+
+  async reconnectMissing({ cooldownMs = 30_000 } = {}) {
+    const { missing } = this.getHealth();
+    const results = {};
+    for (const name of missing) {
+      results[name] = await this.ensureServerConnected(name, { cooldownMs });
+    }
+    return results;
+  }
+
+  async connect(name, command, args, env = {}, cwd = undefined, timeoutMs = 15000) {
     if (this.clients[name]) return; // Already connected
     if (this.connecting[name]) return this.connecting[name];
+
+    if (!this.serverConfigs[name]) {
+      this.registerServer(name, { command, args, env, cwd, timeoutMs, required: false });
+    }
 
     const validated = validateMcpSpawnConfig(command, args, cwd);
     const childEnv = buildMcpChildEnv(env, process.env);
@@ -120,6 +211,30 @@ class McpClientManager {
           { capabilities: {} }
         );
 
+        let evicted = false;
+        const evictOnClose = () => {
+          if (evicted) return;
+          if (this.clients[name]?.client === client) {
+            evicted = true;
+            delete this.clients[name];
+            console.warn(`[MCP] Server '${name}' disconnected; cleared for lazy reconnect.`);
+          }
+        };
+        const prevTransportOnClose = transport.onclose;
+        transport.onclose = (...cbArgs) => {
+          if (typeof prevTransportOnClose === 'function') {
+            prevTransportOnClose.apply(transport, cbArgs);
+          }
+          evictOnClose();
+        };
+        const prevClientOnClose = client.onclose;
+        client.onclose = (...cbArgs) => {
+          if (typeof prevClientOnClose === 'function') {
+            prevClientOnClose.apply(client, cbArgs);
+          }
+          evictOnClose();
+        };
+
         try {
           await client.connect(transport);
           if (timedOut) {
@@ -138,6 +253,7 @@ class McpClientManager {
           this.clients[name] = { client, tools };
           console.log(`[MCP] Connected to ${name} (${tools.length} tools available)`);
         } catch (err) {
+          this.lastConnectAttemptMs[name] = Date.now();
           await client.close().catch(() => {});
           if (transport && typeof transport.close === 'function') {
             Promise.resolve(transport.close()).catch(() => {});
@@ -149,6 +265,7 @@ class McpClientManager {
       const timeoutPromise = new Promise((_, reject) => {
         timer = setTimeout(() => {
           timedOut = true;
+          this.lastConnectAttemptMs[name] = Date.now();
           if (transport && typeof transport.close === 'function') {
             Promise.resolve(transport.close()).catch(() => {});
           }
@@ -275,23 +392,23 @@ class McpClientManager {
       };
     }
 
-    // Match against registered server names (longest prefix wins)
+    // Match against registered server names (longest prefix wins); lazy-reconnect if configured but offline
     const normalizedInput = fullToolName.replace(/_/g, '-');
-    let serverName = null;
-    let convertedToolName = null;
-    
-    for (const name of Object.keys(this.clients)) {
-      if (normalizedInput.startsWith(name + '-')) {
-        if (!serverName || name.length > serverName.length) {
-          serverName = name;
-          convertedToolName = normalizedInput.substring(name.length + 1);
+    let match = this.findMatchingServer(normalizedInput, this.clients);
+    if (!match) {
+      const candidate = this.findMatchingServer(normalizedInput, this.serverConfigs);
+      if (candidate) {
+        const reconnected = await this.ensureServerConnected(candidate.serverName);
+        if (reconnected) {
+          match = this.findMatchingServer(normalizedInput, this.clients);
         }
       }
     }
-    
-    if (!serverName) {
+
+    if (!match) {
       throw new Error(`No registered MCP server matches tool: ${fullToolName}`);
     }
+    const { serverName, convertedToolName } = match;
 
     const { client, tools } = this.clients[serverName];
     const serverUnderscore = serverName.replace(/-/g, '_');
@@ -319,10 +436,23 @@ class McpClientManager {
     // Auto-inject active worker model_id on schema-compatible tools when omitted by small LLMs
     applyCallerModelId(originalTool, args, callerContext);
 
-    const result = await client.callTool({
-      name: toolName,
-      arguments: args
-    });
+    const effectiveTimeoutMs = resolveToolCallTimeoutMs(callerContext?.timeoutMs);
+    const timeoutSignal = AbortSignal.timeout(effectiveTimeoutMs);
+    const requestSignal = callerContext?.signal
+      ? AbortSignal.any([callerContext.signal, timeoutSignal])
+      : timeoutSignal;
+
+    const result = await client.callTool(
+      {
+        name: toolName,
+        arguments: args
+      },
+      undefined,
+      {
+        timeout: effectiveTimeoutMs,
+        signal: requestSignal
+      }
+    );
 
     const blocks = Array.isArray(result?.content) ? result.content : [];
     const text = blocks
@@ -338,6 +468,8 @@ class McpClientManager {
   async disconnectAll() {
     const entries = Object.values(this.clients);
     this.clients = Object.create(null);
+    this.connecting = Object.create(null);
+    this.lastConnectAttemptMs = Object.create(null);
     _initPromise = null;
     await Promise.allSettled(entries.map((data) => data.client.close()));
   }
@@ -367,22 +499,24 @@ async function _doInitMcpClients() {
     const defaultDbUrl = process.env.DATABASE_URL || process.env.DBOS_DATABASE_URL || '';
     const embedHost = process.env.OLLAMA_EMBED_HOST || 'http://127.0.0.1:11434';
     const embedModel = process.env.EMBED_MODEL || 'snowflake-arctic-embed2:latest';
+    const contextEnv = {
+      ...(defaultDbUrl ? { DBOS_DATABASE_URL: defaultDbUrl, DATABASE_URL: defaultDbUrl } : {}),
+      OLLAMA_URL: embedHost,
+      OLLAMA_EMBED_HOST: embedHost,
+      OLLAMA_NODES: embedHost,
+      EMBED_MODEL: embedModel,
+      TAG_MODEL: process.env.TAG_MODEL || 'gemma4:e2b'
+    };
+    mcpManager.registerServer('krusch-context', {
+      command: 'node',
+      args: [contextPath],
+      env: contextEnv,
+      cwd: appRoot,
+      timeoutMs: 20000,
+      required: true,
+    });
     try {
-      await mcpManager.connect(
-        'krusch-context', 
-        'node', 
-        [contextPath],
-        { 
-          ...(defaultDbUrl ? { DBOS_DATABASE_URL: defaultDbUrl, DATABASE_URL: defaultDbUrl } : {}),
-          OLLAMA_URL: embedHost,
-          OLLAMA_EMBED_HOST: embedHost,
-          OLLAMA_NODES: embedHost,
-          EMBED_MODEL: embedModel,
-          TAG_MODEL: process.env.TAG_MODEL || 'gemma4:e2b'
-        },
-        appRoot,
-        20000
-      );
+      await mcpManager.connect('krusch-context', 'node', [contextPath], contextEnv, appRoot, 20000);
     } catch (e) {
       console.error(`[MCP] Krusch Context failed to connect: ${e.message}`);
     }
@@ -393,21 +527,25 @@ async function _doInitMcpClients() {
       path.resolve(appRoot, '../pg-git/server/mcp.js')
     ];
     const gitPath = gitCandidates.find(p => fs.existsSync(p)) || gitCandidates[0];
+    const gitEnv = {
+      ...(defaultDbUrl ? { DATABASE_URL: defaultDbUrl } : {}),
+      OLLAMA_URL: embedHost,
+      OLLAMA_EMBED_HOST: embedHost,
+      OLLAMA_NODES: embedHost,
+      EMBED_MODEL: embedModel,
+      PORT: ''
+    };
+    const gitCwd = path.dirname(path.dirname(gitPath));
+    mcpManager.registerServer('krusch-git', {
+      command: 'node',
+      args: [gitPath],
+      env: gitEnv,
+      cwd: gitCwd,
+      timeoutMs: 15000,
+      required: true,
+    });
     try {
-      await mcpManager.connect(
-        'krusch-git',
-        'node',
-        [gitPath],
-        {
-          ...(defaultDbUrl ? { DATABASE_URL: defaultDbUrl } : {}),
-          OLLAMA_URL: embedHost,
-          OLLAMA_EMBED_HOST: embedHost,
-          OLLAMA_NODES: embedHost,
-          EMBED_MODEL: embedModel,
-          PORT: ''
-        },
-        path.dirname(path.dirname(gitPath))
-      );
+      await mcpManager.connect('krusch-git', 'node', [gitPath], gitEnv, gitCwd, 15000);
     } catch (e) {
       console.error(`[MCP] KruschGit failed to connect: ${e.message}`);
     }
@@ -421,31 +559,39 @@ async function _doInitMcpClients() {
       '/home/kruschdev/homelab/projects',
       '/home/krusch/homelab/projects'
     ].join(':');
+    const infraEnv = {
+      ALLOWED_PROJECT_PATHS: process.env.ALLOWED_PROJECT_PATHS || defaultAllowedPaths,
+      PORT: '' // Prevent infra server from attempting SSE mode
+    };
+    const infraCwd = path.dirname(infraPath);
+    mcpManager.registerServer('krusch-infra', {
+      command: 'node',
+      args: [infraPath],
+      env: infraEnv,
+      cwd: infraCwd,
+      timeoutMs: 15000,
+      required: false,
+    });
     try {
-      await mcpManager.connect(
-        'krusch-infra',
-        'node',
-        [infraPath],
-        { 
-            ALLOWED_PROJECT_PATHS: process.env.ALLOWED_PROJECT_PATHS || defaultAllowedPaths,
-            PORT: '' // Prevent infra server from attempting SSE mode
-        },
-        path.dirname(infraPath)
-      );
+      await mcpManager.connect('krusch-infra', 'node', [infraPath], infraEnv, infraCwd, 15000);
     } catch (e) {
       console.error(`[MCP] Krusch Infra failed to connect: ${e.message}`);
     }
 
     // 4. Sentinel Multi-Node Telemetry & FRAXIS Self-State Security Server
     const sentinelPath = path.resolve(appRoot, '../krusch-sentinel-mcp/dist/index.js');
+    const sentinelEnv = { PORT: '' };
+    const sentinelCwd = path.dirname(sentinelPath);
+    mcpManager.registerServer('sentinel', {
+      command: 'node',
+      args: [sentinelPath],
+      env: sentinelEnv,
+      cwd: sentinelCwd,
+      timeoutMs: 15000,
+      required: false,
+    });
     try {
-      await mcpManager.connect(
-        'sentinel',
-        'node',
-        [sentinelPath],
-        { PORT: '' },
-        path.dirname(sentinelPath)
-      );
+      await mcpManager.connect('sentinel', 'node', [sentinelPath], sentinelEnv, sentinelCwd, 15000);
     } catch (e) {
       console.error(`[MCP] Sentinel telemetry failed to connect: ${e.message}`);
     }
@@ -454,40 +600,47 @@ async function _doInitMcpClients() {
     const libPyPath = path.resolve(appRoot, '../../lib-py');
     const fsSrcPath = path.resolve(appRoot, '../krusch-fs/src');
     const nexusSrcPath = path.resolve(appRoot, '../krusch-nexus/src');
+    const pythonBin = process.env.PYTHON_BIN || 'python3';
+    const fsEnv = {
+      PYTHONPATH: [fsSrcPath, nexusSrcPath, libPyPath].join(':'),
+      OLLAMA_URL: embedHost,
+      OLLAMA_EMBED_HOST: embedHost,
+      EMBED_MODEL: embedModel,
+      PORT: ''
+    };
+    mcpManager.registerServer('krusch-fs', {
+      command: pythonBin,
+      args: ['-m', 'krusch_fs.mcp'],
+      env: fsEnv,
+      cwd: appRoot,
+      timeoutMs: 15000,
+      required: false,
+    });
     try {
-      const pythonBin = process.env.PYTHON_BIN || 'python3';
-      await mcpManager.connect(
-        'krusch-fs',
-        pythonBin,
-        ['-m', 'krusch_fs.mcp'],
-        {
-          PYTHONPATH: [fsSrcPath, nexusSrcPath, libPyPath].join(':'),
-          OLLAMA_URL: embedHost,
-          OLLAMA_EMBED_HOST: embedHost,
-          EMBED_MODEL: embedModel,
-          PORT: ''
-        },
-        appRoot
-      );
+      await mcpManager.connect('krusch-fs', pythonBin, ['-m', 'krusch_fs.mcp'], fsEnv, appRoot, 15000);
     } catch (e) {
       console.error(`[MCP] KruschFS failed to connect: ${e.message}`);
     }
 
     // 6. Krusch Frontend Canonical Design Server
     const frontendPath = path.resolve(appRoot, '../krusch-frontend-mcp/src/index.js');
+    const frontendEnv = {
+      OLLAMA_URL: embedHost,
+      OLLAMA_NODES: embedHost,
+      EMBED_MODEL: embedModel,
+      PORT: ''
+    };
+    const frontendCwd = path.dirname(frontendPath);
+    mcpManager.registerServer('krusch-frontend', {
+      command: 'node',
+      args: [frontendPath],
+      env: frontendEnv,
+      cwd: frontendCwd,
+      timeoutMs: 15000,
+      required: false,
+    });
     try {
-      await mcpManager.connect(
-        'krusch-frontend',
-        'node',
-        [frontendPath],
-        {
-          OLLAMA_URL: embedHost,
-          OLLAMA_NODES: embedHost,
-          EMBED_MODEL: embedModel,
-          PORT: ''
-        },
-        path.dirname(frontendPath)
-      );
+      await mcpManager.connect('krusch-frontend', 'node', [frontendPath], frontendEnv, frontendCwd, 15000);
     } catch (e) {
       console.error(`[MCP] Krusch Frontend failed to connect: ${e.message}`);
     }
@@ -502,8 +655,18 @@ async function _doInitMcpClients() {
           if (!srvCfg || srvCfg.disabled || typeof srvCfg.command !== 'string') continue;
           const srvArgs = Array.isArray(srvCfg.args) ? srvCfg.args : [];
           const srvEnv = (srvCfg.env && typeof srvCfg.env === 'object') ? srvCfg.env : {};
+          const srvCwd = srvCfg.cwd || appRoot;
+          const srvTimeout = Number.isFinite(Number(srvCfg.timeoutMs)) && Number(srvCfg.timeoutMs) > 0 ? Number(srvCfg.timeoutMs) : 15000;
+          mcpManager.registerServer(srvName, {
+            command: srvCfg.command,
+            args: srvArgs,
+            env: srvEnv,
+            cwd: srvCwd,
+            timeoutMs: srvTimeout,
+            required: srvCfg.required !== false,
+          });
           try {
-            await mcpManager.connect(srvName, srvCfg.command, srvArgs, srvEnv, srvCfg.cwd || appRoot);
+            await mcpManager.connect(srvName, srvCfg.command, srvArgs, srvEnv, srvCwd, srvTimeout);
           } catch (srvErr) {
             console.error(`[MCP] Local sidecar '${srvName}' failed to connect: ${srvErr.message}`);
           }
@@ -542,4 +705,16 @@ export async function callMcpTool(name, args, callerContext = {}) {
 
 export function getConnectedServers() {
     return Object.keys(mcpManager.clients);
+}
+
+export function getMcpHealth() {
+    return mcpManager.getHealth();
+}
+
+export function getMissingMcpServers() {
+    return mcpManager.getHealth().missing;
+}
+
+export async function reconnectMissingMcpServers(opts = {}) {
+    return mcpManager.reconnectMissing(opts);
 }

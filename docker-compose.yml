@@ -44,8 +44,8 @@ services:
       - HYDRADB_NAMESPACE=${HYDRADB_NAMESPACE:-default}
       - OLLAMA_URL=${OLLAMA_URL}
       - OLLAMA_EMBED_HOST=${OLLAMA_EMBED_HOST}
-      - PERSONA_MODEL=${PERSONA_MODEL:-inkling-2-mini:ud-iq4_xs-dspark}
-      - EXECUTOR_MODEL=${EXECUTOR_MODEL:-inkling-2-mini:ud-iq4_xs-dspark}
+      - PERSONA_MODEL=${PERSONA_MODEL:-qwen4-35b-a3b:arete-wave82}
+      - EXECUTOR_MODEL=${EXECUTOR_MODEL:-qwen4-35b-a3b:arete-wave82}
       - PYTHONUNBUFFERED=1
       - NODE_PATH=/app/node_modules
       - PORT=3005
@@ -98,8 +98,8 @@ services:
       - OLLAMA_URL=${OLLAMA_URL}
       - PERSONA_OLLAMA_URL=${PERSONA_OLLAMA_URL:-http://127.0.0.1:18080}
       - EXECUTOR_OLLAMA_URL=${EXECUTOR_OLLAMA_URL:-http://127.0.0.1:18080}
-      - PERSONA_MODEL=${PERSONA_MODEL:-inkling-2-mini:ud-iq4_xs-dspark}
-      - EXECUTOR_MODEL=${EXECUTOR_MODEL:-inkling-2-mini:ud-iq4_xs-dspark}
+      - PERSONA_MODEL=${PERSONA_MODEL:-qwen4-35b-a3b:arete-wave82}
+      - EXECUTOR_MODEL=${EXECUTOR_MODEL:-qwen4-35b-a3b:arete-wave82}
       - OLLAMA_EMBED_HOST=${OLLAMA_EMBED_HOST}
       - JEAN_SWEEP_INTERVAL_MINUTES=${JEAN_SWEEP_INTERVAL_MINUTES:-15}
       - JEAN_AGENT_URL=http://localhost:3005

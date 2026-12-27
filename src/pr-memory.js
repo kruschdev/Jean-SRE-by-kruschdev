@@ -440,7 +440,7 @@ export async function recordPrReviewMemory({
         );
 
         const carriedMemoryByFp = new Map();
-        const isIncomplete = audit.verdict === 'INCOMPLETE';
+        const isIncomplete = audit.verdict === 'INCOMPLETE' || Boolean(audit.coverage?.pendingWork);
         const skippedFiles = new Set(Array.isArray(audit.coverage?.skipped) ? audit.coverage.skipped : []);
         const unlistedFiles = Number(audit.coverage?.unlistedFiles) || 0;
         const rowsToInvalidate = [];
