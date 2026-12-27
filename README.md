@@ -41,7 +41,7 @@ All trajectories generated and verified by **Jean SRE** through **KruschStack** 
 │                   JEAN SRE AUTONOMOUS 24/7 SWEEP & HARNESS                 │
 │     • Persistent HydraDB + SelfGraph Mind (`src/state-graph.js`, `/state`) │
 │     • 11-Phase Code Audit Loop (`src/jean_sre_sweep.js`)                   │
-│     • 3-Chair Bandit (`gemma4:e2b` -> `qwen3-30b` -> `inkling-2-mini`)     │
+│     • 3-Chair Bandit (`gemma4:e2b` -> `qwen4-35b` -> `vllm-d3` referee)    │
 │     • Live Test Verification + Distillation Capture (`data/public/`)       │
 └─────────────────────────────────────┬──────────────────────────────────────┘
                                       │ MCP Stdio / HTTP Bridge
@@ -89,8 +89,8 @@ During background `lego_scout` and repository sweep cycles (`src/jean_sre_sweep.
 ### Database-First State Inversion & 3-Chair Bandit Cascade (`src/state-graph.js` & `GET /state`)
 Jean SRE decouples persistent engineering memory from stateless GPU weights (`provider: "three-chair"` via `@krusch/toolkit/cascade` `THREE_CHAIR_BANDIT_TIERS`):
 - **Persistent Graph Mind (`HydraDB v0.4.0` + `@hydradb/selfgraph`)**: Active focus (`CURRENT_FOCUS_OF`, `max_count: 1`) and verified architectural conclusions (`ACTIVE_CONCLUSION_FOR`, `max_count: 1`, `strategy: "ppr"`, `contradiction: "supersede"`) live in `HydraDB` + PostgreSQL + sealed Golden Bricks and are inspectable via `GET /state?project=<name>`.
-- **Stateless 3-Chair Local GPU Cascade**: Easy triage (`<= 0.35`) leases 3rd Chair `gemma4:e2b` (`16K` ctx), Medium repository audits (`0.36-0.68`) lease 2nd Chair `qwen3-coder-30b-moe:latest` (`16K` ctx), and Hard multi-step root-cause synthesis (`> 0.68`) leases 1st Chair `inkling-2-mini:ud-iq4_xs-dspark` (`32K` ctx), with optional `L2.5` `gpt-oss:120b` burst failover.
-- **Daily 8-Stage Closed-Loop Optimizer (`npm run optimize` / `scripts/optimize_jean_daily.js`)**: Synchronizes active workspace source trees non-destructively across nodes (`JEAN_SOURCE_SYNC_TARGETS`), enforces 3-Chair VRAM residency, runs 4-endpoint behavioral `quantcheck` canaries, compacts redundant SQLite text embeddings into binary `embedding_blob` storage, verifies `HydraDB` SelfGraph health, attributes trajectory failures via `ModularRSI` + `Self-Improvement Memory` (`SIM`), calibrates playbooks at `$0.00` via 1st Chair, and emits SHA-256-sealed daily receipts.
+- **Stateless 3-Chair Local GPU Cascade**: Easy triage (`<= 0.35`) leases 3rd Chair `gemma4:e2b` (`16K` ctx on `krusch:11434`), Medium/Hard generation and deep audits (`> 0.35`) lease 2nd Chair `qwen4-35b-a3b:arete-wave82` (`32K` ctx on `kruschserv:18080`, never defaulting SkillOpt to `127.0.0.1:18080`), 1st Chair `vllm-d3:q4_k_m` (`/v1/systemone`, `16K` ctx on `kruschdev:18080`) handles 0-output-token pre-classification and PR/L0 adjudication, and optional `L2.5` `gpt-oss:120b` provides burst failover (disabled automatically only when an explicit caller override is passed).
+- **Daily 8-Stage Closed-Loop Optimizer (`npm run optimize` / `scripts/optimize_jean_daily.js`)**: Synchronizes active workspace source trees non-destructively across nodes (`JEAN_SOURCE_SYNC_TARGETS`), enforces 3-Chair VRAM residency, runs 4-endpoint behavioral `quantcheck` canaries, compacts redundant SQLite text embeddings into binary `embedding_blob` storage, verifies `HydraDB` SelfGraph health, attributes trajectory failures via `ModularRSI` + `Self-Improvement Memory` (`SIM`), calibrates playbooks at `$0.00` via 2nd Chair (`resolveSkillOptSecondChairUrl`, rejecting System-1 aliases and resolving dual-NIC URLs), and emits SHA-256-sealed daily receipts.
 
 ---
 
