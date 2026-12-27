@@ -70,7 +70,7 @@ For deep trace analysis, execute the HALO optimization suite (takes no CLI flags
 bash /home/krusch/homelab/projects/halo/run_halo.sh
 ```
 > [!NOTE]
-> `run_halo.sh` accepts no `--analyze-latency` flag; ensure `HOMELAB_ROOT` resolves dynamically to the active node's repo root and override `OPENAI_BASE_URL` / `HALO_MODEL` to target an active 3-Chair endpoint (e.g. `http://127.0.0.1:11434/v1` with `gemma4:e2b` on `krusch` or `http://192.168.1.225:18080/v1` with `qwen3-coder-30b-moe:latest`) rather than legacy `/home/kruschdev` or `qwen2.5-coder:1.5b` defaults.
+> `run_halo.sh` accepts no `--analyze-latency` flag; ensure `HOMELAB_ROOT` resolves dynamically to the active node's repo root and override `OPENAI_BASE_URL` / `HALO_MODEL` to target an active 3-Chair endpoint (e.g. `http://127.0.0.1:11434/v1` with `gemma4:e2b` on `krusch` or `http://kruschserv:18080/v1` with `qwen4-35b-a3b:arete-wave82`) rather than legacy `/home/kruschdev` or `qwen2.5-coder:1.5b` defaults.
 
 ### Phase 6: Nuggets Memory Persistence
 Record successfully applied hardware parameters as permanent operational hints:
