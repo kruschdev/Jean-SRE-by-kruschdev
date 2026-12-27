@@ -42,11 +42,24 @@ export const JEAN_DEFAULT_CONFLICT_SHAPES = Object.freeze({
     DERIVED_BY_CHAIR: Object.freeze({ maxCount: 1 }),
 });
 
+const CREDENTIAL_ENV_KEY_RE = /SECRET|TOKEN|PASSWORD|PASSWD|KEY|AUTH|CREDENTIAL|COOKIE|WEBHOOK|DATABASE_URL|PEM|PRIVATE/i;
+
+function filterCredentialEnv(env) {
+    const out = {};
+    if (!env || typeof env !== 'object') return out;
+    for (const [k, v] of Object.entries(env)) {
+        if (typeof v === 'string' && v.length > 0 && CREDENTIAL_ENV_KEY_RE.test(k)) {
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
 function resolveJeanStateMasker(secretEnvOverride = null) {
     const secrets =
         secretEnvOverride && typeof secretEnvOverride === 'object'
             ? secretEnvOverride
-            : extractSecretEnv({ ...loadHydraEnvFallback(), ...process.env });
+            : extractSecretEnv(filterCredentialEnv({ ...loadHydraEnvFallback(), ...process.env }));
     return createSecretValueMasker(secrets);
 }
 
@@ -56,6 +69,7 @@ const MONOREPO_HYDRASCOPE_DIR = path.resolve(__dirname, '..', '..', 'hydrascope'
 let _selfGraphSdk = undefined;
 let _boltHandshakePatched = false;
 let _activeAdapterPromise = null;
+let _activeAdapterInstance = null;
 const _inMemoryTransitions = [];
 const MAX_LOCAL_TRANSITIONS = 64;
 
@@ -533,7 +547,9 @@ export async function getJeanSelfGraphAdapter() {
                     await store.close?.().catch?.(() => {});
                     throw initErr;
                 }
-                return { graph, store, toJsonable, boltUrl, namespace };
+                const adapterObj = { graph, store, toJsonable, boltUrl, namespace };
+                _activeAdapterInstance = adapterObj;
+                return adapterObj;
             };
             const maxInitAttempts = 6;
             let lastInitErr = null;
@@ -554,6 +570,7 @@ export async function getJeanSelfGraphAdapter() {
         } catch (err) {
             console.warn(`[JeanStateGraph] HydraDB SelfGraph unavailable (${err.message}); using PG/memory fallback.`);
             _activeAdapterPromise = null;
+            _activeAdapterInstance = null;
             return null;
         }
     })();
@@ -576,7 +593,10 @@ export async function resetStaleSelfGraphAdapter(adapter, err) {
     if (!BOLT_TRANSIENT_ERROR_RE.test(msg)) {
         return false;
     }
-    _activeAdapterPromise = null;
+    if (!adapter || _activeAdapterInstance === adapter) {
+        _activeAdapterPromise = null;
+        _activeAdapterInstance = null;
+    }
     for (const target of [adapter?.graph, adapter?.store]) {
         if (!target || typeof target !== 'object') continue;
         try {
@@ -622,7 +642,8 @@ async function writePgStateRecord(key, record) {
         await pool.query(
             `INSERT INTO ide_agent_memory (id, category, content)
              VALUES ($1, 'decision', $2)
-             ON CONFLICT (id) DO UPDATE SET content = $2`,
+             ON CONFLICT (id) DO UPDATE SET content = EXCLUDED.content
+             WHERE COALESCE((ide_agent_memory.content::jsonb->>'timestamp'), '') <= COALESCE((EXCLUDED.content::jsonb->>'timestamp'), '')`,
             [normId, JSON.stringify(record)]
         );
     } catch (err) {
@@ -721,8 +742,8 @@ export async function hydrateJeanPersistentState(options = {}) {
 export async function commitJeanStateTransition(params = {}) {
     const targetProject = String(params.targetProject || 'fleet').trim() || 'fleet';
     const phase = String(params.phase || 'INTERACTIVE_CHAT').trim();
-    const routedTierId = String(params.routedTierId || 'L2_FIRST_CHAIR_INKLING').trim();
-    const routedModel = String(params.routedModel || 'inkling-2-mini:ud-iq4_xs-dspark').trim();
+    const routedTierId = String(params.routedTierId || 'L2_SECOND_CHAIR_QWEN4').trim();
+    const routedModel = String(params.routedModel || 'qwen4-35b-a3b:arete-wave82').trim();
     const complexityScore = Number.isFinite(params.complexityScore)
         ? Number(params.complexityScore.toFixed(2))
         : 0.5;

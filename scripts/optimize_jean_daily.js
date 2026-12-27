@@ -4,7 +4,7 @@
  * @file optimize_jean_daily.js
  * @description Daily 8-Stage Closed-Loop Optimization & Continual Self-Improvement Engine for Jean SRE:
  *   0. Non-Destructive Cross-Node Source-Parity Sync (`JEAN_SOURCE_SYNC_TARGETS` via safe `rsync` exclusions)
- *   1. 3-Chair All-VRAM Residency & Context Pinning (`gemma4:e2b`, `qwen3-coder-30b-moe`, `inkling-2-mini`, `snowflake-arctic-embed2`)
+ *   1. 3-Chair All-VRAM Residency & Context Pinning (`gemma4:e2b`, `qwen4-35b-a3b:arete-wave82`, `vllm-d3:q4_k_m`, `snowflake-arctic-embed2`)
  *   2. Live Fleet Quantcheck & Behavioral Canary Gate (`/quantcheck`)
  *   3. SQLite `context.db` Deduplication, Embedding-Blob Compaction & Rotated Audit Log Archival
  *   4. Persistent Graph Mind (`GET /state?mode=readiness`) & Optional Procedural WAL Compaction
@@ -22,6 +22,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
 import { defineCli, withSingleInstanceLock, appendJsonlRecord } from '../../../lib/cli.js';
+import { selectPreferredNicEndpoint } from '../../../lib/config.js';
 import { okEnvelope, errorEnvelope } from '../../../lib/http.js';
 import { createPgPool } from '../../../lib/pg.js';
 import {
@@ -96,6 +97,89 @@ function shellQuote(val) {
     return `'${String(val).replace(/'/g, "'\\''")}'`;
 }
 
+const CREDENTIAL_ENV_KEY_RE = /SECRET|TOKEN|PASSWORD|PASSWD|KEY|AUTH|CREDENTIAL|COOKIE|WEBHOOK|DATABASE_URL|PEM|PRIVATE/i;
+const SSH_HOST_RE = /^[A-Za-z0-9._-]+$/;
+const CONTAINER_NAME_RE = /^[A-Za-z0-9_.-]+$/;
+const SSH_BATCH_OPTS = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=6'];
+
+function filterCredentialEnv(env) {
+    const out = {};
+    if (!env || typeof env !== 'object') return out;
+    for (const [k, v] of Object.entries(env)) {
+        if (typeof v === 'string' && v.length > 0 && CREDENTIAL_ENV_KEY_RE.test(k)) {
+            out[k] = v;
+        }
+    }
+    return out;
+}
+
+export function assertValidSshHost(host) {
+    const trimmed = String(host || '').trim();
+    if (!trimmed || trimmed.startsWith('-') || !SSH_HOST_RE.test(trimmed)) {
+        throw new Error(`Invalid SSH host alias: "${String(host ?? '')}"`);
+    }
+    return trimmed;
+}
+
+function normalizeSecondChairEndpoint(raw) {
+    const selected = selectPreferredNicEndpoint(String(raw || ''))
+        .trim()
+        .replace(/\/+$/, '')
+        .replace(/\/v1(?:\/chat\/completions)?$/i, '');
+    return selected;
+}
+
+export function resolveSkillOptSecondChairUrl(env = {}) {
+    const firstChairRaw = String(env.SYSTEM_ONE_URL || env.LLAMA_FIRST_CHAIR_URL || '').trim();
+    const firstChairNorm = firstChairRaw ? normalizeSecondChairEndpoint(firstChairRaw).toLowerCase() : '';
+    const isFirstChairAlias = (url) => {
+        if (!url) return false;
+        const low = url.toLowerCase();
+        if (firstChairNorm && low === firstChairNorm) return true;
+        return /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::18080)?$/i.test(low);
+    };
+    const explicit = String(env.LLAMA_SECOND_CHAIR_URL || env.PERSONA_OLLAMA_URL || '').trim();
+    if (explicit) {
+        const normalized = normalizeSecondChairEndpoint(explicit);
+        if (normalized && !isFirstChairAlias(normalized)) {
+            return normalized;
+        }
+        return '';
+    }
+    const secondaryHost = String(env.JEAN_SECONDARY_HOST || '').trim();
+    if (secondaryHost && !isLocalHost(secondaryHost)) {
+        return `http://${assertValidSshHost(secondaryHost)}:18080`;
+    }
+    return '';
+}
+
+export function resolveJeanContainers(env = {}) {
+    const primaryContainers = env.JEAN_PRIMARY_CONTAINERS || 'jean-sre-jean-harness-1 jean-sre-jean-sweep-1';
+    const primaryList = primaryContainers
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter((s) => CONTAINER_NAME_RE.test(s));
+    const explicitHarness =
+        env.JEAN_HARNESS_CONTAINER && CONTAINER_NAME_RE.test(env.JEAN_HARNESS_CONTAINER.trim())
+            ? env.JEAN_HARNESS_CONTAINER.trim()
+            : '';
+    const explicitSweep =
+        env.JEAN_SWEEP_CONTAINER && CONTAINER_NAME_RE.test(env.JEAN_SWEEP_CONTAINER.trim())
+            ? env.JEAN_SWEEP_CONTAINER.trim()
+            : '';
+    const harnessCtr =
+        explicitHarness ||
+        primaryList.find((c) => /harness/i.test(c)) ||
+        primaryList.find((c) => !/sweep/i.test(c) && c !== explicitSweep) ||
+        'jean-sre-jean-harness-1';
+    const sweepCtr =
+        explicitSweep ||
+        primaryList.find((c) => /sweep/i.test(c)) ||
+        primaryList.find((c) => !/harness/i.test(c) && c !== harnessCtr) ||
+        'jean-sre-jean-sweep-1';
+    return { primaryList, harnessCtr, sweepCtr };
+}
+
 function isLocalHost(host) {
     return !host || host === 'local' || host === '127.0.0.1' || host === 'localhost' || host === '::1';
 }
@@ -116,7 +200,7 @@ export function buildSafeSourceSyncArgs({ srcDir, destSpec, dryRun = false }) {
     ) {
         throw new Error(`Unsafe or excluded source sync relative path: "${srcDir}"`);
     }
-    const args = ['-az'];
+    const args = ['-az', '-e', `ssh ${SSH_BATCH_OPTS.join(' ')}`];
     if (dryRun) args.push('--dry-run');
     for (const ex of SAFE_SOURCE_SYNC_EXCLUDES) {
         args.push(`--exclude=${ex}`);
@@ -132,8 +216,9 @@ async function stageWorkspaceSourceParity({ dryRun, env }) {
     if (isLocalHost(primaryHost) || !remoteWorkspaceRoot || !rawTargets) {
         return { ok: true, skipped: true, syncedTargets: 0, targets: [] };
     }
+    const cleanHost = assertValidSshHost(primaryHost);
 
-    const secretEnv = extractSecretEnv(env);
+    const secretEnv = extractSecretEnv(filterCredentialEnv(env));
     const workspaceReal = fs.realpathSync(WORKSPACE_ROOT);
     const targets = rawTargets
         .split(',')
@@ -143,7 +228,7 @@ async function stageWorkspaceSourceParity({ dryRun, env }) {
     for (const rel of targets) {
         const rsyncArgs = buildSafeSourceSyncArgs({
             srcDir: rel,
-            destSpec: `${primaryHost}:${remoteWorkspaceRoot}`,
+            destSpec: `${cleanHost}:${remoteWorkspaceRoot}`,
             dryRun,
         });
         const cleanRel = path.posix.normalize(rel.replace(/^\/+|\/+$/g, ''));
@@ -155,7 +240,7 @@ async function stageWorkspaceSourceParity({ dryRun, env }) {
         }
         if (!dryRun) {
             await runHostCommand(
-                primaryHost,
+                cleanHost,
                 `mkdir -p -- ${shellQuote(path.posix.join(remoteWorkspaceRoot, cleanRel))}`,
                 10_000,
                 { secretEnv }
@@ -217,8 +302,9 @@ export function evaluateChairResidencyPlan(psModels = []) {
     for (const m of Array.isArray(psModels) ? psModels : []) {
         const name = String(m?.name || m?.model || '').trim();
         if (!name) continue;
-        const hasKnownSize = typeof m.size === 'number' && m.size > 0;
-        const fullGpu = !hasKnownSize || typeof m.size_vram !== 'number' || m.size_vram >= m.size * 0.99;
+        const hasKnownSize = typeof m.size === 'number' && Number.isFinite(m.size) && m.size > 0;
+        const hasKnownVram = typeof m.size_vram === 'number' && Number.isFinite(m.size_vram) && m.size_vram >= 0;
+        const fullGpu = hasKnownSize && hasKnownVram && m.size_vram >= m.size * 0.99;
         if (name === 'gemma4:e2b') {
             if (fullGpu) thirdChairResident = true;
         } else if (name.startsWith('snowflake-arctic-embed2')) {
@@ -253,8 +339,6 @@ export function evaluateStagedOllamaEvictionPlan(psModels = []) {
     }
     return { evictModels };
 }
-
-export const evictStagedModelsPlan = evaluateStagedOllamaEvictionPlan;
 
 /**
  * Parse recent `jean-sweep` log lines into structured health & RSI trajectory signals.
@@ -333,7 +417,7 @@ export async function runHostCommand(host, shellCmd, timeoutMs = 30_000, opts = 
             : createSecretValueMasker(
                   safeOpts.secretEnv && typeof safeOpts.secretEnv === 'object'
                       ? safeOpts.secretEnv
-                      : extractSecretEnv(process.env)
+                      : extractSecretEnv(filterCredentialEnv(process.env))
               );
     const probeLoad =
         safeOpts.probeLoad === true || process.env.JEAN_HOST_LOAD_PROBE === 'true';
@@ -353,9 +437,10 @@ export async function runHostCommand(host, shellCmd, timeoutMs = 30_000, opts = 
             rawStdout = String(out?.stdout ?? '');
             rawStderr = String(out?.stderr ?? '');
         } else {
+            const cleanHost = assertValidSshHost(host);
             const out = await execRunner(
                 'ssh',
-                ['-o', 'ConnectTimeout=6', '-o', 'BatchMode=yes', host, effectiveCmd],
+                [...SSH_BATCH_OPTS, cleanHost, effectiveCmd],
                 { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
             );
             rawStdout = String(out?.stdout ?? '');
@@ -593,16 +678,12 @@ export async function stageThreeChairResidency({
         }
     }
 
-    const primaryContainers = env.JEAN_PRIMARY_CONTAINERS || 'jean-sre-jean-harness-1 jean-sre-jean-sweep-1';
+    const { primaryList: primaryContainerList } = resolveJeanContainers(env);
     const secondaryContainers = env.JEAN_SECONDARY_CONTAINERS || '';
-    const primaryContainerList = primaryContainers
-        .split(/\s+/)
-        .map((s) => s.trim())
-        .filter((s) => /^[A-Za-z0-9_.-]+$/.test(s));
     const secondaryContainerList = secondaryContainers
         .split(/\s+/)
         .map((s) => s.trim())
-        .filter((s) => /^[A-Za-z0-9_.-]+$/.test(s));
+        .filter((s) => CONTAINER_NAME_RE.test(s));
     const containerStates = {};
     const primaryContainerStates = {};
     const secondaryContainerStates = {};
@@ -678,7 +759,11 @@ export async function stageThreeChairResidency({
         thirdChairResidentModels: (thirdChairPsAfter?.models || []).map((m) => ({
             model: m.name,
             contextLength: m.context_length,
-            gpuRatio: m.size ? Number((m.size_vram / m.size).toFixed(3)) : 1,
+            gpuRatio:
+                typeof m.size === 'number' && Number.isFinite(m.size) && m.size > 0 &&
+                typeof m.size_vram === 'number' && Number.isFinite(m.size_vram) && m.size_vram >= 0
+                    ? Number((m.size_vram / m.size).toFixed(3))
+                    : null,
         })),
         firstChairStagedEvictedModels,
         containers: containerStates,
@@ -728,11 +813,17 @@ async function stageFleetQuantcheck({ env, fetchImpl }) {
  * where binary `embedding_blob` (>= 4096B) already exists, checkpoint/VACUUM `.agent/context.db`,
  * and archive rotated audit logs (>7 days).
  */
-async function stageCompactJeanContextAndLogs({ dryRun, env, fetchImpl }) {
+export async function stageCompactJeanContextAndLogs({ dryRun, env, fetchImpl }) {
     const primaryHost = env.JEAN_PRIMARY_HOST || 'local';
     const targetJeanDir = env.JEAN_REMOTE_PROJECT_DIR || JEAN_PROJECT_ROOT;
     const targetArchiveDir = env.JEAN_LOG_ARCHIVE_DIR || path.join(targetJeanDir, 'data', 'archives');
     const jeanHarnessUrl = env.JEAN_AGENT_URL || 'http://127.0.0.1:3005';
+    const { harnessCtr, sweepCtr } = resolveJeanContainers(env);
+    if (!harnessCtr || !sweepCtr || harnessCtr === sweepCtr) {
+        throw new Error(
+            `Stage 3 maintenance requires distinct harness and sweep containers (got harness="${harnessCtr}", sweep="${sweepCtr}")`
+        );
+    }
 
     const pyScript = `
 import glob, json, os, sqlite3, subprocess, tarfile, time
@@ -831,7 +922,8 @@ if os.path.exists(db_path):
     conn.close()
 
     if (not dry_run) and freelist_mb >= 25.0:
-        subprocess.run(["docker", "stop", "-t", "5", "jean-sre-jean-harness-1"], check=False, capture_output=True)
+        harness_ctr = ${JSON.stringify(harnessCtr)}
+        subprocess.run(["docker", "stop", "-t", "5", harness_ctr], check=False, capture_output=True)
         try:
             vconn = sqlite3.connect(db_path, timeout=20.0)
             vconn.execute("PRAGMA busy_timeout = 20000;")
@@ -840,7 +932,7 @@ if os.path.exists(db_path):
             vconn.close()
             report["vacuumExecuted"] = True
         finally:
-            subprocess.run(["docker", "start", "jean-sre-jean-harness-1"], check=False, capture_output=True)
+            subprocess.run(["docker", "start", harness_ctr], check=False, capture_output=True)
 
     report["sizeAfterMb"] = round(os.path.getsize(db_path) / 1048576.0, 2)
 
@@ -884,7 +976,7 @@ print(json.dumps(report))
         primaryHost,
         `python3 -c "import base64; exec(base64.b64decode('${pyB64}').decode('utf-8'))"`,
         90_000,
-        { secretEnv: extractSecretEnv(env) }
+        { secretEnv: extractSecretEnv(filterCredentialEnv(env)) }
     );
     const parsed = JSON.parse(stdout.split('\n').pop());
 
@@ -1000,7 +1092,7 @@ export function runJeanModularRsiPass({
         rejectionLedger,
         domain: 'sre-autonomous-sweep',
         benchmark: 'jean-24x7-sweep',
-        policyModel: 'inkling-2-mini:ud-iq4_xs-dspark',
+        policyModel: 'qwen4-35b-a3b:arete-wave82',
     });
 
     const normalizedDetourInputs = trajectories.map((traj, idx) => {
@@ -1024,10 +1116,8 @@ export function runJeanModularRsiPass({
     const detourCohort = summarizeDetourCohort(normalizedDetourInputs);
     const allFailRolloutGroups = tagAllFailRolloutGroups(normalizedDetourInputs);
 
-    const derivedCurrVerdicts = currCriterionVerdicts || trajectories.reduce((acc, traj, idx) => {
-        if (!traj || typeof traj !== 'object') return acc;
-        const key = String(traj.taskId || `traj_${idx}`);
-        acc[key] = Boolean(traj.success);
+    const derivedCurrVerdicts = currCriterionVerdicts || normalizedDetourInputs.reduce((acc, item) => {
+        acc[item.taskId] = Boolean(item.passed);
         return acc;
     }, Object.create(null));
 
@@ -1071,14 +1161,26 @@ export function runJeanModularRsiPass({
                 trajectories,
                 currentSpecs: harness.getAllSpecs(),
             });
-            if (evaluated && evaluated.incumbentScores && evaluated.candidateScores) {
-                gateInput = {
-                    incumbentScores: evaluated.incumbentScores,
-                    candidateScores: evaluated.candidateScores,
-                    gateOptions: { ...softHurtOptions, ...(evaluated.gateOptions || {}) },
-                    iffCondition: evaluated.iffCondition || null,
-                };
+            if (evaluated && typeof evaluated.then === 'function') {
+                Promise.resolve(evaluated).catch(() => {});
+                throw new TypeError(`candidateScoreEvaluator must be synchronous (returned a thenable for module "${moduleName}")`);
             }
+            if (
+                !evaluated ||
+                typeof evaluated !== 'object' ||
+                !evaluated.incumbentScores ||
+                typeof evaluated.incumbentScores !== 'object' ||
+                !evaluated.candidateScores ||
+                typeof evaluated.candidateScores !== 'object'
+            ) {
+                throw new TypeError(`candidateScoreEvaluator returned incomplete score object for module "${moduleName}"`);
+            }
+            gateInput = {
+                incumbentScores: evaluated.incumbentScores,
+                candidateScores: evaluated.candidateScores,
+                gateOptions: { ...softHurtOptions, ...(evaluated.gateOptions || {}) },
+                iffCondition: evaluated.iffCondition || null,
+            };
         } else if (
             incumbentTaskScores &&
             candidateTaskScoresByModule &&
@@ -1234,11 +1336,12 @@ export async function runDailyJeanOptimization(options = {}) {
     const dbUrl = env.DBOS_DATABASE_URL || env.MEMORY_DATABASE_URL || env.DATABASE_URL || '';
     let pgHandle = null;
 
+    const { sweepCtr } = resolveJeanContainers(env);
     if (!options.mockStages?.trajectories) {
         try {
             const { stdout: sweepLogs } = await runHostCommand(
                 primaryHost,
-                'docker logs --since 24h jean-sre-jean-sweep-1 2>&1 | tail -n 1500',
+                `docker logs --since 24h ${sweepCtr} 2>&1 | tail -n 1500`,
                 15_000
             );
             sweepLogHealth = analyzeJeanSweepLogHealth(sweepLogs);
@@ -1351,37 +1454,50 @@ export async function runDailyJeanOptimization(options = {}) {
         const backupSkill = fs.readFileSync(skillPath, 'utf8');
         let patchedOnDisk = false;
         try {
-            const firstChairUrl = env.LLAMA_FIRST_CHAIR_URL || 'http://127.0.0.1:18080';
-            const edits = await proposeSkillEdits(
-                actionableFailures.slice(0, 8),
-                backupSkill,
-                2,
-                {
-                    provider: 'openai',
-                    apiUrl: `${firstChairUrl.replace(/\/+$/, '')}/v1/chat/completions`,
-                    model: env.PERSONA_MODEL || 'inkling-2-mini:ud-iq4_xs-dspark',
-                    maxTokens: 6144,
-                    timeout: 90_000,
-                    temperature: 0.1,
-                },
-                options.skillOptOptions || {}
-            );
-            let applied = false;
-            if (!dryRun && edits.length > 0) {
-                patchedOnDisk = true;
-                const updated = await applySkillPatch(skillPath, edits);
-                if (!validateSkillMarkdownIntegrity(updated)) {
-                    fs.writeFileSync(skillPath, backupSkill, 'utf8');
-                } else {
-                    applied = true;
+            const secondChairUrl = resolveSkillOptSecondChairUrl(env);
+            if (!secondChairUrl) {
+                stages.playbookCalibration = {
+                    ok: true,
+                    skippedReason: 'LLAMA_SECOND_CHAIR_URL not configured (refusing 127.0.0.1:18080 System-1 default)',
+                    proposedEdits: 0,
+                    applied: false,
+                };
+            } else {
+                const rawSkillOptModel = env.PERSONA_MODEL || 'qwen4-35b-a3b:arete-wave82';
+                const skillOptModel = /vllm-d3|inkling/i.test(rawSkillOptModel)
+                    ? 'qwen4-35b-a3b:arete-wave82'
+                    : rawSkillOptModel;
+                const edits = await proposeSkillEdits(
+                    actionableFailures.slice(0, 8),
+                    backupSkill,
+                    2,
+                    {
+                        provider: 'openai',
+                        apiUrl: `${secondChairUrl}/v1/chat/completions`,
+                        model: skillOptModel,
+                        maxTokens: 6144,
+                        timeout: 90_000,
+                        temperature: 0.1,
+                    },
+                    options.skillOptOptions || {}
+                );
+                let applied = false;
+                if (!dryRun && edits.length > 0) {
+                    patchedOnDisk = true;
+                    const updated = await applySkillPatch(skillPath, edits);
+                    if (!validateSkillMarkdownIntegrity(updated)) {
+                        fs.writeFileSync(skillPath, backupSkill, 'utf8');
+                    } else {
+                        applied = true;
+                    }
                 }
+                stages.playbookCalibration = {
+                    ok: true,
+                    evaluatedFailures: actionableFailures.length,
+                    proposedEdits: edits.length,
+                    applied,
+                };
             }
-            stages.playbookCalibration = {
-                ok: true,
-                evaluatedFailures: actionableFailures.length,
-                proposedEdits: edits.length,
-                applied,
-            };
         } catch (err) {
             if (!dryRun && patchedOnDisk) {
                 fs.writeFileSync(skillPath, backupSkill, 'utf8');
@@ -1414,11 +1530,12 @@ export async function runDailyJeanOptimization(options = {}) {
         (!isSameHostAlias || path.resolve(remoteJeanDir) !== JEAN_PROJECT_ROOT)
     ) {
         try {
+            const cleanHost = assertValidSshHost(primaryHost);
             await runHostCommand(
-                primaryHost,
+                cleanHost,
                 `mkdir -p -- ${shellQuote(path.posix.join(remoteJeanDir, 'data'))}`,
                 8000,
-                { secretEnv: extractSecretEnv(env) }
+                { secretEnv: extractSecretEnv(filterCredentialEnv(env)) }
             );
             const scpFiles = [simPath, rsiSpecsPath];
             if (fs.existsSync(rejectionLedgerPath)) {
@@ -1426,7 +1543,7 @@ export async function runDailyJeanOptimization(options = {}) {
             }
             await execFileAsync(
                 'scp',
-                ['-q', ...scpFiles, `${primaryHost}:${path.join(remoteJeanDir, 'data')}/`],
+                ['-q', ...SSH_BATCH_OPTS, ...scpFiles, `${cleanHost}:${path.join(remoteJeanDir, 'data')}/`],
                 { timeout: 15_000 }
             );
             if (stages.playbookCalibration?.applied) {
@@ -1434,8 +1551,9 @@ export async function runDailyJeanOptimization(options = {}) {
                     'scp',
                     [
                         '-q',
+                        ...SSH_BATCH_OPTS,
                         skillPath,
-                        `${primaryHost}:${path.join(remoteJeanDir, 'skills', 'jean-mcp-code-audit', 'SKILL.md')}`,
+                        `${cleanHost}:${path.join(remoteJeanDir, 'skills', 'jean-mcp-code-audit', 'SKILL.md')}`,
                     ],
                     { timeout: 15_000 }
                 );
@@ -1539,7 +1657,7 @@ const cli = defineCli({
         'no-skillopt': {
             type: 'boolean',
             default: false,
-            description: 'Disable automatic local 1st-Chair SkillOpt playbook calibration',
+            description: 'Disable automatic local 2nd-Chair SkillOpt playbook calibration',
         },
     },
     commands: {

@@ -11,6 +11,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -27,9 +28,12 @@ import { openSqliteDb } from '@krusch/toolkit/sqlite';
 
 import {
     createGitHubAuthProvider,
+    parseLocalRepoMap,
+    parseNextLinkHeader,
     parseRepoSlug,
     sliceUtf16Safe,
     resolvePollSeconds,
+    unwrapSafeFetch,
 } from './pr-reviewer.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -38,6 +42,31 @@ const PROJECT_ROOT = path.resolve(__dirname, '..');
 const HOMELAB_ROOT = path.resolve(PROJECT_ROOT, '..', '..');
 
 export const LOCAL_CI_STATUS_CONTEXT = 'jean-sre/local-ci';
+export const PROFILE_REQUIRED_GATES = Object.freeze({
+    full: Object.freeze([
+        'install',
+        'build-packages',
+        'build-frontends',
+        'db-migrate',
+        'zero-leaks',
+        'formal-installer-test',
+        'setup-formal-kernel',
+        'formal-kernel',
+        'build-kernel',
+        'foundation',
+        'mep-kernel',
+        'stairs',
+        'structural',
+        'blueprints',
+        'walls',
+        'glazing',
+        '4d-ontology',
+        'folio',
+        'roughin-network',
+        'roughin-suite',
+        'apps-e2e',
+    ]),
+});
 
 const GITHUB_API_BASE = 'https://api.github.com';
 const GITHUB_API_VERSION = '2022-11-28';
@@ -47,6 +76,8 @@ const SSH_HOST_RE = /^[A-Za-z0-9._-]+$/;
 const SAFE_DATA_ROOT_RE = /^\/(?:mnt\/(?:data|data2)|dev\/shm)\/[A-Za-z0-9._/-]+$/;
 const SAFE_PROFILE_RE = /^[A-Za-z0-9._-]+$/;
 const COMPLETED_STATES = new Set(['success', 'failure']);
+const MAX_OUTPUT_TAIL_CHARS = 32_768;
+const MAX_PULL_PAGES = 10;
 const SSH_DEDICATED_OPTS = [
     '-o',
     'BatchMode=yes',
@@ -141,6 +172,42 @@ function buildGitHubHeaders(token = null, extra = {}) {
 }
 
 /**
+ * Compute a canonical deterministic fingerprint for a list of required CI gate IDs.
+ *
+ * @param {string[]|null|undefined} gates
+ * @returns {string}
+ */
+export function computeRequiredGatesFingerprint(gates) {
+    if (!Array.isArray(gates) || gates.length === 0) {
+        return '';
+    }
+    const normalized = [...new Set(gates.map((g) => String(g ?? '').trim()).filter(Boolean))].sort();
+    return normalized.join(',');
+}
+
+/**
+ * Resolve required CI gates for a profile, rejecting explicit empty `requiredGates`.
+ *
+ * @param {string} profile
+ * @param {string[]|undefined} requiredGates
+ * @returns {string[]|null}
+ */
+export function resolveRequiredGates(profile, requiredGates) {
+    if (requiredGates !== undefined) {
+        if (!Array.isArray(requiredGates)) {
+            throw new Error('requiredGates must be a non-empty array of gate IDs');
+        }
+        const normalized = [...new Set(requiredGates.map((g) => String(g ?? '').trim()).filter(Boolean))];
+        if (normalized.length === 0) {
+            throw new Error('requiredGates must not be empty');
+        }
+        return normalized;
+    }
+    const profileGates = PROFILE_REQUIRED_GATES[profile];
+    return Array.isArray(profileGates) && profileGates.length > 0 ? [...profileGates] : null;
+}
+
+/**
  * Open and initialize the SQLite WAL state database for Sovereign Local CI.
  *
  * @param {string} [dbPath]
@@ -160,6 +227,7 @@ export function openLocalCiStateDb(
             repo TEXT NOT NULL,
             head_sha TEXT NOT NULL,
             profile TEXT NOT NULL,
+            required_gates_fingerprint TEXT NOT NULL DEFAULT '',
             pr_number INTEGER,
             ref_name TEXT,
             status_state TEXT NOT NULL,
@@ -173,23 +241,25 @@ export function openLocalCiStateDb(
             PRIMARY KEY (repo, head_sha, profile)
         );
     `);
+    const ciRunsCols = handle.query('PRAGMA table_info(ci_runs)');
+    if (!ciRunsCols.some((c) => c.name === 'required_gates_fingerprint')) {
+        handle.exec("ALTER TABLE ci_runs ADD COLUMN required_gates_fingerprint TEXT NOT NULL DEFAULT ''");
+    }
     return handle;
 }
 
 /**
- * Parse structured `::JEAN_CI_STEP_*::` markers emitted by the clean-room remote script.
- *
- * @param {string} outputText
+ * Create an incremental `::JEAN_CI_STEP_*::` marker parser that avoids retaining unbounded output.
  */
-export function parseCiStepMarkers(outputText) {
-    const text = String(outputText ?? '');
+export function createCiStepMarkerParser() {
     let stepsPassed = 0;
     let stepsSkipped = 0;
     let startedSteps = 0;
     let failedStep = null;
     const stepTimings = {};
+    let remainder = '';
 
-    for (const rawLine of text.split(/\r?\n/)) {
+    const processLine = (rawLine) => {
         const line = rawLine.trim();
         let match;
         if ((match = line.match(/^::JEAN_CI_STEP_START::([A-Za-z0-9._-]+)$/))) {
@@ -208,16 +278,47 @@ export function parseCiStepMarkers(outputText) {
             stepsSkipped += 1;
             stepTimings[match[1]] = { status: 'skipped', durationMs: 0 };
         }
-    }
-
-    const stepsTotal = Math.max(startedSteps + stepsSkipped, stepsPassed + stepsSkipped + (failedStep ? 1 : 0));
-    return {
-        stepsPassed,
-        stepsSkipped,
-        stepsTotal,
-        failedStep,
-        stepTimings,
     };
+
+    return {
+        push(chunk) {
+            if (!chunk) return;
+            const combined = remainder + String(chunk);
+            const lines = combined.split(/\r\n|[\r\n]/);
+            remainder = lines.pop() ?? '';
+            for (const line of lines) {
+                processLine(line);
+            }
+            if (remainder.length > 4096) {
+                remainder = remainder.slice(-4096);
+            }
+        },
+        finalize() {
+            if (remainder) {
+                processLine(remainder);
+                remainder = '';
+            }
+            const stepsTotal = Math.max(startedSteps + stepsSkipped, stepsPassed + stepsSkipped + (failedStep ? 1 : 0));
+            return {
+                stepsPassed,
+                stepsSkipped,
+                stepsTotal,
+                failedStep,
+                stepTimings,
+            };
+        },
+    };
+}
+
+/**
+ * Parse structured `::JEAN_CI_STEP_*::` markers emitted by the clean-room remote script.
+ *
+ * @param {string} outputText
+ */
+export function parseCiStepMarkers(outputText) {
+    const parser = createCiStepMarkerParser();
+    parser.push(String(outputText ?? ''));
+    return parser.finalize();
 }
 
 /**
@@ -227,10 +328,10 @@ async function githubGetJsonWithEtag({ url, cacheKey, stateDb, token, fetchImpl 
     const cached = stateDb.queryOne('SELECT etag, payload_json FROM http_etags WHERE cache_key = ?', [cacheKey]);
 
     const headers = buildGitHubHeaders(token, cached?.etag ? { 'If-None-Match': cached.etag } : {});
-    const res = await fetchImpl(url, { method: 'GET', headers });
+    const res = await unwrapSafeFetch(fetchImpl, url, { method: 'GET', headers });
 
     if (res.status === 304 && cached?.payload_json) {
-        return { notModified: true, data: JSON.parse(cached.payload_json) };
+        return { notModified: true, data: JSON.parse(cached.payload_json), headers: res.headers };
     }
     if (!res.ok) {
         const errBody = await readTextWithTimeout(res, 5_000);
@@ -252,7 +353,7 @@ async function githubGetJsonWithEtag({ url, cacheKey, stateDb, token, fetchImpl 
             [cacheKey, etag, JSON.stringify(data), Date.now()]
         );
     }
-    return { notModified: false, data };
+    return { notModified: false, data, headers: res.headers };
 }
 
 /**
@@ -276,7 +377,7 @@ export async function postLocalCiCommitStatus({
         ...(targetUrl ? { target_url: targetUrl } : {}),
     };
     const url = `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/statuses/${cleanSha}`;
-    const res = await fetchImpl(url, {
+    const res = await unwrapSafeFetch(fetchImpl, url, {
         method: 'POST',
         headers: buildGitHubHeaders(token, { 'Content-Type': 'application/json' }),
         body: JSON.stringify(body),
@@ -287,27 +388,36 @@ export async function postLocalCiCommitStatus({
     }
 }
 
-function defaultExecRunner(cmd, args, { cwd, timeoutMs = 120_000, input = null, onChunk = null } = {}) {
+export function defaultExecRunner(cmd, args, { cwd, timeoutMs = 120_000, input = null, onChunk = null } = {}) {
     return new Promise((resolve, reject) => {
         const child = spawn(cmd, args, {
             cwd,
             stdio: [input !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         });
 
-        let combined = '';
+        const stdoutDecoder = new StringDecoder('utf8');
+        const stderrDecoder = new StringDecoder('utf8');
+        const markerParser = createCiStepMarkerParser();
+        let tail = '';
         let timedOut = false;
         let settled = false;
 
-        const append = (buf) => {
-            const chunk = buf.toString('utf8');
-            combined += chunk;
+        const handleText = (chunk, isStdout = false, stream = null) => {
+            if (!chunk) return;
+            if (isStdout) {
+                markerParser.push(chunk);
+            }
+            tail += chunk;
+            if (tail.length > MAX_OUTPUT_TAIL_CHARS) {
+                tail = tail.slice(-MAX_OUTPUT_TAIL_CHARS);
+            }
             if (typeof onChunk === 'function') {
-                onChunk(chunk);
+                onChunk(chunk, stream);
             }
         };
 
-        child.stdout?.on('data', append);
-        child.stderr?.on('data', append);
+        child.stdout?.on('data', (buf) => handleText(stdoutDecoder.write(buf), true, child.stdout));
+        child.stderr?.on('data', (buf) => handleText(stderrDecoder.write(buf), false, child.stderr));
 
         const timer = timeoutMs > 0
             ? setTimeout(() => {
@@ -338,13 +448,16 @@ function defaultExecRunner(cmd, args, { cwd, timeoutMs = 120_000, input = null, 
 
         child.once('close', (code, signal) => {
             if (timer) clearTimeout(timer);
+            handleText(stdoutDecoder.end(), true, null);
+            handleText(stderrDecoder.end(), false, null);
             if (!settled) {
                 settled = true;
                 resolve({
                     exitCode: code ?? (timedOut ? 124 : 1),
                     signal: signal || null,
                     timedOut,
-                    output: combined,
+                    output: tail,
+                    parsedMarkers: markerParser.finalize(),
                 });
             }
         });
@@ -356,7 +469,17 @@ function defaultExecRunner(cmd, args, { cwd, timeoutMs = 120_000, input = null, 
 }
 
 function defaultSyncRunner(cmd, args, opts = {}) {
-    return execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024, ...opts });
+    return execFileSync(cmd, args, {
+        encoding: 'utf8',
+        maxBuffer: 10 * 1024 * 1024,
+        timeout: 120_000,
+        ...opts,
+        env: {
+            ...process.env,
+            ...(opts.env || {}),
+            GIT_TERMINAL_PROMPT: '0',
+        },
+    });
 }
 
 const BOOTSTRAP_REMOTE_SCRIPT = `
@@ -473,6 +596,7 @@ set -euo pipefail
 REMOTE_ROOT="$1"
 SHA="$2"
 PG_PORT="$3"
+STEP_TIMEOUT_SEC="\${4:-2100}"
 
 mkdir -p "\${REMOTE_ROOT}/home/.config" "\${REMOTE_ROOT}/tmp" "\${REMOTE_ROOT}/worktrees"
 export HOME="\${REMOTE_ROOT}/home"
@@ -480,8 +604,10 @@ export XDG_CONFIG_HOME="\${REMOTE_ROOT}/home/.config"
 export TMPDIR="\${REMOTE_ROOT}/tmp"
 export GIT_CONFIG_GLOBAL=/dev/null
 
-exec 9>"\${REMOTE_ROOT}/ci-runner.lock"
-flock -w 1800 9
+# Host-wide lock keyed to the shared CI database so distinct remote roots cannot clobber roughin_ci
+LOCK_FILE="/dev/shm/jean-local-ci-db-roughin_ci-\${PG_PORT}.lock"
+exec 9>"\${LOCK_FILE}"
+flock -E 75 -w 1800 9
 
 RUN_ID="run-\${SHA:0:7}-$$"
 WT_DIR="\${REMOTE_ROOT}/worktrees/\${RUN_ID}"
@@ -494,18 +620,41 @@ cleanup() {
     node -e '
       const fs = require("node:fs");
       const target = "JEAN_LOCAL_CI_RUN_ID=" + process.argv[1];
+      const sig = process.argv[2] || "SIGTERM";
       const selfPid = String(process.pid);
       const parentPid = String(process.ppid);
+      let found = 0;
       for (const entry of fs.readdirSync("/proc")) {
         if (!/^\\d+$/.test(entry) || entry === selfPid || entry === parentPid) continue;
         try {
           const env = fs.readFileSync("/proc/" + entry + "/environ");
           if (env.includes(target)) {
-            try { process.kill(Number(entry), "SIGTERM"); } catch {}
+            found += 1;
+            try { process.kill(Number(entry), sig); } catch {}
           }
         } catch {}
       }
-    ' "\${RUN_ID}" >/dev/null 2>&1 || true
+      process.stdout.write(String(found));
+    ' "\${RUN_ID}" "SIGTERM" >/tmp/jean-ci-kill-"$$".cnt 2>/dev/null || true
+    if [ "$(cat /tmp/jean-ci-kill-"$$".cnt 2>/dev/null || echo 0)" -gt 0 ]; then
+      sleep 2
+      node -e '
+        const fs = require("node:fs");
+        const target = "JEAN_LOCAL_CI_RUN_ID=" + process.argv[1];
+        const selfPid = String(process.pid);
+        const parentPid = String(process.ppid);
+        for (const entry of fs.readdirSync("/proc")) {
+          if (!/^\\d+$/.test(entry) || entry === selfPid || entry === parentPid) continue;
+          try {
+            const env = fs.readFileSync("/proc/" + entry + "/environ");
+            if (env.includes(target)) {
+              try { process.kill(Number(entry), "SIGKILL"); } catch {}
+            }
+          } catch {}
+        }
+      ' "\${RUN_ID}" >/dev/null 2>&1 || true
+    fi
+    rm -f /tmp/jean-ci-kill-"$$".cnt >/dev/null 2>&1 || true
     git --git-dir="\${REMOTE_ROOT}/repo.git" worktree remove --force "\${WT_DIR}" >/dev/null 2>&1 || true
     rm -rf "\${WT_DIR}" >/dev/null 2>&1 || true
   fi
@@ -559,7 +708,7 @@ run_step() {
   echo "::JEAN_CI_STEP_START::\${id}"
   local t0 t1 elapsed rc=0
   t0=$(date +%s%3N)
-  if "$@"; then
+  if timeout -k 10 "\${STEP_TIMEOUT_SEC}" "$@" 9>&-; then
     t1=$(date +%s%3N)
     elapsed=$((t1 - t0))
     echo "::JEAN_CI_STEP_OK::\${id}::\${elapsed}"
@@ -649,10 +798,11 @@ function recordCiRun(stateDb, row) {
     stateDb.run(
         `
             INSERT INTO ci_runs (
-                repo, head_sha, profile, pr_number, ref_name, status_state,
+                repo, head_sha, profile, required_gates_fingerprint, pr_number, ref_name, status_state,
                 steps_passed, steps_total, failed_step, duration_ms, log_path, summary, completed_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(repo, head_sha, profile) DO UPDATE SET
+                required_gates_fingerprint = excluded.required_gates_fingerprint,
                 pr_number = excluded.pr_number,
                 ref_name = excluded.ref_name,
                 status_state = excluded.status_state,
@@ -668,6 +818,7 @@ function recordCiRun(stateDb, row) {
             row.repo,
             row.head_sha,
             row.profile,
+            row.required_gates_fingerprint ?? '',
             row.pr_number ?? null,
             row.ref_name ?? null,
             row.status_state,
@@ -682,6 +833,31 @@ function recordCiRun(stateDb, row) {
     );
 }
 
+function resolveSourceCheckoutForRepo(fullName, explicitSourceRepo, localRepoMap) {
+    if (typeof explicitSourceRepo === 'string' && explicitSourceRepo.trim()) {
+        return explicitSourceRepo.trim();
+    }
+    if (localRepoMap instanceof Map) {
+        if (localRepoMap.has(fullName)) {
+            return localRepoMap.get(fullName);
+        }
+        const lower = fullName.toLowerCase();
+        for (const [key, val] of localRepoMap.entries()) {
+            if (key.toLowerCase() === lower) {
+                return val;
+            }
+        }
+    }
+    const envSource = envOr('JEAN_LOCAL_CI_SOURCE_REPO', '').trim();
+    if (envSource && (!(localRepoMap instanceof Map) || localRepoMap.size === 0)) {
+        return envSource;
+    }
+    if (fullName.toLowerCase() === 'rough-in/platform') {
+        return path.join(HOMELAB_ROOT, 'projects', 'roughin-platform-stack');
+    }
+    throw new Error(`No local source checkout mapped for ${fullName}. Configure JEAN_PR_LOCAL_REPOS or pass sourceRepo.`);
+}
+
 /**
  * Push a commit SHA to `kruschdev`, run the 21-gate clean-room CI suite, and post status to GitHub.
  */
@@ -691,13 +867,15 @@ export async function runCleanRoomCiForCommit({
     prNumber = null,
     refName = null,
     profile = 'full',
+    requiredGates = undefined,
     force = false,
     postStatus = true,
     stateDb,
     authProvider,
     remoteHost = envOr('JEAN_LOCAL_CI_HOST', 'kruschdev'),
     remoteRoot = envOr('JEAN_LOCAL_CI_REMOTE_ROOT', '/dev/shm/roughin-local-ci'),
-    sourceRepo = envOr('JEAN_LOCAL_CI_SOURCE_REPO', path.join(HOMELAB_ROOT, 'projects', 'roughin-platform-stack')),
+    sourceRepo = undefined,
+    localRepoMap = parseLocalRepoMap(),
     pgPort = envInt('JEAN_LOCAL_CI_PG_PORT', 15435),
     timeoutMs = envInt('JEAN_LOCAL_CI_TIMEOUT_MS', 35 * 60 * 1000),
     logDir = envOr('JEAN_LOCAL_CI_LOG_DIR', path.join(HOMELAB_ROOT, 'scripts', 'logs', 'jean-local-ci')),
@@ -707,11 +885,15 @@ export async function runCleanRoomCiForCommit({
     bootstrapWorker = bootstrapRemoteCiWorker,
 }) {
     const { owner, repo, fullName } = parseRepoSlug(repoSlug);
+    const resolvedSourceRepo = resolveSourceCheckoutForRepo(fullName, sourceRepo, localRepoMap);
     const cleanSha = assertValidCommitSha(sha);
     const cleanHost = assertValidSshHost(remoteHost);
     const cleanRoot = assertSafeRemoteDataPath(remoteRoot);
     const cleanPort = assertValidPgPort(pgPort);
     const cleanProfile = assertValidProfile(profile);
+    const expectedGates = resolveRequiredGates(cleanProfile, requiredGates);
+    const requiredGatesFingerprint = computeRequiredGatesFingerprint(expectedGates);
+    const remoteTimeoutSec = Math.max(60, Math.ceil((Number(timeoutMs) || 2_100_000) / 1000));
     const parsedPr = prNumber !== null && prNumber !== undefined ? Number(prNumber) : null;
     if (parsedPr !== null && (!Number.isInteger(parsedPr) || parsedPr <= 0)) {
         throw new Error(`Invalid PR number: ${String(prNumber)}`);
@@ -719,8 +901,8 @@ export async function runCleanRoomCiForCommit({
 
     if (!force && stateDb) {
         const cached = stateDb.queryOne(
-            'SELECT * FROM ci_runs WHERE repo = ? AND head_sha = ? AND profile = ?',
-            [fullName, cleanSha, cleanProfile]
+            'SELECT * FROM ci_runs WHERE repo = ? AND head_sha = ? AND profile = ? AND required_gates_fingerprint = ?',
+            [fullName, cleanSha, cleanProfile, requiredGatesFingerprint]
         );
         if (cached && COMPLETED_STATES.has(cached.status_state)) {
             return {
@@ -756,13 +938,13 @@ export async function runCleanRoomCiForCommit({
     try {
         fs.mkdirSync(logDir, { recursive: true });
         try {
-            syncRunner('git', ['-C', sourceRepo, 'cat-file', '-e', `${cleanSha}^{commit}`], { stdio: 'ignore' });
+            syncRunner('git', ['-C', resolvedSourceRepo, 'cat-file', '-e', `${cleanSha}^{commit}`], { stdio: 'ignore' });
         } catch {
             try {
-                syncRunner('git', ['-C', sourceRepo, 'fetch', 'origin', cleanSha], { stdio: 'pipe' });
+                syncRunner('git', ['-C', resolvedSourceRepo, 'fetch', 'origin', cleanSha], { stdio: 'pipe' });
             } catch (fetchErr) {
                 if (parsedPr) {
-                    syncRunner('git', ['-C', sourceRepo, 'fetch', 'origin', `+refs/pull/${parsedPr}/head`], { stdio: 'pipe' });
+                    syncRunner('git', ['-C', resolvedSourceRepo, 'fetch', 'origin', `+refs/pull/${parsedPr}/head`], { stdio: 'pipe' });
                 } else {
                     throw fetchErr;
                 }
@@ -772,7 +954,7 @@ export async function runCleanRoomCiForCommit({
         const receivePackCmd = `env HOME=${cleanRoot}/home XDG_CONFIG_HOME=${cleanRoot}/home/.config GIT_CONFIG_GLOBAL=/dev/null git-receive-pack`;
         const pushArgs = [
             '-C',
-            sourceRepo,
+            resolvedSourceRepo,
             'push',
             `--receive-pack=${receivePackCmd}`,
             '--force',
@@ -806,39 +988,116 @@ export async function runCleanRoomCiForCommit({
         }
 
         const logStream = fs.createWriteStream(logPath, { flags: 'w', mode: 0o600 });
+        let logStreamError = null;
+        const pausedStreams = new Set();
+        const resumeAllPaused = () => {
+            for (const s of pausedStreams) {
+                try {
+                    if (!s.destroyed) s.resume();
+                } catch {
+                    // ignore
+                }
+            }
+            pausedStreams.clear();
+        };
+        const onLogDrain = () => {
+            resumeAllPaused();
+        };
+        const onLogError = (err) => {
+            logStreamError = err;
+            resumeAllPaused();
+        };
+        const onLogClose = () => {
+            logStream.removeListener('drain', onLogDrain);
+            resumeAllPaused();
+        };
+        logStream.on('drain', onLogDrain);
+        logStream.on('error', onLogError);
+        logStream.once('close', onLogClose);
         let sshResult;
         try {
             sshResult = await execRunner(
                 'ssh',
-                [...SSH_DEDICATED_OPTS, cleanHost, 'bash', '--noprofile', '--norc', '-s', '--', cleanRoot, cleanSha, String(cleanPort)],
+                [...SSH_DEDICATED_OPTS, cleanHost, 'bash', '--noprofile', '--norc', '-s', '--', cleanRoot, cleanSha, String(cleanPort), String(remoteTimeoutSec)],
                 {
                     timeoutMs,
                     input: REMOTE_CLEAN_ROOM_SCRIPT,
-                    onChunk: (chunk) => {
-                        logStream.write(scrubSensitiveText(chunk));
+                    onChunk: (chunk, stream) => {
+                        if (logStreamError || logStream.destroyed) return;
+                        const ok = logStream.write(scrubSensitiveText(chunk));
+                        if (!ok && stream && typeof stream.pause === 'function' && !stream.destroyed && !stream.readableEnded) {
+                            if (!pausedStreams.has(stream)) {
+                                pausedStreams.add(stream);
+                                stream.pause();
+                            }
+                        }
                     },
                 }
             );
         } finally {
-            await new Promise((res) => logStream.end(res));
+            logStream.removeListener('drain', onLogDrain);
+            resumeAllPaused();
+            await new Promise((resolve) => {
+                if (logStream.destroyed) {
+                    resolve();
+                    return;
+                }
+                const onDone = () => {
+                    logStream.removeListener('error', onDone);
+                    logStream.removeListener('finish', onDone);
+                    resolve();
+                };
+                logStream.once('error', onDone);
+                logStream.once('finish', onDone);
+                try {
+                    logStream.end();
+                } catch (endErr) {
+                    logStreamError = logStreamError || endErr;
+                    onDone();
+                }
+            });
+            logStream.removeListener('close', onLogClose);
+            logStream.removeListener('error', onLogError);
+        }
+        if (logStreamError) {
+            throw logStreamError;
         }
 
         const durationMs = Date.now() - startedAt;
-        const parsed = parseCiStepMarkers(sshResult.output);
-        const passed = sshResult.exitCode === 0 && !sshResult.timedOut && !parsed.failedStep;
-        const statusState = passed ? 'success' : 'failure';
+        const parsed = sshResult.parsedMarkers || parseCiStepMarkers(sshResult.output);
+        const missingRequiredGates = expectedGates
+            ? expectedGates.filter((gateId) => parsed.stepTimings[gateId]?.status !== 'ok')
+            : [];
+
+        const isInfraError = Boolean(
+            sshResult.timedOut ||
+            sshResult.exitCode === 255 ||
+            sshResult.exitCode === 75 ||
+            ((sshResult.exitCode === 124 || sshResult.exitCode === 137) && !parsed.failedStep) ||
+            (parsed.stepsTotal === 0 && !parsed.failedStep)
+        );
+        const coverageComplete = expectedGates
+            ? missingRequiredGates.length === 0
+            : (parsed.stepsTotal > 0 && parsed.stepsPassed > 0 && parsed.stepsSkipped === 0);
+        const passed = !isInfraError && sshResult.exitCode === 0 && !parsed.failedStep && coverageComplete;
+        const statusState = passed ? 'success' : (isInfraError ? 'error' : 'failure');
         const durationSec = (durationMs / 1000).toFixed(1);
         const description = passed
             ? `Passed ${parsed.stepsPassed}/${parsed.stepsTotal} CI gates on ${cleanHost} in ${durationSec}s.`
             : sshResult.timedOut
                 ? `Timed out after ${durationSec}s during clean-room CI on ${cleanHost}.`
-                : `Failed at gate "${parsed.failedStep || `exit_${sshResult.exitCode}`}" (${parsed.stepsPassed}/${parsed.stepsTotal} passed, ${durationSec}s).`;
+                : isInfraError
+                    ? `Local CI worker error (exit_${sshResult.exitCode}, ${parsed.stepsPassed}/${parsed.stepsTotal} steps, ${durationSec}s).`
+                    : !parsed.failedStep && sshResult.exitCode === 0 && !coverageComplete
+                        ? `Incomplete CI coverage: ${parsed.stepsPassed}/${parsed.stepsTotal} passed (missing: ${(missingRequiredGates.length > 0 ? missingRequiredGates.slice(0, 3).join(', ') : `${parsed.stepsSkipped} skipped`)}).`
+                        : `Failed at gate "${parsed.failedStep || `exit_${sshResult.exitCode}`}" (${parsed.stepsPassed}/${parsed.stepsTotal} passed, ${durationSec}s).`;
 
         if (stateDb) {
             recordCiRun(stateDb, {
                 repo: fullName,
                 head_sha: cleanSha,
                 profile: cleanProfile,
+                required_gates_fingerprint: requiredGatesFingerprint,
                 pr_number: parsedPr,
                 ref_name: refName,
                 status_state: statusState,
@@ -869,16 +1128,23 @@ export async function runCleanRoomCiForCommit({
             repo: fullName,
             sha: cleanSha,
             profile: cleanProfile,
+            requiredGatesFingerprint,
             prNumber: parsedPr,
             refName,
             statusState,
             durationMs,
             logPath,
+            missingRequiredGates,
             ...parsed,
         };
         return passed
             ? okEnvelope('jean.local_ci', description, data)
-            : errorEnvelope('JEAN_LOCAL_CI_FAILED', description, { ...data, tool: 'jean.local_ci' });
+            : errorEnvelope(
+                  statusState === 'error' ? 'JEAN_LOCAL_CI_ERROR' : 'JEAN_LOCAL_CI_FAILED',
+                  description,
+                  data,
+                  'jean.local_ci'
+              );
     } catch (err) {
         const durationMs = Date.now() - startedAt;
         const safeMsg = scrubSensitiveText(err?.message || String(err));
@@ -892,6 +1158,7 @@ export async function runCleanRoomCiForCommit({
                 repo: fullName,
                 head_sha: cleanSha,
                 profile: cleanProfile,
+                required_gates_fingerprint: requiredGatesFingerprint,
                 pr_number: parsedPr,
                 ref_name: refName,
                 status_state: 'error',
@@ -926,6 +1193,7 @@ export async function runCleanRoomCiForCommit({
 export async function sweepRepoLocalCi({
     repoSlug,
     profile = 'full',
+    requiredGates = undefined,
     maxPerSweep = envInt('JEAN_LOCAL_CI_MAX_PER_SWEEP', 1),
     force = false,
     postStatus = true,
@@ -937,9 +1205,11 @@ export async function sweepRepoLocalCi({
 }) {
     const { owner, repo, fullName } = parseRepoSlug(repoSlug);
     const cleanProfile = assertValidProfile(profile);
+    const expectedGates = resolveRequiredGates(cleanProfile, requiredGates);
+    const requiredGatesFingerprint = computeRequiredGatesFingerprint(expectedGates);
     const { token } = await authProvider.resolveForRepo(fullName);
 
-    const [branchRes, pullsRes] = await Promise.all([
+    const [branchRes, pullsFirstPageRes] = await Promise.all([
         githubGetJsonWithEtag({
             url: `${GITHUB_API_BASE}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches/main`,
             cacheKey: `${fullName}:branch:main`,
@@ -956,50 +1226,106 @@ export async function sweepRepoLocalCi({
         }),
     ]);
 
-    const candidates = [];
-    const seenShas = new Set();
-
-    const mainSha = branchRes.data?.commit?.sha;
-    if (typeof mainSha === 'string' && HEX_SHA_RE.test(mainSha)) {
-        seenShas.add(mainSha.toLowerCase());
-        candidates.push({
-            sha: mainSha.toLowerCase(),
-            prNumber: null,
-            refName: 'main',
-        });
+    const openPulls = Array.isArray(pullsFirstPageRes.data) ? [...pullsFirstPageRes.data] : [];
+    const nextPullsUrl = parseNextLinkHeader(pullsFirstPageRes.headers?.get?.('link'));
+    if (nextPullsUrl && stateDb) {
+        // Multi-page PR list: drop ETag cache so older pages stay visible when page 1 is unchanged
+        stateDb.run('DELETE FROM http_etags WHERE cache_key = ?', [`${fullName}:pulls:open`]);
     }
+    let pageUrl = nextPullsUrl;
+    let pageCount = 1;
+    const limit = Math.max(1, Number(maxPerSweep) || 1);
 
-    if (Array.isArray(pullsRes.data)) {
-        for (const pr of pullsRes.data) {
+    const isPendingCandidate = (sha) => {
+        if (force || !stateDb) return true;
+        const existing = stateDb.queryOne(
+            'SELECT status_state FROM ci_runs WHERE repo = ? AND head_sha = ? AND profile = ? AND required_gates_fingerprint = ?',
+            [fullName, sha, cleanProfile, requiredGatesFingerprint]
+        );
+        return !(existing && COMPLETED_STATES.has(existing.status_state));
+    };
+
+    const collectCandidates = (pullsArray) => {
+        const out = [];
+        const seen = new Set();
+        const mainSha = branchRes.data?.commit?.sha;
+        if (typeof mainSha === 'string' && HEX_SHA_RE.test(mainSha)) {
+            seen.add(mainSha.toLowerCase());
+            out.push({
+                sha: mainSha.toLowerCase(),
+                prNumber: null,
+                refName: 'main',
+            });
+        }
+        for (const pr of pullsArray) {
             if (pr?.draft) continue;
             const sha = pr?.head?.sha;
             if (typeof sha !== 'string' || !HEX_SHA_RE.test(sha)) continue;
             const cleanSha = sha.toLowerCase();
-            if (seenShas.has(cleanSha)) continue;
-            seenShas.add(cleanSha);
-            candidates.push({
+            if (seen.has(cleanSha)) continue;
+            seen.add(cleanSha);
+            out.push({
                 sha: cleanSha,
                 prNumber: pr.number,
                 refName: pr.head?.ref || `pr-${pr.number}`,
             });
         }
-    }
+        return out;
+    };
 
-    const pending = [];
-    for (const candidate of candidates) {
-        if (!force && stateDb) {
-            const existing = stateDb.queryOne(
-                'SELECT status_state FROM ci_runs WHERE repo = ? AND head_sha = ? AND profile = ?',
-                [fullName, candidate.sha, cleanProfile]
-            );
-            if (existing && COMPLETED_STATES.has(existing.status_state)) {
-                continue;
-            }
+    let candidates = collectCandidates(openPulls);
+    let pending = candidates.filter((c) => isPendingCandidate(c.sha));
+
+    let paginationError = null;
+    while (pageUrl && pageCount < MAX_PULL_PAGES && pending.length < limit) {
+        let nextRes;
+        try {
+            nextRes = await unwrapSafeFetch(fetchImpl, pageUrl, {
+                method: 'GET',
+                headers: buildGitHubHeaders(token),
+            });
+        } catch (err) {
+            paginationError = `Pagination fetch failed on page ${pageCount + 1}: ${scrubSensitiveText(err?.message || err)}`;
+            break;
         }
-        pending.push(candidate);
+        if (!nextRes.ok) {
+            const errBody = await readTextWithTimeout(nextRes, 5_000).catch(() => '');
+            paginationError = `Pagination HTTP ${nextRes.status} on page ${pageCount + 1}${errBody ? `: ${scrubSensitiveText(errBody).slice(0, 200)}` : ''}`;
+            break;
+        }
+        let morePulls;
+        try {
+            morePulls = await readJsonWithTimeout(nextRes, 10_000);
+        } catch (err) {
+            paginationError = `Pagination JSON parse failed on page ${pageCount + 1}: ${scrubSensitiveText(err?.message || err)}`;
+            break;
+        }
+        if (!Array.isArray(morePulls)) {
+            paginationError = `Pagination malformed payload on page ${pageCount + 1}: expected array`;
+            break;
+        }
+        if (morePulls.length === 0) break;
+        openPulls.push(...morePulls);
+        candidates = collectCandidates(openPulls);
+        pending = candidates.filter((c) => isPendingCandidate(c.sha));
+        pageUrl = parseNextLinkHeader(nextRes.headers?.get?.('link'));
+        pageCount += 1;
     }
 
-    const limit = Math.max(1, Number(maxPerSweep) || 1);
+    if (paginationError) {
+        const sweepSummary = `Sweep pagination error for ${fullName}: ${paginationError}`;
+        const sweepData = {
+            repo: fullName,
+            candidatesCount: candidates.length,
+            pendingCount: pending.length,
+            actionsCount: 0,
+            failedCount: 1,
+            paginationError,
+            results: [],
+        };
+        return errorEnvelope('JEAN_LOCAL_CI_SWEEP_FAILED', sweepSummary, sweepData, 'jean.local_ci_sweep');
+    }
+
     const results = [];
     for (const candidate of pending.slice(0, limit)) {
         const res = await runCommit({
@@ -1008,6 +1334,7 @@ export async function sweepRepoLocalCi({
             prNumber: candidate.prNumber,
             refName: candidate.refName,
             profile: cleanProfile,
+            ...(requiredGates !== undefined ? { requiredGates } : {}),
             force,
             postStatus,
             stateDb,
@@ -1018,17 +1345,24 @@ export async function sweepRepoLocalCi({
         results.push(res);
     }
 
-    return okEnvelope(
-        'jean.local_ci_sweep',
-        `Evaluated ${candidates.length} candidate(s), queued ${pending.length}, executed ${results.length} for ${fullName}`,
-        {
-            repo: fullName,
-            candidatesCount: candidates.length,
-            pendingCount: pending.length,
-            actionsCount: results.length,
-            results,
-        }
-    );
+    const failedResults = results.filter((r) => !r || r.ok === false);
+    const sweepSummary = `Evaluated ${candidates.length} candidate(s), queued ${pending.length}, executed ${results.length} for ${fullName}`;
+    const sweepData = {
+        repo: fullName,
+        candidatesCount: candidates.length,
+        pendingCount: pending.length,
+        actionsCount: results.length,
+        failedCount: failedResults.length,
+        results,
+    };
+    return failedResults.length === 0
+        ? okEnvelope('jean.local_ci_sweep', sweepSummary, sweepData)
+        : errorEnvelope(
+              'JEAN_LOCAL_CI_SWEEP_FAILED',
+              `${sweepSummary} (${failedResults.length} failed)`,
+              sweepData,
+              'jean.local_ci_sweep'
+          );
 }
 
 export function listRecentLocalCiRuns(stateDb, limit = 20) {
@@ -1127,7 +1461,17 @@ async function runCli() {
                     })
                 );
             }
-            console.log(JSON.stringify(okEnvelope('jean.local_ci_sweep', `Swept ${repos.length} repo(s)`, { repos: sweepResults }), null, 2));
+            const allOk = sweepResults.every((r) => r && r.ok !== false);
+            const sweepEnvelope = allOk
+                ? okEnvelope('jean.local_ci_sweep', `Swept ${repos.length} repo(s)`, { repos: sweepResults })
+                : errorEnvelope(
+                      'JEAN_LOCAL_CI_SWEEP_FAILED',
+                      `Swept ${repos.length} repo(s) with failures`,
+                      { repos: sweepResults },
+                      'jean.local_ci_sweep'
+                  );
+            console.log(JSON.stringify(sweepEnvelope, null, 2));
+            if (!allOk) process.exitCode = 1;
             return;
         }
 
@@ -1153,7 +1497,11 @@ async function runCli() {
                             authProvider,
                             ...remoteRootOverride,
                         });
-                        if (res.data?.actionsCount > 0) {
+                        if (!res || res.ok === false) {
+                            console.error(
+                                `[jean-local-ci] Sweep failed for ${slug}: ${scrubSensitiveText(res?.summary || res?.error?.message || 'unknown error')}`
+                            );
+                        } else if (res.data?.actionsCount > 0) {
                             console.log(`[jean-local-ci] ${res.summary}`);
                         }
                     } catch (err) {

@@ -1,7 +1,7 @@
 import { createPhase3 } from './phase3.js';
 import { createInferenceTimer, inferenceReviewParkMs, withInferenceWorkload } from '@krusch/toolkit/inference-scheduler';
 import { getHistory, saveHistory, pool } from './db.js';
-import { getMcpTools, callMcpTool, getConnectedServers, getMcpHealth, reconnectMissingMcpServers, initMcpClients } from './mcp-client.js';
+import { getMcpTools, callMcpTool, getConnectedServers, getMcpHealth, reconnectMissingMcpServers, initMcpClients, disconnectMcpClients } from './mcp-client.js';
 import { chat, resolveModelConfig } from '@krusch/toolkit/llm';
 import express from 'express';
 import crypto from 'crypto';
@@ -95,7 +95,8 @@ const _colabProbeState = {
     active: false,
     baseUrl: null,
     model: COLAB_BURST_MODEL,
-    inFlight: null
+    inFlight: null,
+    generation: 0
 };
 
 export function getBooleanEnv(name, defaultValue = false) {
@@ -107,6 +108,7 @@ export function getBooleanEnv(name, defaultValue = false) {
 }
 
 export function invalidateColabBurstCache() {
+    _colabProbeState.generation += 1;
     _colabProbeState.checkedAt = 0;
     _colabProbeState.active = false;
     _colabProbeState.baseUrl = null;
@@ -133,7 +135,8 @@ export async function resolveOpportunisticPersonaConfig({ isSweepPrompt = false,
     const now = Date.now();
     if (now - _colabProbeState.checkedAt >= COLAB_PROBE_TTL_MS) {
         if (!_colabProbeState.inFlight) {
-            _colabProbeState.inFlight = (async () => {
+            const probeGen = _colabProbeState.generation;
+            const probePromise = (async () => {
                 let foundUrl = null;
                 let foundModel = COLAB_BURST_MODEL;
                 for (const candidateUrl of COLAB_BURST_URLS) {
@@ -155,13 +158,18 @@ export async function resolveOpportunisticPersonaConfig({ isSweepPrompt = false,
                         // Tunnel not running on this candidate — continue silently
                     }
                 }
-                _colabProbeState.checkedAt = Date.now();
-                _colabProbeState.active = Boolean(foundUrl);
-                _colabProbeState.baseUrl = foundUrl;
-                _colabProbeState.model = foundModel;
+                if (probeGen === _colabProbeState.generation) {
+                    _colabProbeState.checkedAt = Date.now();
+                    _colabProbeState.active = Boolean(foundUrl);
+                    _colabProbeState.baseUrl = foundUrl;
+                    _colabProbeState.model = foundModel;
+                }
             })().finally(() => {
-                _colabProbeState.inFlight = null;
+                if (_colabProbeState.inFlight === probePromise) {
+                    _colabProbeState.inFlight = null;
+                }
             });
+            _colabProbeState.inFlight = probePromise;
         }
         await _colabProbeState.inFlight;
     }
@@ -554,6 +562,7 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
         };
         let finalResponse;
         let usedColabTeacher = personaTarget.isColabBurst;
+        let effectiveModel = personaTarget.model;
         try {
             console.log(`[DEBUG] Calling chat() (${prunedMessage.length} chars, provider=${personaTarget.config.provider}, complexity=${diffMeta.complexityScore})`);
             finalResponse = await chat(
@@ -567,10 +576,11 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
                     messages: sanitizeMessagesForOllama(synthesisMessages)
                 }
             );
-            console.log(`[DEBUG] chat() returned via ${finalResponse.routedModel || personaTarget.model}.`);
+            console.log(`[DEBUG] chat() returned via ${finalResponse.routedModel || effectiveModel}.`);
         } catch (e) {
             if (personaTarget.isColabBurst) {
                 usedColabTeacher = false;
+                effectiveModel = PERSONA_MODEL;
                 console.warn(`[Persona] Colab G4 tunnel unreachable mid-request (${e.message}). Falling back to local ${PERSONA_MODEL}...`);
                 invalidateColabBurstCache();
                 const fallbackPruned = prunePromptForContext(userMessage, isSweepPrompt ? 48000 : 32000);
@@ -599,13 +609,13 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
         }
         if (usedColabTeacher && finalResponse?.text) {
             recordTeacherSftTurn({
-                model: personaTarget.model,
+                model: effectiveModel,
                 systemPrompt: personaSystemPrompt,
                 userPrompt: prunedMessage,
                 assistantReply: finalResponse.text
             });
         }
-        await commitJeanStateTransition({ targetProject: diffMeta.targetProject, phase: diffMeta.phase, reply: finalResponse?.text || '', routedTierId: finalResponse?.routedTierId, routedModel: finalResponse?.routedModel || personaTarget.model, complexityScore: diffMeta.complexityScore, difficultyBand: diffMeta.difficultyBand });
+        await commitJeanStateTransition({ targetProject: diffMeta.targetProject, phase: diffMeta.phase, reply: finalResponse?.text || '', routedTierId: finalResponse?.routedTierId, routedModel: finalResponse?.routedModel || effectiveModel, complexityScore: diffMeta.complexityScore, difficultyBand: diffMeta.difficultyBand });
         return finalResponse.text || '';
     }
 
@@ -962,6 +972,7 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
     }
 
     let finalResponse;
+    let effectiveModel = personaTarget.model;
     try {
         console.log(`[DEBUG] Calling chat() with ${synthesisMessages.length} messages (complexity=${synthDiff.complexityScore}).`);
         finalResponse = await chat(
@@ -978,9 +989,10 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
                 messages: sanitizeMessagesForOllama(synthesisMessages)
             }
         );
-        console.log(`[DEBUG] chat() returned via ${finalResponse.routedModel || personaTarget.model}.`);
+        console.log(`[DEBUG] chat() returned via ${finalResponse.routedModel || effectiveModel}.`);
     } catch (e) {
         if (personaTarget.isColabBurst) {
+            effectiveModel = PERSONA_MODEL;
             console.warn(`[Persona] Colab G4 tunnel unreachable mid-request (${e.message}). Falling back to local ${PERSONA_MODEL}...`);
             invalidateColabBurstCache();
             finalResponse = await chat(
@@ -1012,7 +1024,7 @@ export async function chatTurn(conversationId, userMessage, { noTools = false } 
         phase: synthDiff.phase,
         reply: finalMsg.content,
         routedTierId: finalResponse.routedTierId,
-        routedModel: finalResponse.routedModel || personaTarget.model,
+        routedModel: finalResponse.routedModel || effectiveModel,
         complexityScore: synthDiff.complexityScore,
         difficultyBand: synthDiff.difficultyBand
     });
@@ -1082,6 +1094,12 @@ if (isMainModule) {
             .catch(err => {
                 console.error(err);
                 process.exitCode = 1;
+            })
+            .finally(async () => {
+                await Promise.allSettled([
+                    disconnectMcpClients(),
+                    typeof pool?.close === 'function' ? pool.close() : (typeof pool?.end === 'function' ? pool.end() : Promise.resolve()),
+                ]);
             });
     } else {
         const app = express();
@@ -1221,7 +1239,7 @@ if (isMainModule) {
                 // 1. Write active-emergency nugget for cross-system orientation
                 let persisted = false;
                 try {
-                    await callMcpTool('krusch_context_remember', {
+                    const rememberRes = await callMcpTool('krusch_context_remember', {
                         key: 'active-emergency',
                         content: JSON.stringify({
                             type,
@@ -1231,6 +1249,12 @@ if (isMainModule) {
                         }),
                         project: 'jean-sre'
                     });
+                    if (
+                        rememberRes?.isError === true ||
+                        (typeof rememberRes === 'string' && /^Error:/i.test(rememberRes.trim()))
+                    ) {
+                        throw new Error(typeof rememberRes === 'string' ? rememberRes : 'krusch_context_remember returned isError');
+                    }
                     persisted = true;
                     console.log(`[Trigger] Emergency nugget persisted to memory.`);
                 } catch (e) {

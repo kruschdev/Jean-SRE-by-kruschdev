@@ -35,11 +35,11 @@ const EXECUTOR_CONFIG = resolveModelConfig('executor', config);
 const THINKER_MODEL = envOr('PERSONA_MODEL', PERSONA_CONFIG.model, 'qwen4-35b-a3b:arete-wave82');
 const WORKER_MODEL = envOr('EXECUTOR_MODEL', EXECUTOR_CONFIG.model, 'qwen4-35b-a3b:arete-wave82');
 
-const thinkerNodeName = config.tasks?.persona?.node || 'kruschdev';
-const thinkerNode = config.nodes?.[thinkerNodeName]?.name || 'Dual RTX 2080 Ti NVLink';
+const thinkerNodeName = config.tasks?.persona?.node || 'kruschserv';
+const thinkerNode = config.nodes?.[thinkerNodeName]?.name || 'Dual RTX 3060 24GB';
 
-const workerNodeName = config.tasks?.executor?.node || 'kruschdev';
-const workerNode = config.nodes?.[workerNodeName]?.name || 'Dual RTX 2080 Ti NVLink';
+const workerNodeName = config.tasks?.executor?.node || 'kruschserv';
+const workerNode = config.nodes?.[workerNodeName]?.name || 'Dual RTX 3060 24GB';
 
 import { 
     HOMELAB_CONTEXT, 
@@ -1634,7 +1634,7 @@ function parseExecutableAction(taskStr, projectPath = HOMELAB_ROOT) {
             };
         }
         if (/^(?:krusch_git_)?dependency_graph\s+/i.test(shellCommand)) {
-            const target = shellCommand.replace(/^(?:krusch_git_)?dependency_graph\s+/i, '').trim().replace(/^[`'"]+|[`'"]+$/g, '');
+            const target = unwrapJsonArrayActionArg(shellCommand.replace(/^(?:krusch_git_)?dependency_graph\s+/i, ''), { preferLastOnPair: true });
             return {
                 kind: 'dependency_graph',
                 target,

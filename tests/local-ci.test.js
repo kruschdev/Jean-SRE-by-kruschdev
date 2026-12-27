@@ -6,9 +6,11 @@ import { test } from 'node:test';
 
 import {
     LOCAL_CI_STATUS_CONTEXT,
+    PROFILE_REQUIRED_GATES,
     assertSafeRemoteDataPath,
     assertValidCommitSha,
     assertValidSshHost,
+    computeRequiredGatesFingerprint,
     listRecentLocalCiRuns,
     openLocalCiStateDb,
     parseCiStepMarkers,
@@ -115,6 +117,7 @@ test('runCleanRoomCiForCommit handles pending -> success, cache hit, failure, an
         repoSlug: 'Rough-In/Platform',
         sha: shaSuccess,
         refName: 'main',
+        requiredGates: ['install', 'folio'],
         stateDb,
         authProvider,
         logDir: path.join(tmpDir, 'logs'),
@@ -141,6 +144,7 @@ test('runCleanRoomCiForCommit handles pending -> success, cache hit, failure, an
     const cachedRes = await runCleanRoomCiForCommit({
         repoSlug: 'Rough-In/Platform',
         sha: shaSuccess,
+        requiredGates: ['install', 'folio'],
         stateDb,
         authProvider,
         logDir: path.join(tmpDir, 'logs'),
@@ -153,6 +157,58 @@ test('runCleanRoomCiForCommit handles pending -> success, cache hit, failure, an
     });
     assert.equal(cachedRes.skipped, true);
     assert.equal(execCalls, 1);
+
+    // Expanded gate requirements must NOT satisfy cache from partial ['install', 'folio'] run
+    const expandedRes = await runCleanRoomCiForCommit({
+        repoSlug: 'Rough-In/Platform',
+        sha: shaSuccess,
+        requiredGates: ['install', 'folio', 'walls'],
+        stateDb,
+        authProvider,
+        logDir: path.join(tmpDir, 'logs'),
+        fetchImpl: mockFetch,
+        syncRunner: () => '',
+        execRunner: async () => {
+            execCalls += 1;
+            return {
+                exitCode: 0,
+                timedOut: false,
+                output: [
+                    '::JEAN_CI_STEP_START::install',
+                    '::JEAN_CI_STEP_OK::install::100',
+                    '::JEAN_CI_STEP_START::folio',
+                    '::JEAN_CI_STEP_OK::folio::100',
+                    '::JEAN_CI_STEP_START::walls',
+                    '::JEAN_CI_STEP_OK::walls::100',
+                ].join('\n'),
+            };
+        },
+    });
+    assert.equal(expandedRes.ok, true);
+    assert.equal(expandedRes.skipped, undefined);
+    assert.equal(execCalls, 2);
+
+    // Full 21-gate profile must also miss the 3-gate cache and fail when only partial gates ran
+    const fullMissRes = await runCleanRoomCiForCommit({
+        repoSlug: 'Rough-In/Platform',
+        sha: shaSuccess,
+        stateDb,
+        authProvider,
+        logDir: path.join(tmpDir, 'logs'),
+        fetchImpl: mockFetch,
+        syncRunner: () => '',
+        execRunner: async () => {
+            execCalls += 1;
+            return {
+                exitCode: 0,
+                timedOut: false,
+                output: '::JEAN_CI_STEP_START::install\n::JEAN_CI_STEP_OK::install::50\n',
+            };
+        },
+    });
+    assert.equal(fullMissRes.ok, false);
+    assert.equal(fullMissRes.tool, 'jean.local_ci');
+    assert.equal(execCalls, 3);
 
     postedStatuses.length = 0;
     const shaFail = '2222222222222222222222222222222222222222';
@@ -172,6 +228,7 @@ test('runCleanRoomCiForCommit handles pending -> success, cache hit, failure, an
         }),
     });
     assert.equal(failRes.ok, false);
+    assert.equal(failRes.tool, 'jean.local_ci');
     assert.equal(postedStatuses[0].state, 'pending');
     assert.equal(postedStatuses[1].state, 'failure');
     assert.match(postedStatuses[1].description, /Failed at gate "walls"/);
@@ -206,6 +263,7 @@ test('runCleanRoomCiForCommit handles pending -> success, cache hit, failure, an
         repoSlug: 'Rough-In/Platform',
         sha: shaReboot,
         remoteRoot: '/dev/shm/roughin-local-ci',
+        requiredGates: ['install'],
         stateDb,
         authProvider,
         logDir: path.join(tmpDir, 'logs'),
@@ -278,17 +336,18 @@ test('sweepRepoLocalCi uses ETag 304 cache and prioritizes main HEAD within maxP
         );
     };
 
+    const fullFingerprint = computeRequiredGatesFingerprint(PROFILE_REQUIRED_GATES.full);
     const executed = [];
     const fakeRunCommit = async ({ sha, prNumber, refName }) => {
         executed.push({ sha, prNumber, refName });
         stateDb.run(
             `
                 INSERT INTO ci_runs (
-                    repo, head_sha, profile, pr_number, ref_name, status_state,
+                    repo, head_sha, profile, required_gates_fingerprint, pr_number, ref_name, status_state,
                     steps_passed, steps_total, failed_step, duration_ms, log_path, summary, completed_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             `,
-            ['Rough-In/Platform', sha, 'full', prNumber, refName, 'success', 21, 21, null, 1000, '', 'ok', Date.now()]
+            ['Rough-In/Platform', sha, 'full', fullFingerprint, prNumber, refName, 'success', 21, 21, null, 1000, '', 'ok', Date.now()]
         );
         return { ok: true, sha };
     };

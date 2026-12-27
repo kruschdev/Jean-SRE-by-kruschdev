@@ -47,6 +47,7 @@ const VERIFY_SCRIPT_RE = /^[A-Za-z0-9:_-]+$/;
 const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__)\/|(?:\.(?:test|spec)\.[cm]?[jt]sx?)$/i;
 const STATIC_ONLY_RULES = new Set([
     'SECRET-LEAK-GUARD',
+    'ZERO-LEAK-SECRET',
     'SEALED-BASELINE-IMMUTABILITY',
     'MANIFEST-PRIVATE-GUARD',
     'MANIFEST-LICENSE-GUARD',
@@ -321,7 +322,7 @@ export function applySearchReplaceEdits({
         if (typeof search !== 'string' || search.length === 0) {
             throw new Error(`Edit for ${file} requires a non-empty search string`);
         }
-        if (typeof replace !== 'string' || replace === search || replace.length > MAX_EDIT_CHARS_SAFE(MAX_REPLACE_CHARS)) {
+        if (typeof replace !== 'string' || replace === search || replace.length > MAX_REPLACE_CHARS) {
             throw new Error(`Invalid replace string for ${file}`);
         }
         if ((secretRe && secretRe.test(replace)) || scrubSensitiveText(replace) !== replace) {
@@ -371,10 +372,6 @@ export function applySearchReplaceEdits({
     }
 
     return { appliedFiles, originals };
-}
-
-function MAX_EDIT_CHARS_SAFE(limit) {
-    return limit;
 }
 
 /**
@@ -885,7 +882,7 @@ export async function stagePrFixes({
     cmdTimeoutMs = envInt('JEAN_PR_FIX_CMD_TIMEOUT_MS', 120_000),
     stagedDir = path.join(PROJECT_ROOT, 'data', 'staged-fixes'),
     model = envOr('JEAN_PR_PRIMARY_MODEL', DEFAULT_PRIMARY_MODEL),
-    apiUrl = resolveFixerApiUrl(),
+    apiUrl = undefined,
     telemetryEnabled = process.env.JEAN_PR_TELEMETRY === '1',
     symwalStoreDir = envOr('JEAN_SYMWAL_STORE_DIR', ''),
     chatJsonFn = chatJson,
@@ -924,14 +921,17 @@ export async function stagePrFixes({
     const findingBudget = Math.min(6, Math.max(1, Number(maxFindings) || 3));
     const retryBudget = Math.min(3, Math.max(1, Number(maxRetries) || 2));
     const strippedEnv = buildStrippedExecEnv();
-    const isExplicitNonFleet = !/^https?:\/\/(?:192\.168\.1\.225|10\.10\.10\.2|100\.105\.135\.121|127\.0\.0\.1|localhost)(?::18080)?(?:\/|$)/i.test(String(apiUrl || '').trim());
+    const hasExplicitApiUrl = apiUrl !== undefined && String(apiUrl).trim() !== '';
+    const baseApiUrl = hasExplicitApiUrl ? apiUrl : resolveFixerApiUrl();
+    const fallbackApiUrl = normalizeCompletionsUrl(baseApiUrl);
     const effectiveApiUrl = chatJsonFn === chatJson
         ? normalizeCompletionsUrl(await resolveColabOrSecondChairUrl({
-            fallbackUrl: apiUrl,
+            fallbackUrl: baseApiUrl,
             model,
-            explicit: isExplicitNonFleet,
+            explicit: hasExplicitApiUrl,
         }))
-        : normalizeCompletionsUrl(apiUrl);
+        : fallbackApiUrl;
+    let activeApiUrl = effectiveApiUrl;
     const symwalGuardrails = symwalStoreDir
         ? readSymwalPrGuardrails({
             modelId: model,
@@ -993,24 +993,48 @@ export async function stagePrFixes({
                             {
                                 provider: 'ollama',
                                 model,
-                                apiUrl: effectiveApiUrl,
+                                apiUrl: activeApiUrl,
                                 temperature: 0,
                                 maxTokens: 6144,
                                 timeout: 120_000,
                             }
                         );
                     } catch (err) {
-                        feedback = err?.message || String(err);
-                        if (attempt === retryBudget) {
-                            resolvedStatus = {
-                                findingId: finding.id,
-                                file: finding.file,
-                                rule: finding.rule,
-                                status: 'failed',
-                                reason: scrubSensitiveText(feedback).slice(0, 300),
-                            };
+                        const isConnErr = /fetch failed|ECONN|ENOTFOUND|EHOSTUNREACH|EPIPE|reset|socket|timed?\s*out|timeout|HTTP 5\d\d/i.test(
+                            `${err?.name || ''} ${err?.code || ''} ${err?.message || ''} ${err?.cause?.code || ''}`
+                        );
+                        if (activeApiUrl !== fallbackApiUrl && isConnErr) {
+                            activeApiUrl = fallbackApiUrl;
+                            try {
+                                response = await chatJsonFn(
+                                    FIXER_PROMPT,
+                                    prompt,
+                                    {
+                                        provider: 'ollama',
+                                        model,
+                                        apiUrl: fallbackApiUrl,
+                                        temperature: 0,
+                                        maxTokens: 6144,
+                                        timeout: 120_000,
+                                    }
+                                );
+                            } catch (fallbackErr) {
+                                err = fallbackErr;
+                            }
                         }
-                        continue;
+                        if (!response) {
+                            feedback = err?.message || String(err);
+                            if (attempt === retryBudget) {
+                                resolvedStatus = {
+                                    findingId: finding.id,
+                                    file: finding.file,
+                                    rule: finding.rule,
+                                    status: 'failed',
+                                    reason: scrubSensitiveText(feedback).slice(0, 300),
+                                };
+                            }
+                            continue;
+                        }
                     }
 
                     if (!response?.canFix || !Array.isArray(response.edits) || response.edits.length === 0) {

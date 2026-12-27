@@ -93,8 +93,23 @@ const DEFAULT_MCP_TOOL_TIMEOUT_MS = 60_000;
 const MIN_MCP_TOOL_TIMEOUT_MS = 1_000;
 const MAX_MCP_TOOL_TIMEOUT_MS = 120_000;
 
+export class McpToolError extends Error {
+  constructor(message, { toolName = '', serverName = '' } = {}) {
+    super(message);
+    this.name = 'McpToolError';
+    this.isMcpToolError = true;
+    this.toolName = toolName;
+    this.serverName = serverName;
+  }
+}
+
 export function resolveToolCallTimeoutMs(rawTimeoutMs) {
-  const parsed = Number(rawTimeoutMs);
+  let parsed = NaN;
+  if (typeof rawTimeoutMs === 'number') {
+    parsed = rawTimeoutMs;
+  } else if (typeof rawTimeoutMs === 'string' && /^\s*\d+(?:\.\d+)?\s*$/.test(rawTimeoutMs)) {
+    parsed = Number(rawTimeoutMs.trim());
+  }
   if (!Number.isFinite(parsed) || parsed <= 0) {
     return DEFAULT_MCP_TOOL_TIMEOUT_MS;
   }
@@ -107,6 +122,7 @@ export class McpClientManager {
     this.connecting = Object.create(null);
     this.serverConfigs = Object.create(null); // Map of name -> { command, args, env, cwd, timeoutMs, required }
     this.lastConnectAttemptMs = Object.create(null);
+    this._connectGeneration = 0;
   }
 
   registerServer(name, { command, args = [], env = {}, cwd = undefined, timeoutMs = 15000, required = false } = {}) {
@@ -192,6 +208,7 @@ export class McpClientManager {
 
     const validated = validateMcpSpawnConfig(command, args, cwd);
     const childEnv = buildMcpChildEnv(env, process.env);
+    const gen = this._connectGeneration;
 
     const runPromise = (async () => {
       let transport = null;
@@ -237,14 +254,14 @@ export class McpClientManager {
 
         try {
           await client.connect(transport);
-          if (timedOut) {
+          if (timedOut || gen !== this._connectGeneration) {
             await client.close().catch(() => {});
             return;
           }
 
           // Fetch tools
           const toolsResponse = await client.listTools();
-          if (timedOut) {
+          if (timedOut || gen !== this._connectGeneration) {
             await client.close().catch(() => {});
             return;
           }
@@ -253,7 +270,9 @@ export class McpClientManager {
           this.clients[name] = { client, tools };
           console.log(`[MCP] Connected to ${name} (${tools.length} tools available)`);
         } catch (err) {
-          this.lastConnectAttemptMs[name] = Date.now();
+          if (gen === this._connectGeneration) {
+            this.lastConnectAttemptMs[name] = Date.now();
+          }
           await client.close().catch(() => {});
           if (transport && typeof transport.close === 'function') {
             Promise.resolve(transport.close()).catch(() => {});
@@ -265,7 +284,9 @@ export class McpClientManager {
       const timeoutPromise = new Promise((_, reject) => {
         timer = setTimeout(() => {
           timedOut = true;
-          this.lastConnectAttemptMs[name] = Date.now();
+          if (gen === this._connectGeneration) {
+            this.lastConnectAttemptMs[name] = Date.now();
+          }
           if (transport && typeof transport.close === 'function') {
             Promise.resolve(transport.close()).catch(() => {});
           }
@@ -284,7 +305,9 @@ export class McpClientManager {
     try {
       await runPromise;
     } finally {
-      delete this.connecting[name];
+      if (this.connecting[name] === runPromise) {
+        delete this.connecting[name];
+      }
     }
   }
 
@@ -460,12 +483,13 @@ export class McpClientManager {
       .filter(Boolean)
       .join('\n') || (result?.structuredContent !== undefined ? JSON.stringify(result.structuredContent) : '');
     if (result?.isError) {
-      return `Error: ${text || 'MCP tool returned an error with no message'}`;
+      throw new McpToolError(text || 'MCP tool returned an error with no message', { toolName, serverName });
     }
     return text;
   }
 
   async disconnectAll() {
+    this._connectGeneration += 1;
     const entries = Object.values(this.clients);
     this.clients = Object.create(null);
     this.connecting = Object.create(null);
@@ -663,7 +687,7 @@ async function _doInitMcpClients() {
             env: srvEnv,
             cwd: srvCwd,
             timeoutMs: srvTimeout,
-            required: srvCfg.required !== false,
+            required: srvCfg.required === true,
           });
           try {
             await mcpManager.connect(srvName, srvCfg.command, srvArgs, srvEnv, srvCwd, srvTimeout);
@@ -711,8 +735,8 @@ export function getMcpHealth() {
     return mcpManager.getHealth();
 }
 
-export function getMissingMcpServers() {
-    return mcpManager.getHealth().missing;
+export async function disconnectMcpClients() {
+    return mcpManager.disconnectAll();
 }
 
 export async function reconnectMissingMcpServers(opts = {}) {

@@ -403,6 +403,21 @@ export function openReviewStateDb(dbPath = path.join(PROJECT_ROOT, 'data', 'pr-r
     return handle;
 }
 
+export async function unwrapSafeFetch(fetchImpl, url, init) {
+    const result = await fetchImpl(url, init);
+    if (result && typeof result === 'object') {
+        if (result.data && typeof result.data === 'object' && result.data.response) {
+            return result.data.response;
+        }
+        if (result.ok === false && result.error && typeof result.error === 'object' && typeof result.error.message === 'string') {
+            const err = new Error(result.error.message);
+            if (result.error.code) err.code = result.error.code;
+            throw err;
+        }
+    }
+    return result;
+}
+
 /**
  * Create a GitHub API client supporting either GitHub App credentials or `gh` CLI / PAT fallback.
  *
@@ -416,6 +431,7 @@ export function createGitHubAuthProvider({
     fallbackToken = envOr('JEAN_GITHUB_TOKEN', null),
     fetchImpl = safeFetch,
 } = {}) {
+    const request = (url, init) => unwrapSafeFetch(fetchImpl, url, init);
     const installationCache = new Map();
     let cachedAppCreds = null;
     let cachedAppCredsMtimeMs = -1;
@@ -461,13 +477,13 @@ export function createGitHubAuthProvider({
                 return cached;
             }
             const appJwt = mintGitHubAppJwt({ appId: appCreds.appId, privateKeyPem: appCreds.pem });
-            const instRes = await fetchImpl(`${GITHUB_API_BASE}/repos/${owner}/${repo}/installation`, {
+            const instRes = await request(`${GITHUB_API_BASE}/repos/${owner}/${repo}/installation`, {
                 method: 'GET',
                 headers: buildGitHubHeaders(appJwt),
             });
             if (instRes.ok) {
                 const instData = await readJsonWithTimeout(instRes, 10_000);
-                const tokRes = await fetchImpl(
+                const tokRes = await request(
                     `${GITHUB_API_BASE}/app/installations/${encodeURIComponent(String(instData.id))}/access_tokens`,
                     {
                         method: 'POST',
@@ -515,7 +531,7 @@ export function createGitHubAuthProvider({
         if (cachedViewerToken !== token) {
             cachedViewerLogin = null;
             cachedViewerToken = token;
-            const userRes = await fetchImpl(`${GITHUB_API_BASE}/user`, {
+            const userRes = await request(`${GITHUB_API_BASE}/user`, {
                 method: 'GET',
                 headers: buildGitHubHeaders(token),
             });
@@ -673,15 +689,26 @@ export function runDeterministicDiffGuards(
     return findings;
 }
 
-function normalizeFindingList(rawFindings) {
+const SEVERITY_ALIAS_MAP = Object.freeze({
+    CRITICAL: 'CRITICAL',
+    HIGH: 'CRITICAL',
+    BLOCKER: 'CRITICAL',
+    ERROR: 'CRITICAL',
+    SEVERE: 'CRITICAL',
+    WARNING: 'WARNING',
+    MEDIUM: 'WARNING',
+    MODERATE: 'WARNING',
+    NIT: 'NIT',
+});
+
+export function normalizeFindingList(rawFindings) {
     if (!Array.isArray(rawFindings)) return [];
-    const validSeverities = new Set(['CRITICAL', 'WARNING', 'NIT']);
     return rawFindings
         .filter((f) => f && typeof f === 'object' && typeof f.description === 'string' && f.description.trim().length > 0)
         .map((f) => {
-            const sev = String(f.severity || 'NIT').toUpperCase();
+            const sev = String(f.severity || 'NIT').trim().toUpperCase();
             return {
-                severity: validSeverities.has(sev) ? sev : 'NIT',
+                severity: SEVERITY_ALIAS_MAP[sev] || 'NIT',
                 file: typeof f.file === 'string' && f.file.trim() ? f.file.trim() : 'general',
                 rule: typeof f.rule === 'string' && f.rule.trim() ? f.rule.trim() : 'CODE-REVIEW',
                 description: f.description.trim(),
@@ -1005,10 +1032,11 @@ async function runReviewChecks({
     } = {
         ...reviewSettings(), ...options,
     };
-    const isExplicitNonFleet = Boolean(
-        options.secondChairUrl &&
-        !/^https?:\/\/(?:192\.168\.1\.225|10\.10\.10\.2|100\.105\.135\.121)(?::18080)?(?:\/|$)/i.test(String(options.secondChairUrl).trim())
-    );
+    const isExplicitNonFleet =
+        options.hasExplicitSecondChairUrl === true
+        || (options.hasExplicitSecondChairUrl !== false
+            && options.secondChairUrl !== undefined
+            && String(options.secondChairUrl).trim() !== '');
     const effectiveSecondChairUrl = chatJsonFn === chatJson
         ? await resolveColabOrSecondChairUrl({
             fallbackUrl: secondChairUrl,
@@ -1016,6 +1044,7 @@ async function runReviewChecks({
             explicit: isExplicitNonFleet,
         })
         : secondChairUrl;
+    let activeSecondChairUrl = effectiveSecondChairUrl;
     const fullDiff = String(diffText || '');
     const findings = runDeterministicDiffGuards(fullDiff, { isPrivateRepo, protectedPatterns });
     if (omittedPatchEntries.length > 0) {
@@ -1136,10 +1165,25 @@ async function runReviewChecks({
                     sliceUtf16Safe(applied ? compact.body : pr.body, 2500), governance, batch.text,
                 ].join('\n\n');
                 inputChars = input.length;
-                response = await ask(PRIMARY_PROMPT, input, {
-                    provider: 'ollama', model: primaryModel, apiUrl: normalizeCompletionsUrl(effectiveSecondChairUrl),
-                    temperature: 0.2,
-                }, index);
+                try {
+                    response = await ask(PRIMARY_PROMPT, input, {
+                        provider: 'ollama', model: primaryModel, apiUrl: normalizeCompletionsUrl(activeSecondChairUrl),
+                        temperature: 0.2,
+                    }, index);
+                } catch (primaryErr) {
+                    const isConnErr = /fetch failed|ECONN|ENOTFOUND|EHOSTUNREACH|EPIPE|reset|socket|timed?\s*out|timeout|HTTP 5\d\d/i.test(
+                        `${primaryErr?.name || ''} ${primaryErr?.code || ''} ${primaryErr?.message || ''} ${primaryErr?.cause?.code || ''}`
+                    );
+                    if (activeSecondChairUrl !== secondChairUrl && isConnErr) {
+                        activeSecondChairUrl = secondChairUrl;
+                        response = await ask(PRIMARY_PROMPT, input, {
+                            provider: 'ollama', model: primaryModel, apiUrl: normalizeCompletionsUrl(secondChairUrl),
+                            temperature: 0.2,
+                        }, index);
+                    } else {
+                        throw primaryErr;
+                    }
+                }
             }
         } catch (error) {
             if (!retryableReviewError(error)) throw error;
@@ -1727,8 +1771,7 @@ export async function reviewPullRequest({
     // safeFetch reports transport success even for HTTP errors. Inspect the
     // underlying GitHub response for the diff, source, reviews and statuses.
     async function fetchImpl(url, init) {
-        const result = await request(url, init);
-        return result.data?.response ?? result;
+        return unwrapSafeFetch(request, url, init);
     }
 
     const prNum = Number(prNumber);
@@ -1972,6 +2015,7 @@ export async function reviewPullRequest({
         const before = countReviewProgress(cache?.progress);
         const audit = await runChairAudit({
             ...settings,
+            hasExplicitSecondChairUrl: false,
             pr,
             diffText,
             omittedPatchEntries,
@@ -2220,10 +2264,11 @@ export async function sweepOpenPullRequests({
     protectedPatterns = resolveProtectedPatterns(),
     localRepoMap = parseLocalRepoMap(),
     gitSyncRunner = defaultGitSyncRunner,
-    fetchImpl = safeFetch,
+    fetchImpl: rawFetchImpl = safeFetch,
     chatJsonFn = chatJson,
     systemOneFn = systemOne,
 }) {
+    const fetchImpl = (url, init) => unwrapSafeFetch(rawFetchImpl, url, init);
     const results = [];
     for (const slug of repos) {
         let parsedRepo;
@@ -2344,6 +2389,33 @@ export async function sweepOpenPullRequests({
                     stateDb.run('DELETE FROM http_etags WHERE cache_key = ?', [
                         `verification:v1:${fullName}#${Number(prItem.number)}`,
                     ]);
+                    try {
+                        const retryRes = await reviewPullRequest({
+                            repoSlug: fullName,
+                            prNumber: prItem.number,
+                            stateDb,
+                            authProvider,
+                            force: true,
+                            resume: false,
+                            dryRun,
+                            memoryEnabled,
+                            suggestionsEnabled,
+                            telemetryEnabled,
+                            symwalStoreDir,
+                            contextEngine,
+                            projectMap,
+                            protectedPatterns,
+                            localRepoMap,
+                            gitSyncRunner,
+                            fetchImpl,
+                            chatJsonFn,
+                            systemOneFn,
+                        });
+                        results.push(retryRes);
+                        continue;
+                    } catch (retryErr) {
+                        err = retryErr;
+                    }
                 }
                 results.push(
                     errorEnvelope(
@@ -2465,7 +2537,8 @@ export async function runGitHubAppManifestBootstrap({
                             res.end('Invalid OAuth state or missing manifest code.');
                             return;
                         }
-                        const convRes = await fetchImpl(
+                        const convRes = await unwrapSafeFetch(
+                            fetchImpl,
                             `${GITHUB_API_BASE}/app-manifests/${encodeURIComponent(code)}/conversions`,
                             {
                                 method: 'POST',
