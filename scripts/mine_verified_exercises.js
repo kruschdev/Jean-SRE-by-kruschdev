@@ -44,6 +44,7 @@ function parseCliArgs(argv) {
         leanProject: path.join(HOMELAB_ROOT, 'projects/pascal-formal-kernel'),
         jstsDir: path.join(HOMELAB_ROOT, 'lib'),
         limit: 10,
+        maxContextChars: 20_000,
         verifyReference: false,
         out: '',
         splitDir: '',
@@ -64,6 +65,12 @@ function parseCliArgs(argv) {
                 throw new Error(`Flag --limit requires a positive integer, got "${raw}".`);
             }
             opts.limit = Number.parseInt(raw, 10);
+        } else if (arg === '--max-context-chars') {
+            const raw = requireFlagValue(argv, i++, arg);
+            if (!/^\d+$/.test(raw)) {
+                throw new Error(`Flag --max-context-chars requires a non-negative integer, got "${raw}".`);
+            }
+            opts.maxContextChars = Number.parseInt(raw, 10);
         } else if (arg === '--verify-reference') opts.verifyReference = true;
         else if (arg === '--out') opts.out = path.resolve(requireFlagValue(argv, i++, arg));
         else if (arg === '--split-dir') opts.splitDir = path.resolve(requireFlagValue(argv, i++, arg));
@@ -142,6 +149,8 @@ function main() {
         domain: opts.domain,
         verifyReference: opts.verifyReference,
         dryRun: !opts.out && !opts.splitDir,
+        maxContextChars: opts.maxContextChars,
+        compactedExercises: 0,
         domains: {},
     };
 
@@ -154,6 +163,7 @@ function main() {
                 extractLeanExercisesFromSource(fs.readFileSync(opts.leanDir, 'utf8'), {
                     relPath: path.relative(opts.leanProject, opts.leanDir).replace(/\\/g, '/'),
                     privacyScope: 'local',
+                    maxContextChars: opts.maxContextChars,
                 }),
                 opts.limit
             )
@@ -161,7 +171,9 @@ function main() {
                 baseDir: opts.leanProject,
                 privacyScope: 'local',
                 limitParents: opts.limit,
+                maxContextChars: opts.maxContextChars,
             });
+        report.compactedExercises += extracted.exercises.filter((e) => e.contextCompacted).length;
         const stats = {
             filesScanned: extracted.filesScanned,
             parents: extracted.parents.length,
@@ -199,6 +211,7 @@ function main() {
                 extractJsTsExercisesFromSource(fs.readFileSync(opts.jstsDir, 'utf8'), {
                     relPath: path.basename(opts.jstsDir),
                     privacyScope: 'portable',
+                    maxContextChars: opts.maxContextChars,
                 }),
                 opts.limit
             )
@@ -206,7 +219,9 @@ function main() {
                 baseDir: opts.jstsDir,
                 privacyScope: 'portable',
                 limitParents: opts.limit,
+                maxContextChars: opts.maxContextChars,
             });
+        report.compactedExercises += extracted.exercises.filter((e) => e.contextCompacted).length;
         const stats = {
             filesScanned: extracted.filesScanned,
             parents: extracted.parents.length,
@@ -333,6 +348,8 @@ function main() {
             seed: opts.seed,
             domain: opts.domain,
             privacyScope,
+            maxContextChars: opts.maxContextChars,
+            compactedExercises: report.compactedExercises,
             domains: report.domains,
             dedup: report.dedup,
             splits: report.splits,

@@ -11,6 +11,8 @@ import {
     stripJsCommentsAndStrings,
     extractLeanExercisesFromSource,
     buildLeanRepairExercise,
+    buildCompactLeanPromptContext,
+    buildCompactJsPromptContext,
     verifyLeanCandidate,
     extractJsTsExercisesFromSource,
     buildJsTsRepairExercise,
@@ -1168,4 +1170,69 @@ test('eval_checkpoint_riemann CLI evaluates single and paired snake_case JSONL, 
     fs.symlinkSync(targetFile, linkOut);
     assert.throws(() => runEvalCli(['--attempts', tunedSkillFile, '--out', linkOut]), /symlink/i);
     assert.throws(() => runEvalCli(['--attempts', badFile]), /boolean/i);
+});
+
+test('compact prompt context windowing shrinks large JS/TS and Lean prompts while keeping verification lossless', () => {
+    const imports = "import path from 'node:path';\nimport fs from 'node:fs';\n\n";
+    const padBefore = Array.from({ length: 400 }, (_, i) => `const _padBefore${i} = ${i}; // padding line for context test`).join('\n') + '\n';
+    const targetFn = [
+        'export function computeScaled(x, y, factor) {',
+        '  const base = Math.max(0, x + y);',
+        '  const scaled = base * factor;',
+        '  const rounded = Math.round(scaled);',
+        '  return Math.min(1000, rounded);',
+        '}',
+    ].join('\n');
+    const padAfter = '\n' + Array.from({ length: 300 }, (_, i) => `export const _tail${i} = ${i}; // trailing padding line`).join('\n') + '\n';
+    const bigJs = `${imports}${padBefore}${targetFn}${padAfter}`;
+    assert.ok(bigJs.length > 30_000);
+
+    const extracted = extractJsTsExercisesFromSource(bigJs, { relPath: 'big.js', maxContextChars: 4000 });
+    const whole = extracted.exercises.find((e) => e.format === 'whole');
+    const plan = extracted.exercises.find((e) => e.format === 'plan');
+    const resume = extracted.exercises.find((e) => e.format === 'resume');
+    assert.ok(whole && plan && resume);
+    assert.equal(whole.contextCompacted, true);
+    assert.ok(whole.promptSource.length <= 4500, `expected compact promptSource, got ${whole.promptSource.length}`);
+    assert.match(whole.promptSource, /import path from 'node:path';/);
+    assert.match(whole.promptSource, /omitted earlier context/);
+    assert.match(whole.promptSource, /omitted trailing context/);
+    assert.match(whole.promptSource, /export function computeScaled\(x, y, factor\)/);
+    assert.match(whole.promptSource, /\/\* \?IMPL \*\//);
+
+    // No duplicated padding lines
+    const beforeMatches = whole.promptSource.match(/const _padBefore399 = 399;/g) || [];
+    assert.equal(beforeMatches.length, 1);
+
+    // Verification still operates on full unmodified prefixBeforeBody/suffixAfterBody
+    assert.equal(whole.prefixBeforeBody.length > 15_000, true);
+    assert.equal(verifyJsTsCandidate(whole, whole.referenceSolution, { relPath: 'big.js' }).ok, true);
+    assert.equal(verifyJsTsCandidate(plan, plan.referenceAnswer, { relPath: 'big.js' }).ok, true);
+    assert.equal(verifyJsTsCandidate(resume, resume.referenceAnswer, { relPath: 'big.js' }).ok, true);
+
+    // Lean compact context preserves imports/namespace + theorem header while keeping full prefixBeforeProof
+    const leanHeader = 'import Std\nnamespace Demo.Compact\n';
+    const leanPad = Array.from({ length: 400 }, (_, i) => `def helper_${i} : Nat := ${i} -- padding lemma context`).join('\n') + '\n';
+    const leanThm = 'theorem target_thm (n : Nat) : n = n := by\n  rfl\n';
+    const bigLean = `${leanHeader}${leanPad}${leanThm}`;
+    assert.ok(bigLean.length > 20_000);
+    const leanRes = extractLeanExercisesFromSource(bigLean, { relPath: 'Compact.lean', maxContextChars: 4000 });
+    const leanWhole = leanRes.exercises.find((e) => e.format === 'whole');
+    assert.ok(leanWhole);
+    assert.equal(leanWhole.contextCompacted, true);
+    assert.ok(leanWhole.promptSource.length <= 4500, `expected compact Lean prompt, got ${leanWhole.promptSource.length}`);
+    assert.match(leanWhole.promptSource, /import Std/);
+    assert.match(leanWhole.promptSource, /namespace Demo\.Compact/);
+    assert.match(leanWhole.promptSource, /-- \.\.\. omitted earlier context \.\.\./);
+    assert.match(leanWhole.promptSource, /theorem target_thm \(n : Nat\) : n = n := \?PROOF/);
+    assert.equal(leanWhole.prefixBeforeProof.length > 15_000, true);
+
+    // Direct helper sanity when maxContextChars = 0 (disabled)
+    assert.equal(buildCompactJsPromptContext(bigJs, bigJs.indexOf('export function'), bigJs.indexOf('{'), bigJs.indexOf('}'), 0).compacted, false);
+    assert.equal(buildCompactLeanPromptContext(bigLean, bigLean.indexOf('theorem '), bigLean.indexOf(':='), 0).compacted, false);
+
+    // CLI validates --max-context-chars
+    const cliPath = path.join(PROJECT_ROOT, 'scripts/mine_verified_exercises.js');
+    assert.throws(() => execFileSync(NODE22_BIN, [cliPath, '--max-context-chars', '-1'], { stdio: 'pipe' }));
+    assert.throws(() => execFileSync(NODE22_BIN, [cliPath, '--max-context-chars', 'abc'], { stdio: 'pipe' }));
 });

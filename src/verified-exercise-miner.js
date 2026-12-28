@@ -668,6 +668,151 @@ function isLeanBoundaryLine(rawLine, strippedLine, startBlockDepth) {
 }
 
 /**
+ * Build a compact, deterministic prompt context for Lean 4 theorems while leaving
+ * full-file `prefixBeforeProof` untouched for `verifyLeanCandidate`.
+ *
+ * @param {string} src
+ * @param {number} declStartOffset
+ * @param {number} eqOffset
+ * @param {number} maxContextChars
+ * @returns {{ promptSource: string, resumeContext: string, compacted: boolean }}
+ */
+export function buildCompactLeanPromptContext(src, declStartOffset, eqOffset, maxContextChars = 0) {
+    const fullPrefix = src.slice(0, eqOffset + 2);
+    if (!maxContextChars || maxContextChars <= 0 || (fullPrefix.length + 8) <= maxContextChars) {
+        return {
+            promptSource: `${fullPrefix} ?PROOF`,
+            resumeContext: fullPrefix,
+            compacted: false,
+        };
+    }
+
+    const headerCap = Math.min(4000, Math.floor(maxContextChars * 0.25));
+    let headerEnd = 0;
+    let cursor = 0;
+    let inHeaderBlockComment = false;
+    while (cursor < declStartOffset) {
+        const nl = src.indexOf('\n', cursor);
+        const lineEnd = nl >= 0 && nl < declStartOffset ? nl + 1 : declStartOffset;
+        const line = src.slice(cursor, lineEnd);
+        const trimmed = line.trim();
+        const isHeaderLine =
+            inHeaderBlockComment ||
+            trimmed === '' ||
+            trimmed.startsWith('--') ||
+            trimmed.startsWith('/-') ||
+            /^(?:import|open|namespace|section|variable)\b/.test(trimmed);
+        if (!isHeaderLine || headerEnd + line.length > headerCap) break;
+        if (trimmed.includes('/-') && !trimmed.includes('-/')) inHeaderBlockComment = true;
+        else if (inHeaderBlockComment && trimmed.includes('-/')) inHeaderBlockComment = false;
+        headerEnd = lineEnd;
+        cursor = lineEnd;
+    }
+
+    const header = src.slice(0, headerEnd);
+    const sigText = src.slice(declStartOffset, eqOffset + 2);
+    const markerBudget = 80;
+    const remaining = Math.max(0, maxContextChars - header.length - sigText.length - markerBudget);
+    const rawBeforeStart = Math.max(headerEnd, declStartOffset - remaining);
+    let localBeforeStart = rawBeforeStart;
+    if (rawBeforeStart > headerEnd) {
+        const nl = src.indexOf('\n', rawBeforeStart);
+        localBeforeStart = (nl >= 0 && nl < declStartOffset) ? nl + 1 : declStartOffset;
+    }
+    const localBefore = src.slice(localBeforeStart, declStartOffset);
+    const gapMarker = localBeforeStart > headerEnd ? '\n-- ... omitted earlier context ...\n' : '';
+    const resumeContext = `${header}${gapMarker}${localBefore}${sigText}`;
+    return {
+        promptSource: `${resumeContext} ?PROOF`,
+        resumeContext,
+        compacted: true,
+    };
+}
+
+/**
+ * Build a compact, deterministic prompt context for JS/TS functions while leaving
+ * full-file `prefixBeforeBody`/`suffixAfterBody` untouched for `verifyJsTsCandidate`.
+ *
+ * @param {string} src
+ * @param {number} fnStartOffset
+ * @param {number} openBraceOffset
+ * @param {number} closeBraceOffset
+ * @param {number} maxContextChars
+ * @returns {{ promptSource: string, resumeContext: string, compacted: boolean }}
+ */
+export function buildCompactJsPromptContext(src, fnStartOffset, openBraceOffset, closeBraceOffset, maxContextChars = 0) {
+    const fullPrefix = src.slice(0, openBraceOffset + 1);
+    const fullSuffix = src.slice(closeBraceOffset);
+    if (!maxContextChars || maxContextChars <= 0 || (fullPrefix.length + fullSuffix.length + 16) <= maxContextChars) {
+        return {
+            promptSource: `${fullPrefix}\n  /* ?IMPL */\n${fullSuffix}`,
+            resumeContext: fullPrefix,
+            compacted: false,
+        };
+    }
+
+    const headerCap = Math.min(4000, Math.floor(maxContextChars * 0.25));
+    let headerEnd = 0;
+    let cursor = 0;
+    let inHeaderBlockComment = false;
+    while (cursor < fnStartOffset) {
+        const nl = src.indexOf('\n', cursor);
+        const lineEnd = nl >= 0 && nl < fnStartOffset ? nl + 1 : fnStartOffset;
+        const line = src.slice(cursor, lineEnd);
+        const trimmed = line.trim();
+        const isHeaderLine =
+            inHeaderBlockComment ||
+            trimmed === '' ||
+            trimmed.startsWith('//') ||
+            trimmed.startsWith('/*') ||
+            trimmed.startsWith('*') ||
+            trimmed.startsWith('import ') ||
+            trimmed.startsWith('import{') ||
+            trimmed.startsWith('import*') ||
+            /^export\s+(?:type\s+)?\{[^}]*\}\s+from\b/.test(trimmed) ||
+            /^(?:const|let|var)\s+.*=\s*require\s*\(/.test(trimmed);
+        if (!isHeaderLine || headerEnd + line.length > headerCap) break;
+        if (trimmed.includes('/*') && !trimmed.includes('*/')) inHeaderBlockComment = true;
+        else if (inHeaderBlockComment && trimmed.includes('*/')) inHeaderBlockComment = false;
+        headerEnd = lineEnd;
+        cursor = lineEnd;
+    }
+
+    const header = src.slice(0, headerEnd);
+    const sigText = src.slice(fnStartOffset, openBraceOffset + 1);
+    const markerBudget = 120;
+    const remaining = Math.max(0, maxContextChars - header.length - sigText.length - markerBudget);
+    const beforeBudget = Math.floor(remaining * 0.7);
+    const afterBudget = remaining - beforeBudget;
+
+    const rawBeforeStart = Math.max(headerEnd, fnStartOffset - beforeBudget);
+    let localBeforeStart = rawBeforeStart;
+    if (rawBeforeStart > headerEnd) {
+        const nl = src.indexOf('\n', rawBeforeStart);
+        localBeforeStart = (nl >= 0 && nl < fnStartOffset) ? nl + 1 : fnStartOffset;
+    }
+    const localBefore = src.slice(localBeforeStart, fnStartOffset);
+    const gapMarker = localBeforeStart > headerEnd ? '\n/* ... omitted earlier context ... */\n' : '';
+
+    const rawAfterEnd = Math.min(src.length, closeBraceOffset + 1 + afterBudget);
+    let localAfterEnd = rawAfterEnd;
+    if (rawAfterEnd < src.length) {
+        const nl = src.lastIndexOf('\n', rawAfterEnd);
+        localAfterEnd = (nl > closeBraceOffset) ? nl : closeBraceOffset + 1;
+    }
+    const localAfter = src.slice(closeBraceOffset, localAfterEnd);
+    const trailingMarker = localAfterEnd < src.length ? '\n/* ... omitted trailing context ... */' : '';
+
+    const resumeContext = `${header}${gapMarker}${localBefore}${sigText}`;
+    const promptSource = `${resumeContext}\n  /* ?IMPL */\n${localAfter}${trailingMarker}`;
+    return {
+        promptSource,
+        resumeContext,
+        compacted: true,
+    };
+}
+
+/**
  * Extract `whole`, `plan`, and `resume` exercises from a Lean 4 source file.
  *
  * @param {string} source
@@ -675,12 +820,14 @@ function isLeanBoundaryLine(rawLine, strippedLine, startBlockDepth) {
  * @param {string} options.relPath
  * @param {'local'|'portable'} [options.privacyScope='local']
  * @param {string[]} [options.includeFormats=['whole','plan','resume']]
+ * @param {number} [options.maxContextChars=0]
  * @returns {{ parents: object[], exercises: object[] }}
  */
 export function extractLeanExercisesFromSource(source, {
     relPath,
     privacyScope = 'local',
     includeFormats = ['whole', 'plan', 'resume'],
+    maxContextChars = 0,
 } = {}) {
     if (!relPath) throw new TypeError('extractLeanExercisesFromSource requires relPath');
     const normalizedRel = String(relPath).replace(/\\/g, '/');
@@ -774,7 +921,8 @@ export function extractLeanExercisesFromSource(source, {
         if (!referenceProof || stripLeanCommentsAndStrings(referenceProof).trim().length === 0) continue;
 
         const parentId = `lean:${normalizedRel}::${qualifiedName}`;
-        const promptSource = `${prefixBeforeProof} ?PROOF`;
+        const ctx = buildCompactLeanPromptContext(src, declStartOffset, eqOffset, maxContextChars);
+        const promptSource = ctx.promptSource;
 
         parents.push({
             parentId,
@@ -799,6 +947,7 @@ export function extractLeanExercisesFromSource(source, {
                 privacyScope,
                 prefixBeforeProof,
                 promptSource,
+                contextCompacted: ctx.compacted,
                 promptPayload: `\`\`\`lean\n${promptSource}\n\`\`\``,
                 referenceSolution: referenceProof,
                 referenceAnswer: referenceProof,
@@ -827,6 +976,7 @@ export function extractLeanExercisesFromSource(source, {
                     privacyScope,
                     prefixBeforeProof,
                     promptSource,
+                    contextCompacted: ctx.compacted,
                     hints,
                     promptPayload: `Use the context and any helpful hints to prove the theorem. Return JSON with only the string key "proof".\n\nTask input (data):\n${JSON.stringify(payload)}`,
                     referenceSolution: referenceProof,
@@ -841,7 +991,7 @@ export function extractLeanExercisesFromSource(source, {
                 const payload = {
                     task: 'resume',
                     target_theorem: qualifiedName,
-                    context: prefixBeforeProof,
+                    context: ctx.resumeContext,
                     proof_prefix: split.proofPrefix,
                 };
                 exercises.push({
@@ -856,6 +1006,7 @@ export function extractLeanExercisesFromSource(source, {
                     privacyScope,
                     prefixBeforeProof,
                     promptSource,
+                    contextCompacted: ctx.compacted,
                     proofPrefix: split.proofPrefix,
                     promptPayload: `Continue the fixed proof_prefix, preserving its indentation. Return JSON with only the string key "completion". It is appended verbatim; do not repeat the prefix or start another by block.\n\nTask input (data):\n${JSON.stringify(payload)}`,
                     referenceSolution: split.referenceCompletion,
@@ -951,6 +1102,7 @@ export function extractLeanExercisesFromDir(dirPath, options = {}) {
             relPath,
             privacyScope: options.privacyScope ?? 'local',
             includeFormats: options.includeFormats,
+            maxContextChars: options.maxContextChars ?? 0,
         });
         for (const p of res.parents) {
             if (options.limitParents && parents.length >= options.limitParents) break;
@@ -1370,12 +1522,14 @@ function splitJsResumeBody(referenceBody) {
  * @param {string} options.relPath
  * @param {'local'|'portable'} [options.privacyScope='portable']
  * @param {string[]} [options.includeFormats=['whole','plan','resume']]
+ * @param {number} [options.maxContextChars=0]
  * @returns {{ parents: object[], exercises: object[] }}
  */
 export function extractJsTsExercisesFromSource(source, {
     relPath,
     privacyScope = 'portable',
     includeFormats = ['whole', 'plan', 'resume'],
+    maxContextChars = 0,
 } = {}) {
     if (!relPath) throw new TypeError('extractJsTsExercisesFromSource requires relPath');
     const normalizedRel = String(relPath).replace(/\\/g, '/');
@@ -1433,7 +1587,8 @@ export function extractJsTsExercisesFromSource(source, {
         const line = src.slice(0, m.index).split('\n').length;
         const parentId = `jsts:${normalizedRel}::${fnName}`;
         const lang = /\.(?:ts|tsx|mts|cts)$/.test(normalizedRel) ? 'ts' : 'js';
-        const promptSource = `${prefixBeforeBody}\n  /* ?IMPL */\n${suffixAfterBody}`;
+        const ctx = buildCompactJsPromptContext(src, m.index, openBraceOffset, closeBraceOffset, maxContextChars);
+        const promptSource = ctx.promptSource;
 
         parents.push({
             parentId,
@@ -1459,6 +1614,7 @@ export function extractJsTsExercisesFromSource(source, {
                 prefixBeforeBody,
                 suffixAfterBody,
                 promptSource,
+                contextCompacted: ctx.compacted,
                 promptPayload: `Implement the body of \`${fnName}\` inside the \`/* ?IMPL */\` block without changing the signature.\n\n\`\`\`${lang}\n${promptSource}\n\`\`\``,
                 referenceSolution: referenceBody,
                 referenceAnswer: referenceBody,
@@ -1487,6 +1643,7 @@ export function extractJsTsExercisesFromSource(source, {
                     prefixBeforeBody,
                     suffixAfterBody,
                     promptSource,
+                    contextCompacted: ctx.compacted,
                     hints,
                     promptPayload: `Implement the body of \`${fnName}\` using any helpful function hints. Return JSON with only the string key "body".\n\nTask input (data):\n${JSON.stringify(payload)}`,
                     referenceSolution: referenceBody,
@@ -1501,7 +1658,7 @@ export function extractJsTsExercisesFromSource(source, {
                 const payload = {
                     task: 'resume',
                     target_function: fnName,
-                    context: prefixBeforeBody,
+                    context: ctx.resumeContext,
                     body_prefix: split.bodyPrefix,
                 };
                 exercises.push({
@@ -1517,6 +1674,7 @@ export function extractJsTsExercisesFromSource(source, {
                     prefixBeforeBody,
                     suffixAfterBody,
                     promptSource,
+                    contextCompacted: ctx.compacted,
                     bodyPrefix: split.bodyPrefix,
                     promptPayload: `Continue the fixed body_prefix inside \`${fnName}\`, preserving indentation. Return JSON with only the string key "completion". It is appended verbatim before the closing brace.\n\nTask input (data):\n${JSON.stringify(payload)}`,
                     referenceSolution: split.referenceCompletion,
@@ -1599,6 +1757,7 @@ export function extractJsTsExercisesFromDir(dirPath, options = {}) {
             relPath,
             privacyScope: options.privacyScope ?? 'portable',
             includeFormats: options.includeFormats,
+            maxContextChars: options.maxContextChars ?? 0,
         });
         for (const p of res.parents) {
             if (options.limitParents && parents.length >= options.limitParents) break;
