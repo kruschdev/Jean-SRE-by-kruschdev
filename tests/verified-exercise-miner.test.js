@@ -1388,4 +1388,52 @@ test('R02 Lens 2 regressions: collisions, stale splits, dangling symlinks, stric
     const boundaryBudget = '-- ... omitted earlier context ...\n'.length + 1 + keepLine.length + 'theorem x : True := ?PROOF'.length;
     const boundaryRes = extractLeanExercisesFromSource(boundarySrc, { relPath: 'B.lean', maxContextChars: boundaryBudget }).exercises[0];
     assert.match(boundaryRes.promptSource, /def y := 1/);
+
+    // 13. R03 lock regressions: strict tight budgets (Lean 40, JS 132), Lean window inside block comment, preflight atomicity, symlink containment, non-JSON portable output
+    const tightLean = `--${'x'.repeat(300)}\ntheorem x : True := by trivial`;
+    const tightLeanRes = extractLeanExercisesFromSource(tightLean, { relPath: 'Tight.lean', maxContextChars: 40 }).exercises[0];
+    assert.ok(tightLeanRes.promptSource.length <= 40, `expected <=40, got ${tightLeanRes.promptSource.length}`);
+
+    const p300 = 'x'.repeat(300);
+    const tightJs = `//${p300}\nconst x = 1;\nexport function f(){\nconst x=1;\nreturn x;\n}\nfoo()\n//${p300}`;
+    const tightJsRes = extractJsTsExercisesFromSource(tightJs, { relPath: 'tight.js', maxContextChars: 132 }).exercises[0];
+    assert.ok(tightJsRes.promptSource.length <= 132, `expected <=132, got ${tightJsRes.promptSource.length}`);
+
+    const commentMidLean = `/- ${'x'.repeat(300)}\n" -/\ntheorem x : True := by trivial`;
+    const commentMidRes = extractLeanExercisesFromSource(commentMidLean, { relPath: 'Mid.lean', maxContextChars: 67 }).exercises[0];
+    assert.match(stripLeanCommentsAndStrings(commentMidRes.promptSource), /theorem x : True := \?PROOF/);
+
+    // Preflight atomicity: existing train/val must remain untouched if test split is a dangling symlink
+    const atomicDir = path.join(tmpDir, 'atomic_splits');
+    fs.mkdirSync(atomicDir, { recursive: true });
+    const preTrain = path.join(atomicDir, 'verified_exercises_jsts_train.jsonl');
+    const preVal = path.join(atomicDir, 'verified_exercises_jsts_val.jsonl');
+    const badTest = path.join(atomicDir, 'verified_exercises_jsts_test.jsonl');
+    fs.writeFileSync(preTrain, '{"keep":"train"}\n');
+    fs.writeFileSync(preVal, '{"keep":"val"}\n');
+    fs.symlinkSync(path.join(tmpDir, 'missing_test.jsonl'), badTest);
+    assert.throws(() => execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', jsOne, '--limit', '1',
+        '--verify-reference', '--seed', 'seed-multi', '--split-dir', atomicDir,
+    ], { stdio: 'pipe' }));
+    assert.equal(fs.readFileSync(preTrain, 'utf8'), '{"keep":"train"}\n');
+    assert.equal(fs.readFileSync(preVal, 'utf8'), '{"keep":"val"}\n');
+
+    // Symlink single-file --lean-dir escaping --lean-project is rejected
+    const fakeProj = path.join(tmpDir, 'fake_lean_proj');
+    fs.mkdirSync(fakeProj, { recursive: true });
+    const escapeLink = path.join(fakeProj, 'escape.lean');
+    fs.symlinkSync(UNITS_LEAN_PATH, escapeLink);
+    assert.throws(() => execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'lean', '--lean-dir', escapeLink, '--lean-project', fakeProj,
+    ], { stdio: 'pipe' }));
+
+    // Non-JSON portable split stdout prints filename rather than `undefined`
+    const humanDir = path.join(tmpDir, 'human_splits');
+    const humanOut = execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', jsOne, '--limit', '1',
+        '--verify-reference', '--split-dir', humanDir,
+    ], { encoding: 'utf8' });
+    assert.doesNotMatch(humanOut, /to undefined/);
+    assert.match(humanOut, /verified_exercises_jsts_/);
 });

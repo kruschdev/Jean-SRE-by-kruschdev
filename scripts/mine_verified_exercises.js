@@ -176,15 +176,17 @@ function main() {
         const leanIsFile = fs.statSync(opts.leanDir).isFile();
         let extracted;
         if (leanIsFile) {
-            if (!/\.lean$/i.test(opts.leanDir)) {
+            const realLeanFile = fs.realpathSync(opts.leanDir);
+            const realLeanProject = fs.realpathSync(opts.leanProject);
+            if (!/\.lean$/i.test(opts.leanDir) || !/\.lean$/i.test(realLeanFile)) {
                 throw new Error(`Single-file --lean-dir must end with .lean, got "${opts.leanDir}".`);
             }
-            const relPath = path.relative(opts.leanProject, opts.leanDir).replace(/\\/g, '/');
-            if (relPath === '' || relPath.startsWith('..') || path.isAbsolute(relPath)) {
+            const relPath = path.relative(realLeanProject, realLeanFile).replace(/\\/g, '/');
+            if (relPath === '' || relPath === '..' || relPath.startsWith('../') || path.isAbsolute(relPath)) {
                 throw new Error(`Single-file --lean-dir "${opts.leanDir}" must reside inside --lean-project "${opts.leanProject}".`);
             }
             extracted = limitExtracted(
-                extractLeanExercisesFromSource(fs.readFileSync(opts.leanDir, 'utf8'), {
+                extractLeanExercisesFromSource(fs.readFileSync(realLeanFile, 'utf8'), {
                     relPath,
                     privacyScope: 'local',
                     maxContextChars: opts.maxContextChars,
@@ -235,11 +237,13 @@ function main() {
         const jstsIsFile = fs.statSync(opts.jstsDir).isFile();
         let extracted;
         if (jstsIsFile) {
-            if (!/\.(?:js|mjs|cjs|ts|mts|cts)$/i.test(opts.jstsDir) || /\.d\.(?:ts|mts|cts)$/i.test(opts.jstsDir)) {
+            const realJsFile = fs.realpathSync(opts.jstsDir);
+            const isValidJsTs = (p) => /\.(?:js|mjs|cjs|ts|mts|cts)$/i.test(p) && !/\.d\.(?:ts|mts|cts)$/i.test(p);
+            if (!isValidJsTs(opts.jstsDir) || !isValidJsTs(realJsFile)) {
                 throw new Error(`Single-file --jsts-dir must be a non-declaration JS/TS file, got "${opts.jstsDir}".`);
             }
             extracted = limitExtracted(
-                extractJsTsExercisesFromSource(fs.readFileSync(opts.jstsDir, 'utf8'), {
+                extractJsTsExercisesFromSource(fs.readFileSync(realJsFile, 'utf8'), {
                     relPath: path.basename(opts.jstsDir),
                     privacyScope: 'portable',
                     maxContextChars: opts.maxContextChars,
@@ -344,17 +348,45 @@ function main() {
         ? 'verified_exercises_manifest_local.json'
         : 'verified_exercises_jsts_manifest.json';
 
-    if (opts.out && opts.splitDir) {
-        const resolvedSplitDir = path.resolve(opts.splitDir);
-        const outLex = path.resolve(opts.out);
-        const outCanon = resolveCanonicalPath(outLex);
-        const reserved = [
+    // Preflight ALL output destinations before any write or stale-file unlink.
+    const resolvedSplitDir = opts.splitDir ? path.resolve(opts.splitDir) : '';
+    const reservedSplitPaths = resolvedSplitDir
+        ? [
             path.join(resolvedSplitDir, splitFileName('train')),
             path.join(resolvedSplitDir, splitFileName('val')),
             path.join(resolvedSplitDir, splitFileName('test')),
             path.join(resolvedSplitDir, manifestFileName),
-        ];
-        for (const r of reserved) {
+        ]
+        : [];
+
+    if (opts.out) {
+        const outLex = path.resolve(opts.out);
+        if (fs.lstatSync(outLex, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            throw new Error(`Refusing to overwrite symlink destination: ${outLex}`);
+        }
+    }
+
+    if (resolvedSplitDir) {
+        if (fs.lstatSync(resolvedSplitDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            throw new Error(`Refusing to write splits into symlink directory: ${resolvedSplitDir}`);
+        }
+        const realSplitDir = resolveCanonicalPath(resolvedSplitDir);
+        const normLex = `${resolvedSplitDir.replace(/\\/g, '/')}/`;
+        const normReal = `${realSplitDir.replace(/\\/g, '/')}/`;
+        if (privacyScope === 'local' && (/\/public\//i.test(normLex) || /\/public\//i.test(normReal))) {
+            throw new Error(`Refusing to write local/proprietary dataset inside public directory: ${resolvedSplitDir}`);
+        }
+        for (const r of reservedSplitPaths) {
+            if (fs.lstatSync(r, { throwIfNoEntry: false })?.isSymbolicLink()) {
+                throw new Error(`Refusing to modify symlink split destination: ${r}`);
+            }
+        }
+    }
+
+    if (opts.out && resolvedSplitDir) {
+        const outLex = path.resolve(opts.out);
+        const outCanon = resolveCanonicalPath(outLex);
+        for (const r of reservedSplitPaths) {
             if (outLex === path.resolve(r) || outCanon === resolveCanonicalPath(r)) {
                 throw new Error(`Refusing to write --out to the same path as a --split-dir output: ${opts.out}`);
             }
@@ -366,18 +398,7 @@ function main() {
         report.output = written;
     }
 
-    if (opts.splitDir) {
-        const resolvedSplitDir = path.resolve(opts.splitDir);
-        if (fs.lstatSync(resolvedSplitDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
-            throw new Error(`Refusing to write splits into symlink directory: ${resolvedSplitDir}`);
-        }
-        const realSplitDir = resolveCanonicalPath(resolvedSplitDir);
-        const normLex = `${resolvedSplitDir.replace(/\\/g, '/')}/`;
-        const normReal = `${realSplitDir.replace(/\\/g, '/')}/`;
-        if (privacyScope === 'local' && (/\/public\//i.test(normLex) || /\/public\//i.test(normReal))) {
-            throw new Error(`Refusing to write local/proprietary dataset inside public directory: ${resolvedSplitDir}`);
-        }
-
+    if (resolvedSplitDir) {
         report.splitOutputs = {};
         for (const splitName of ['train', 'val', 'test']) {
             const rows = computedSplits[splitName] || [];
@@ -437,7 +458,7 @@ function main() {
             for (const [splitName, info] of Object.entries(report.splitOutputs)) {
                 console.log(info.skipped
                     ? `  [split:${splitName}] skipped (0 rows)`
-                    : `  [split:${splitName}] wrote ${info.written} rows to ${info.outPath}`);
+                    : `  [split:${splitName}] wrote ${info.written} rows to ${info.outPath ?? info.fileName}`);
             }
         }
         if (report.manifest) {

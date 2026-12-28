@@ -714,21 +714,43 @@ export function buildCompactLeanPromptContext(src, declStartOffset, eqOffset, ma
         lineIdx++;
     }
 
-    const header = src.slice(0, committedHeaderEnd);
+    let header = src.slice(0, committedHeaderEnd);
     const sigText = src.slice(declStartOffset, eqOffset + 2);
+    const proofSuffix = ' ?PROOF';
     const gapMarkerText = '\n-- ... omitted earlier context ...\n';
-    const markerBudget = gapMarkerText.length + ' ?PROOF'.length;
-    const remaining = Math.max(0, maxContextChars - header.length - sigText.length - markerBudget);
-    const rawBeforeStart = Math.max(committedHeaderEnd, declStartOffset - remaining);
+    const floorLen = sigText.length + proofSuffix.length;
+    if (header.length + floorLen > maxContextChars) {
+        committedHeaderEnd = 0;
+        header = '';
+    }
+    let availBefore = Math.max(0, maxContextChars - header.length - floorLen);
+    const allowGapMarker = declStartOffset > committedHeaderEnd && availBefore >= gapMarkerText.length;
+    if (allowGapMarker) {
+        availBefore -= gapMarkerText.length;
+    }
+    const rawBeforeStart = Math.max(committedHeaderEnd, declStartOffset - availBefore);
     let localBeforeStart = rawBeforeStart;
     if (rawBeforeStart > committedHeaderEnd && src[rawBeforeStart - 1] !== '\n') {
         const nl = src.indexOf('\n', rawBeforeStart);
         localBeforeStart = (nl >= 0 && nl < declStartOffset) ? nl + 1 : declStartOffset;
     }
+    if (localBeforeStart < declStartOffset) {
+        const prefixLineOffsets = computeLineOffsets(prefixBeforeDecl);
+        let safeStart = declStartOffset;
+        for (let k = 0; k < prefixLineOffsets.length; k++) {
+            const off = prefixLineOffsets[k];
+            if (off < localBeforeStart) continue;
+            if ((lineStartBlockDepth[k] ?? 0) === 0) {
+                safeStart = off;
+                break;
+            }
+        }
+        localBeforeStart = safeStart;
+    }
     const localBefore = src.slice(localBeforeStart, declStartOffset);
-    const gapMarker = localBeforeStart > committedHeaderEnd ? gapMarkerText : '';
+    const gapMarker = (allowGapMarker && localBeforeStart > committedHeaderEnd) ? gapMarkerText : '';
     const resumeContext = `${header}${gapMarker}${localBefore}${sigText}`;
-    const compactPrompt = `${resumeContext} ?PROOF`;
+    const compactPrompt = `${resumeContext}${proofSuffix}`;
     if (compactPrompt.length >= fullPrompt.length) {
         return {
             promptSource: fullPrompt,
@@ -857,15 +879,23 @@ export function buildCompactJsPromptContext(src, fnStartOffset, openBraceOffset,
         cursor = lineEnd;
     }
 
-    const header = src.slice(0, committedHeaderEnd);
+    let header = src.slice(0, committedHeaderEnd);
     const sigText = src.slice(fnStartOffset, openBraceOffset + 1);
     const gapMarkerText = '\n/* ... omitted earlier context ... */\n';
     const trailingMarkerText = '\n/* ... omitted trailing context ... */';
     const implMarker = '\n  /* ?IMPL */\n';
-    const markerBudget = gapMarkerText.length + trailingMarkerText.length + implMarker.length;
-    const remaining = Math.max(0, maxContextChars - header.length - sigText.length - markerBudget);
-    const beforeBudget = Math.floor(remaining * 0.7);
-    const afterBudget = remaining - beforeBudget;
+    const floorLen = sigText.length + implMarker.length + 1; // +1 for closing `}`
+    if (header.length + floorLen > maxContextChars) {
+        committedHeaderEnd = 0;
+        header = '';
+    }
+    let rem = Math.max(0, maxContextChars - header.length - floorLen);
+    const allowGapMarker = fnStartOffset > committedHeaderEnd && rem >= gapMarkerText.length;
+    if (allowGapMarker) rem -= gapMarkerText.length;
+    const allowTrailingMarker = closeBraceOffset + 1 < src.length && rem >= trailingMarkerText.length;
+    if (allowTrailingMarker) rem -= trailingMarkerText.length;
+    const beforeBudget = Math.floor(rem * 0.7);
+    const afterBudget = rem - beforeBudget;
 
     const rawBeforeStart = Math.max(committedHeaderEnd, fnStartOffset - beforeBudget);
     let localBeforeStart = rawBeforeStart;
@@ -874,7 +904,7 @@ export function buildCompactJsPromptContext(src, fnStartOffset, openBraceOffset,
         localBeforeStart = (nl >= 0 && nl < fnStartOffset) ? nl + 1 : fnStartOffset;
     }
     const localBefore = src.slice(localBeforeStart, fnStartOffset);
-    const gapMarker = localBeforeStart > committedHeaderEnd ? gapMarkerText : '';
+    const gapMarker = (allowGapMarker && localBeforeStart > committedHeaderEnd) ? gapMarkerText : '';
 
     const rawAfterEnd = Math.min(src.length, closeBraceOffset + 1 + afterBudget);
     let localAfterEnd = rawAfterEnd;
@@ -883,7 +913,7 @@ export function buildCompactJsPromptContext(src, fnStartOffset, openBraceOffset,
         localAfterEnd = (nl > closeBraceOffset) ? nl : closeBraceOffset + 1;
     }
     const localAfter = src.slice(closeBraceOffset, localAfterEnd);
-    const trailingMarker = localAfterEnd < src.length ? trailingMarkerText : '';
+    const trailingMarker = (allowTrailingMarker && localAfterEnd < src.length) ? trailingMarkerText : '';
 
     const resumeContext = `${header}${gapMarker}${localBefore}${sigText}`;
     const compactPrompt = `${resumeContext}${implMarker}${localAfter}${trailingMarker}`;
