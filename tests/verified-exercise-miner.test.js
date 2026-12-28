@@ -569,6 +569,65 @@ test('JS/TS lexer, TypeScript return-type extractor, stripTypeScriptTypes check,
     const withDefaultWhole = extractJsTsExercisesFromSource(withDefaultSrc, { relPath: 'withdefault.ts' }).exercises.find((e) => e.format === 'whole');
     assert.match(withDefaultWhole.referenceSolution, /const result = a && Boolean\(unique\);/);
 
+    // R11 regression tests: stripTypeScriptTypes-backed TS extraction fixes ternary defaults, returned callable predicates, generic defaults, nested generics, and skips .tsx
+    const withTernarySrc = [
+        'export function withTernary(a = true ? 3 : 4 < 5, unique?: unknown): unique is {',
+        '  id: number;',
+        '  label: string;',
+        '} {',
+        '  const result = a && Boolean(unique);',
+        '  return result;',
+        '}',
+    ].join('\n');
+    const withTernaryWhole = extractJsTsExercisesFromSource(withTernarySrc, { relPath: 'withternary.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(withTernaryWhole.referenceSolution, /const result = a && Boolean\(unique\);/);
+    assert.doesNotMatch(withTernaryWhole.referenceSolution, /label:\s*string/);
+
+    const makeGuardObjSrc = [
+        'export function makeGuard(): (unique: unknown) => unique is {',
+        '  id: number;',
+        '  label: string;',
+        '} {',
+        '  const guard = (u: unknown): u is { id: number; label: string } => Boolean(u);',
+        '  return guard;',
+        '}',
+    ].join('\n');
+    const makeGuardObjWhole = extractJsTsExercisesFromSource(makeGuardObjSrc, { relPath: 'makeguardobj.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(makeGuardObjWhole.referenceSolution, /const guard = \(u: unknown\)/);
+    assert.doesNotMatch(makeGuardObjWhole.referenceSolution, /^\s*id:\s*number;/m);
+
+    const withMapSrc = [
+        'const is = { ok: true };',
+        'export function withMap(m = new Map<string, typeof is>()): typeof is {',
+        '  const picked = m.get("k") ?? is;',
+        '  return picked;',
+        '}',
+        'if (process.env.DEBUG) {',
+        '  console.log("trailing");',
+        '}',
+    ].join('\n');
+    const withMapWhole = extractJsTsExercisesFromSource(withMapSrc, { relPath: 'withmap.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(withMapWhole.referenceSolution, /const picked = m\.get\("k"\)/);
+    assert.doesNotMatch(withMapWhole.referenceSolution, /trailing/);
+
+    const nestedGenericSrc = [
+        'export function pickKey<',
+        '  T extends Record<string, Array<number>>',
+        '>(obj: T, key: keyof T): T[keyof T] {',
+        '  const val = obj[key];',
+        '  return val;',
+        '}',
+    ].join('\n');
+    const nestedGenericWhole = extractJsTsExercisesFromSource(nestedGenericSrc, { relPath: 'nestedgen.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.ok(nestedGenericWhole);
+    assert.match(nestedGenericWhole.referenceSolution, /const val = obj\[key\];/);
+    assert.equal(verifyJsTsCandidate(nestedGenericWhole, nestedGenericWhole.referenceSolution, { relPath: 'nestedgen.ts' }).ok, true);
+
+    assert.equal(
+        extractJsTsExercisesFromSource('export function Widget(x: number) {\n  const y = x + 1;\n  return <div>{y}</div>;\n}', { relPath: 'widget.tsx' }).parents.length,
+        0
+    );
+
     // 2c. Method call named `if` followed by division (with and without space), empty blocks, and fenced resume fallback
     const memberIfSrc = [
         'export function score(x, obj) {',

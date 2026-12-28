@@ -1292,342 +1292,37 @@ function findMatchingBrace(stripped, openBraceOffset) {
     return -1;
 }
 
-function hasNonCommentLiteralBetween(rawSrc, startIdx, endIdx) {
-    let i = startIdx;
-    while (i < endIdx) {
-        const ch = rawSrc[i];
-        const next = i + 1 < endIdx ? rawSrc[i + 1] : '';
-        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
-            i++;
-            continue;
-        }
-        if (ch === '/' && next === '/') {
-            const nl = rawSrc.indexOf('\n', i + 2);
-            i = nl < 0 ? endIdx : nl + 1;
-            continue;
-        }
-        if (ch === '/' && next === '*') {
-            const end = rawSrc.indexOf('*/', i + 2);
-            i = end < 0 ? endIdx : end + 2;
-            continue;
-        }
-        return true; // string/template/regex literal token present
-    }
-    return false;
-}
-
-const TS_TYPE_PREFIX_OPERATORS = new Set([
-    'typeof', 'keyof', 'readonly', 'infer', 'extends', 'new', 'unique', 'asserts',
-]);
-
-function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
+function findFunctionOpenBrace(stripped, paramsStartOffset) {
+    if (stripped[paramsStartOffset] !== '(') return -1;
     let parenDepth = 0;
-    let angleDepth = 0;
     let braceDepth = 0;
     let bracketDepth = 0;
-    const paramNames = new Set();
-    let paramState = 'name'; // 'name' | 'type' | 'default'
-    let paramAngleDepth = 0;
-    let sawCloseParen = false;
-    let inReturnType = false;
-    let expectTypeObjAfterKeyword = false;
-    let prevSig = '';
-    let prevSigIdx = -1;
-    let prevPrevSig = '';
-    let prevWord = '';
-    let curWord = '';
-
-    const isIdentChar = (c) => Boolean(c && /[A-Za-z0-9_$]/.test(c));
-    const isHorizWs = (c) => c !== '\n' && c !== '\r' && /\s/.test(c);
-    const readWordAt = (pos) => {
-        let q = pos;
-        while (q < stripped.length && /[A-Za-z0-9_$]/.test(stripped[q])) q++;
-        return { word: stripped.slice(pos, q), end: q };
-    };
-    const skipAnyWs = (pos) => {
-        let q = pos;
-        while (q < stripped.length && /\s/.test(stripped[q])) q++;
-        return q;
-    };
-    const findCloseAngle = (openIdx) => {
-        let depth = 0;
-        for (let k = openIdx; k < stripped.length; k++) {
-            if (stripped[k] === '<') depth++;
-            else if (stripped[k] === '>' && stripped[k - 1] !== '=') {
-                depth--;
-                if (depth === 0) return k;
-            }
-        }
-        return -1;
-    };
-    const flushWord = () => {
-        if (curWord) {
-            if (
-                !sawCloseParen &&
-                parenDepth === 1 &&
-                paramState === 'name' &&
-                braceDepth === 0 &&
-                bracketDepth === 0 &&
-                paramAngleDepth === 0
-            ) {
-                paramNames.add(curWord);
-            }
-            prevWord = curWord;
-            curWord = '';
-        }
-    };
-
+    let closeParenIdx = -1;
     for (let i = paramsStartOffset; i < stripped.length; i++) {
         const ch = stripped[i];
-        const prev = i > 0 ? stripped[i - 1] : '';
-
-        // Stop if a new top-level declaration starts before finding the body `{`.
-        // Skip arbitrary horizontal whitespace (including U+00A0), and distinguish
-        // valid `type is <T>` predicates (after `:`, `=>`, or `asserts`, including
-        // generic callable predicates `type is <T>(...) => T`) from `type` aliases.
-        if (
-            sawCloseParen &&
-            parenDepth === 0 &&
-            angleDepth === 0 &&
-            braceDepth === 0 &&
-            (i === 0 || stripped[i - 1] === '\n')
-        ) {
-            flushWord();
-            let p = i;
-            while (p < stripped.length && isHorizWs(stripped[p])) p++;
-            const { word, end } = readWordAt(p);
-            if (
-                word === 'export' || word === 'declare' || word === 'function' ||
-                word === 'class' || word === 'const' || word === 'let' || word === 'var' ||
-                word === 'interface' || word === 'enum' || word === 'namespace'
-            ) {
-                return -1;
+        if (ch === '(') parenDepth++;
+        else if (ch === ')') {
+            parenDepth--;
+            if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+                closeParenIdx = i;
+                break;
             }
-            if (word === 'type') {
-                const validPredicateStart = inReturnType && (
-                    prevSig === ':' ||
-                    (prevPrevSig === '=' && prevSig === '>') ||
-                    prevWord === 'asserts'
-                );
-                const afterType = skipAnyWs(end);
-                const next = readWordAt(afterType);
-                const afterNext = skipAnyWs(next.end);
-                const nextCh = stripped[afterNext] || '';
-                let isPredicate = false;
-                if (validPredicateStart && next.word === 'is' && nextCh !== '=') {
-                    if (nextCh === '<') {
-                        const closeAngle = findCloseAngle(afterNext);
-                        if (closeAngle >= 0) {
-                            const afterGeneric = skipAnyWs(closeAngle + 1);
-                            isPredicate = (stripped[afterGeneric] || '') !== '=';
-                        }
-                    } else {
-                        isPredicate = true;
-                    }
-                }
-                if (!isPredicate) {
-                    return -1;
-                }
-            }
+            if (parenDepth < 0) return -1;
+        } else if (ch === '{') braceDepth++;
+        else if (ch === '}') {
+            braceDepth--;
+            if (braceDepth < 0) return -1;
+        } else if (ch === '[') bracketDepth++;
+        else if (ch === ']') {
+            bracketDepth--;
+            if (bracketDepth < 0) return -1;
         }
-
-        if (ch === '[') {
-            flushWord();
-            prevWord = '';
-            expectTypeObjAfterKeyword = false;
-            bracketDepth++;
-            prevPrevSig = prevSig;
-            prevSig = ch;
-            prevSigIdx = i;
-            continue;
-        }
-        if (ch === ']') {
-            flushWord();
-            prevWord = '';
-            bracketDepth = Math.max(0, bracketDepth - 1);
-            prevPrevSig = prevSig;
-            prevSig = ch;
-            prevSigIdx = i;
-            continue;
-        }
-        if (ch === '(') {
-            flushWord();
-            prevWord = '';
-            expectTypeObjAfterKeyword = false;
-            parenDepth++;
-            prevPrevSig = prevSig;
-            prevSig = ch;
-            prevSigIdx = i;
-            continue;
-        }
-        if (ch === ')') {
-            flushWord();
-            prevWord = '';
-            parenDepth = Math.max(0, parenDepth - 1);
-            if (parenDepth === 0 && angleDepth === 0 && braceDepth === 0) sawCloseParen = true;
-            prevPrevSig = prevSig;
-            prevSig = ch;
-            prevSigIdx = i;
-            continue;
-        }
-        if (!sawCloseParen && parenDepth === 1 && braceDepth === 0 && bracketDepth === 0) {
-            if (paramState === 'type') {
-                if (ch === '<') {
-                    flushWord();
-                    paramAngleDepth++;
-                    prevWord = '';
-                    prevPrevSig = prevSig;
-                    prevSig = ch;
-                    prevSigIdx = i;
-                    continue;
-                }
-                if (ch === '>' && prev !== '=' && paramAngleDepth > 0) {
-                    flushWord();
-                    paramAngleDepth--;
-                    prevWord = '';
-                    prevPrevSig = prevSig;
-                    prevSig = ch;
-                    prevSigIdx = i;
-                    continue;
-                }
-            }
-            if (paramAngleDepth === 0) {
-                if (ch === ':') {
-                    flushWord();
-                    paramState = 'type';
-                    prevWord = '';
-                    prevPrevSig = prevSig;
-                    prevSig = ch;
-                    prevSigIdx = i;
-                    continue;
-                }
-                if (ch === '=' && stripped[i + 1] !== '>' && prev !== '=') {
-                    flushWord();
-                    paramState = 'default';
-                    paramAngleDepth = 0;
-                    prevWord = '';
-                    prevPrevSig = prevSig;
-                    prevSig = ch;
-                    prevSigIdx = i;
-                    continue;
-                }
-                if (ch === ',') {
-                    flushWord();
-                    paramState = 'name';
-                    paramAngleDepth = 0;
-                    prevWord = '';
-                    prevPrevSig = prevSig;
-                    prevSig = ch;
-                    prevSigIdx = i;
-                    continue;
-                }
-            }
-        }
-        if (sawCloseParen && parenDepth === 0 && braceDepth === 0) {
-            if (ch === ':' && angleDepth === 0) {
-                flushWord();
-                prevWord = '';
-                inReturnType = true;
-                expectTypeObjAfterKeyword = false;
-                prevPrevSig = prevSig;
-                prevSig = ch;
-                prevSigIdx = i;
-                continue;
-            }
-            if (ch === '<') {
-                flushWord();
-                prevWord = '';
-                expectTypeObjAfterKeyword = false;
-                angleDepth++;
-                prevPrevSig = prevSig;
-                prevSig = ch;
-                prevSigIdx = i;
-                continue;
-            }
-            if (ch === '>' && prev !== '=' && angleDepth > 0) {
-                flushWord();
-                prevWord = '';
-                angleDepth--;
-                prevPrevSig = prevSig;
-                prevSig = ch;
-                prevSigIdx = i;
-                continue;
-            }
-            if (
-                inReturnType &&
-                angleDepth === 0 &&
-                ch === 'i' &&
-                stripped[i + 1] === 's' &&
-                !isIdentChar(prev) &&
-                !isIdentChar(stripped[i + 2])
-            ) {
-                flushWord();
-                if (prevWord !== '' && (!TS_TYPE_PREFIX_OPERATORS.has(prevWord) || paramNames.has(prevWord))) {
-                    expectTypeObjAfterKeyword = true;
-                }
-                prevWord = 'is';
-                prevPrevSig = prevSig;
-                prevSig = 's';
-                prevSigIdx = i + 1;
-                i++;
-                continue;
-            }
-        }
-        if (ch === '{') {
-            flushWord();
-            if (sawCloseParen && parenDepth === 0 && angleDepth === 0 && braceDepth === 0) {
-                if (inReturnType) {
-                    const afterArrow = prevPrevSig === '=' && prevSig === '>';
-                    const gapHasLiteral = prevSigIdx >= 0 && hasNonCommentLiteralBetween(rawSrc, prevSigIdx + 1, i);
-                    // Skip object return-type literal `{ ... }` when immediately preceded by `:`, `|`, `&`, `=>`, or predicate `is`.
-                    // If a stripped literal token (e.g. `"none"`) lies between `|` and `{`, this `{` is the body.
-                    if (!gapHasLiteral && (expectTypeObjAfterKeyword || prevSig === ':' || prevSig === '|' || prevSig === '&' || afterArrow)) {
-                        const closeType = findMatchingBrace(stripped, i);
-                        if (closeType < 0) return -1;
-                        i = closeType;
-                        expectTypeObjAfterKeyword = false;
-                        prevWord = '';
-                        prevPrevSig = prevSig;
-                        prevSig = '}';
-                        prevSigIdx = closeType;
-                        continue;
-                    }
-                }
-                return i;
-            }
-            prevWord = '';
-            braceDepth++;
-            prevPrevSig = prevSig;
-            prevSig = ch;
-            prevSigIdx = i;
-            continue;
-        }
-        if (ch === '}') {
-            flushWord();
-            prevWord = '';
-            braceDepth = Math.max(0, braceDepth - 1);
-            prevPrevSig = prevSig;
-            prevSig = ch;
-            prevSigIdx = i;
-            continue;
-        }
-        if (ch === ';' && sawCloseParen && parenDepth === 0 && braceDepth === 0 && angleDepth === 0) {
-            return -1; // declaration/overload without body
-        }
-        if (/\s/.test(ch)) {
-            flushWord();
-            continue;
-        }
-        if (expectTypeObjAfterKeyword) expectTypeObjAfterKeyword = false;
-        if (isIdentChar(ch)) {
-            curWord += ch;
-        } else {
-            flushWord();
-            prevWord = '';
-        }
-        prevPrevSig = prevSig;
-        prevSig = ch;
-        prevSigIdx = i;
+    }
+    if (closeParenIdx < 0) return -1;
+    for (let i = closeParenIdx + 1; i < stripped.length; i++) {
+        const ch = stripped[i];
+        if (/\s/.test(ch)) continue;
+        return ch === '{' ? i : -1;
     }
     return -1;
 }
@@ -1684,22 +1379,49 @@ export function extractJsTsExercisesFromSource(source, {
 } = {}) {
     if (!relPath) throw new TypeError('extractJsTsExercisesFromSource requires relPath');
     const normalizedRel = String(relPath).replace(/\\/g, '/');
+    const lowerRel = normalizedRel.toLowerCase();
+    const ext = path.extname(lowerRel);
+    if (
+        ext === '.tsx' ||
+        lowerRel.endsWith('.d.ts') ||
+        lowerRel.endsWith('.d.mts') ||
+        lowerRel.endsWith('.d.cts')
+    ) {
+        return { parents: [], exercises: [] };
+    }
     const src = String(source ?? '').replace(/\r\n/g, '\n');
-    const stripped = stripJsCommentsAndStrings(src);
+    let scanSource = src;
+    if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
+        let typeStripped;
+        try {
+            typeStripped = stripTypeScriptTypes(src, { mode: 'strip' });
+        } catch {
+            return { parents: [], exercises: [] };
+        }
+        const aligned = src.startsWith('\uFEFF') && typeStripped.length + 1 === src.length
+            ? `\uFEFF${typeStripped}`
+            : typeStripped;
+        if (aligned.length !== src.length) {
+            return { parents: [], exercises: [] };
+        }
+        scanSource = aligned;
+    }
+    const stripped = stripJsCommentsAndStrings(scanSource);
     const formatSet = new Set(includeFormats);
 
     const parents = [];
     const exercises = [];
-    const fnRe = /^export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:<[^>]*>)?\s*\(/gm;
+    const fnRe = /^export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/gm;
     let m;
 
     while ((m = fnRe.exec(stripped)) !== null) {
         const fnName = m[1];
         const paramsStart = m.index + m[0].length - 1;
-        const openBraceOffset = findFunctionOpenBrace(stripped, paramsStart, src);
+        const openBraceOffset = findFunctionOpenBrace(stripped, paramsStart);
         if (openBraceOffset < 0) continue;
         const closeBraceOffset = findMatchingBrace(stripped, openBraceOffset);
         if (closeBraceOffset < 0) continue;
+        if (src[openBraceOffset] !== '{' || src[closeBraceOffset] !== '}') continue;
 
         const prefixBeforeBody = src.slice(0, openBraceOffset + 1);
         const referenceBody = src.slice(openBraceOffset + 1, closeBraceOffset);
