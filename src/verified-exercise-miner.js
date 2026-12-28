@@ -1324,6 +1324,9 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
     let parenDepth = 0;
     let angleDepth = 0;
     let braceDepth = 0;
+    let bracketDepth = 0;
+    const paramNames = new Set();
+    const paramInTypeStack = [];
     let sawCloseParen = false;
     let inReturnType = false;
     let expectTypeObjAfterKeyword = false;
@@ -1358,6 +1361,15 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
     };
     const flushWord = () => {
         if (curWord) {
+            if (
+                parenDepth > 0 &&
+                !paramInTypeStack[paramInTypeStack.length - 1] &&
+                angleDepth === 0 &&
+                braceDepth === 0 &&
+                bracketDepth === 0
+            ) {
+                paramNames.add(curWord);
+            }
             prevWord = curWord;
             curWord = '';
         }
@@ -1417,10 +1429,29 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
             }
         }
 
+        if (ch === '[') {
+            flushWord();
+            prevWord = '';
+            bracketDepth++;
+            prevPrevSig = prevSig;
+            prevSig = ch;
+            prevSigIdx = i;
+            continue;
+        }
+        if (ch === ']') {
+            flushWord();
+            prevWord = '';
+            bracketDepth = Math.max(0, bracketDepth - 1);
+            prevPrevSig = prevSig;
+            prevSig = ch;
+            prevSigIdx = i;
+            continue;
+        }
         if (ch === '(') {
             flushWord();
             prevWord = '';
             expectTypeObjAfterKeyword = false;
+            paramInTypeStack.push(false);
             parenDepth++;
             prevPrevSig = prevSig;
             prevSig = ch;
@@ -1430,12 +1461,39 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
         if (ch === ')') {
             flushWord();
             prevWord = '';
+            paramInTypeStack.pop();
             parenDepth = Math.max(0, parenDepth - 1);
             if (parenDepth === 0 && angleDepth === 0 && braceDepth === 0) sawCloseParen = true;
             prevPrevSig = prevSig;
             prevSig = ch;
             prevSigIdx = i;
             continue;
+        }
+        if (
+            parenDepth > 0 &&
+            angleDepth === 0 &&
+            braceDepth === 0 &&
+            bracketDepth === 0 &&
+            paramInTypeStack.length > 0
+        ) {
+            if (ch === ',') {
+                flushWord();
+                paramInTypeStack[paramInTypeStack.length - 1] = false;
+                prevWord = '';
+                prevPrevSig = prevSig;
+                prevSig = ch;
+                prevSigIdx = i;
+                continue;
+            }
+            if (ch === ':' || ch === '=') {
+                flushWord();
+                paramInTypeStack[paramInTypeStack.length - 1] = true;
+                prevWord = '';
+                prevPrevSig = prevSig;
+                prevSig = ch;
+                prevSigIdx = i;
+                continue;
+            }
         }
         if (sawCloseParen && parenDepth === 0 && braceDepth === 0) {
             if (ch === ':' && angleDepth === 0) {
@@ -1476,7 +1534,7 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
                 !isIdentChar(stripped[i + 2])
             ) {
                 flushWord();
-                if (prevWord !== '' && !TS_TYPE_PREFIX_OPERATORS.has(prevWord)) {
+                if (prevWord !== '' && (!TS_TYPE_PREFIX_OPERATORS.has(prevWord) || paramNames.has(prevWord))) {
                     expectTypeObjAfterKeyword = true;
                 }
                 prevWord = 'is';
@@ -2189,10 +2247,10 @@ function extractSplitGroupKey(row, groupBy) {
 
     const stripKnownDomainPrefix = (value) => {
         const norm = String(value).replace(/\\/g, '/');
-        const m = norm.match(/^([A-Za-z][A-Za-z0-9_-]+):(.*)$/);
+        const m = norm.match(/^([A-Za-z][A-Za-z0-9_-]+):(.+)$/);
         if (!m) return norm;
         const prefix = m[1];
-        const pidPrefixMatch = pid.match(/^([A-Za-z][A-Za-z0-9_-]+):/);
+        const pidPrefixMatch = pid.match(/^([A-Za-z][A-Za-z0-9_-]+):(?!:)/);
         const isKnownDomain =
             prefix === 'lean' ||
             prefix === 'jsts' ||

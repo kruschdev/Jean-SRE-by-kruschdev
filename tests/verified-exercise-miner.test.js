@@ -446,9 +446,32 @@ test('JS/TS lexer, TypeScript return-type extractor, stripTypeScriptTypes check,
     );
 
     assert.equal(
-        extractJsTsExercisesFromSource('export function read(): string\ntype is<T> = {\n  val: T;\n}', { relPath: 'genalias.ts' }).parents.length,
+        extractJsTsExercisesFromSource('export function read():\ntype is<T> = {\n  host: string;\n  port: number;\n}', { relPath: 'genalias.ts' }).parents.length,
         0
     );
+
+    const kwParamPredSrc = [
+        'export function hasId(unique: unknown): unique is {',
+        '  id: number;',
+        '  label: string;',
+        '} {',
+        '  const obj = unique;',
+        '  return !!obj;',
+        '}',
+    ].join('\n');
+    const kwParamWhole = extractJsTsExercisesFromSource(kwParamPredSrc, { relPath: 'kwparam.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(kwParamWhole.referenceSolution, /const obj = unique;/);
+
+    const roParamPredSrc = [
+        'export function hasRo(readonly: unknown): readonly is {',
+        '  id: number;',
+        '} {',
+        '  const obj = readonly;',
+        '  return !!obj;',
+        '}',
+    ].join('\n');
+    const roParamWhole = extractJsTsExercisesFromSource(roParamPredSrc, { relPath: 'roparam.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(roParamWhole.referenceSolution, /const obj = readonly;/);
 
     // 2c. Method call named `if` followed by division (with and without space), empty blocks, and fenced resume fallback
     const memberIfSrc = [
@@ -649,10 +672,18 @@ test('splitByParentGroup defaults to file grouping to prevent sibling-prompt lea
     );
     const customGroupOk = assertZeroParentLeakage({
         train: [{ parentId: 'jsts:a.js::f1', splitGroup: 'cohort:alpha' }],
-        val: [{ parentId: 'jsts:b.js::f2', splitGroup: 'cohort:beta' }],
+        val: [{ parentId: 'jsts:b.js::f2', splitGroup: 'alpha' }],
         test: [],
     });
     assert.equal(customGroupOk.ok, true);
+    const domainlessCustomShared = [
+        { parentId: 'cohort::a', splitGroup: 'cohort:alpha' },
+        { parentId: 'other::b', splitGroup: 'cohort:alpha' },
+    ];
+    assert.throws(
+        () => assertZeroParentLeakage({ train: [domainlessCustomShared[0]], val: [domainlessCustomShared[1]], test: [] }),
+        /File-context leakage detected/i
+    );
 });
 
 test('privacy guards enforce row metadata scope, symlink safety, portable mutation downgrade, atomic write, and recursive public checks', (t) => {
