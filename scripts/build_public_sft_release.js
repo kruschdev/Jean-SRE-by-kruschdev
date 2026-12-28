@@ -212,6 +212,9 @@ function sanitizeDpoFileInPlace(filePath) {
             if (Array.isArray(row.tools) && row.tools.length > 0) {
                 entry.tools = JSON.parse(normalizePortableSftText(JSON.stringify(row.tools), proj));
             }
+            if (row.privacy_scope !== undefined) {
+                entry.privacy_scope = wellFormed(row.privacy_scope, '');
+            }
             entry.prompt = prompt;
             entry.chosen = normalizeDpoTurnList(row.chosen, proj, 'assistant');
             entry.rejected = normalizeDpoTurnList(row.rejected, proj, 'assistant');

@@ -512,6 +512,24 @@ function resolveLeanNamespace(stack) {
     return parts.join('.');
 }
 
+function codePointBefore(str, idx) {
+    if (idx <= 0) return '';
+    const prevCode = str.charCodeAt(idx - 1);
+    if (prevCode >= 0xDC00 && prevCode <= 0xDFFF && idx >= 2) {
+        const hi = str.charCodeAt(idx - 2);
+        if (hi >= 0xD800 && hi <= 0xDBFF) {
+            return str.slice(idx - 2, idx);
+        }
+    }
+    return str[idx - 1];
+}
+
+function codePointAtPos(str, idx) {
+    if (idx >= str.length) return '';
+    const cp = str.codePointAt(idx);
+    return cp === undefined ? '' : String.fromCodePoint(cp);
+}
+
 function findLeanProofSeparator(stripped, startOffset, maxOffset) {
     let parenDepth = 0;
     let bracketDepth = 0;
@@ -523,8 +541,8 @@ function findLeanProofSeparator(stripped, startOffset, maxOffset) {
 
     const matchWordAt = (pos, word) =>
         stripped.slice(pos, pos + word.length) === word &&
-        (pos === 0 || !isLeanIdentChar(stripped[pos - 1])) &&
-        !isLeanIdentChar(stripped[pos + word.length]);
+        !isLeanIdentChar(codePointBefore(stripped, pos)) &&
+        !isLeanIdentChar(codePointAtPos(stripped, pos + word.length));
 
     for (let i = startOffset; i < limit; i++) {
         const ch = stripped[i];
@@ -1313,15 +1331,21 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
         const prev = i > 0 ? stripped[i - 1] : '';
 
         // Stop if a new top-level declaration starts before finding the body `{`.
+        // Skip arbitrary leading horizontal whitespace/stripped comments without a fixed-width slice,
+        // and exclude `type is <T>` return-type predicates.
         if (
             sawCloseParen &&
             parenDepth === 0 &&
             angleDepth === 0 &&
             braceDepth === 0 &&
-            (i === 0 || stripped[i - 1] === '\n') &&
-            /^[ \t]*(?:export|declare|function|class|const|let|var|type|interface|enum|namespace)\b/.test(stripped.slice(i, i + 40))
+            (i === 0 || stripped[i - 1] === '\n')
         ) {
-            return -1;
+            let p = i;
+            while (p < stripped.length && (stripped[p] === ' ' || stripped[p] === '\t')) p++;
+            const head = stripped.slice(p, p + 24);
+            if (/^(?:export|declare|function|class|const|let|var|type(?!\s+is\b)|interface|enum|namespace)\b/.test(head)) {
+                return -1;
+            }
         }
 
         if (ch === '(') {
@@ -2050,12 +2074,13 @@ function extractSplitGroupKey(row, groupBy) {
     const colonIdx = pid.indexOf(':');
     const sepIdx = pid.indexOf('::');
     const hasDomainColon = colonIdx > 0 && (sepIdx < 0 || colonIdx < sepIdx);
-    const derivedDomain = row?.domain || (hasDomainColon ? pid.slice(0, colonIdx) : 'any');
+    const derivedDomain = hasDomainColon ? pid.slice(0, colonIdx) : (row?.domain || '');
     if (row?.relPath || row?.rel_path) {
-        return `${derivedDomain}:${String(row.relPath || row.rel_path).replace(/\\/g, '/')}`;
+        const normRel = String(row.relPath || row.rel_path).replace(/\\/g, '/');
+        return hasDomainColon ? `${derivedDomain}:${normRel}` : normRel;
     }
     const filePart = (sepIdx > 0 ? pid.slice(0, sepIdx) : pid).replace(/\\/g, '/');
-    return hasDomainColon ? filePart : `${derivedDomain}:${filePart}`;
+    return hasDomainColon ? filePart : filePart;
 }
 
 /**

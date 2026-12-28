@@ -96,16 +96,18 @@ test('Lean extractor handles primes, qualified names, dotted namespaces, let-bin
         '  rfl',
         'theorem nestedAssign : let x := have k := 1; k; x = 1 := by rfl',
         'theorem haveUnicode (have₁ : Nat) : have₁ = have₁ := by rfl',
+        'theorem haveSupp (have𝕜 : Nat) : have𝕜 = have𝕜 := by rfl',
         'theorem hdrComment : True := by /- comment',
         '  continues',
         '  -/',
         '  trivial',
     ].join('\n');
     const letRes = extractLeanExercisesFromSource(letSrc, { relPath: 'Let.lean' });
-    assert.deepEqual(letRes.parents.map((p) => p.targetName), ['letThm', 'nestedAssign', 'haveUnicode', 'hdrComment']);
+    assert.deepEqual(letRes.parents.map((p) => p.targetName), ['letThm', 'nestedAssign', 'haveUnicode', 'haveSupp', 'hdrComment']);
     assert.match(letRes.exercises.find((e) => e.targetName === 'letThm' && e.format === 'whole').referenceSolution, /^by\n  rfl$/);
     assert.equal(letRes.exercises.find((e) => e.targetName === 'nestedAssign' && e.format === 'whole').referenceSolution, 'by rfl');
     assert.equal(letRes.exercises.find((e) => e.targetName === 'haveUnicode' && e.format === 'whole').referenceSolution, 'by rfl');
+    assert.equal(letRes.exercises.find((e) => e.targetName === 'haveSupp' && e.format === 'whole').referenceSolution, 'by rfl');
     assert.equal(letRes.exercises.find((e) => e.targetName === 'hdrComment' && e.format === 'resume'), undefined);
 
     const structSrc = fs.readFileSync(STRUCTURAL_LEAN_PATH, 'utf8');
@@ -345,6 +347,27 @@ test('JS/TS lexer, TypeScript return-type extractor, stripTypeScriptTypes check,
     ].join('\n');
     assert.equal(extractJsTsExercisesFromSource(ambientSrc, { relPath: 'api.d.ts' }).parents.length, 0);
 
+    const commentedAmbientSrc = [
+        'export function read(): string',
+        '/** Configuration for the remote service. */ declare class Config {',
+        '  host: string',
+        '  port: number',
+        '}',
+    ].join('\n');
+    assert.equal(extractJsTsExercisesFromSource(commentedAmbientSrc, { relPath: 'api2.d.ts' }).parents.length, 0);
+
+    const typePredSrc = [
+        'export function isText(type: unknown):',
+        '  type is string {',
+        '  const kind = typeof type;',
+        '  return kind === "string";',
+        '}',
+    ].join('\n');
+    assert.deepEqual(
+        extractJsTsExercisesFromSource(typePredSrc, { relPath: 'pred.ts' }).parents.map((p) => p.localName),
+        ['isText']
+    );
+
     // 2c. Method call named `if` followed by division (with and without space), empty blocks, and fenced resume fallback
     const memberIfSrc = [
         'export function score(x, obj) {',
@@ -516,6 +539,14 @@ test('splitByParentGroup defaults to file grouping to prevent sibling-prompt lea
     ];
     assert.throws(
         () => assertZeroParentLeakage({ train: [domainless[0]], val: [domainless[1]], test: [] }),
+        /File-context leakage detected/i
+    );
+    const domainlessMixedMeta = [
+        { parentId: 'src/f0.js::a', domain: 'jsts' },
+        { parent_id: 'src\\f0.js::b' },
+    ];
+    assert.throws(
+        () => assertZeroParentLeakage({ train: [domainlessMixedMeta[0]], val: [domainlessMixedMeta[1]], test: [] }),
         /File-context leakage detected/i
     );
 });
