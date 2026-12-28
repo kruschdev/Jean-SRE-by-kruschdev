@@ -1436,4 +1436,54 @@ test('R02 Lens 2 regressions: collisions, stale splits, dangling symlinks, stric
     ], { encoding: 'utf8' });
     assert.doesNotMatch(humanOut, /to undefined/);
     assert.match(humanOut, /verified_exercises_jsts_/);
+
+    // 14. R04 lock regressions: Lean multiline string, JS multiline template & block comment w/ backtick, directory preflight collisions, cross-extension symlink
+    const leanStrSrc = 'def s := "abc\\\nz"\ntheorem x : True := by trivial';
+    const leanStrRes = extractLeanExercisesFromSource(leanStrSrc, { relPath: 'Str.lean', maxContextChars: 40 }).exercises[0];
+    assert.match(stripLeanCommentsAndStrings(leanStrRes.promptSource), /theorem x : True := \?PROOF/);
+
+    const jsPad = `//${'x'.repeat(50)}\n`;
+    const jsTmplSrc = `${jsPad}let s =\`\nx\`;\nexport function f(){\nconst x=1;\nreturn x;\n}${jsPad}`;
+    const jsTmplRes = extractJsTsExercisesFromSource(jsTmplSrc, { relPath: 'tmpl.js', maxContextChars: 132 }).exercises[0];
+    assert.match(stripJsCommentsAndStrings(jsTmplRes.promptSource), /export function f\(\)/);
+    assert.match(stripJsCommentsAndStrings(jsTmplRes.promptSource), /\?IMPL|function f/);
+    assert.match(jsTmplRes.promptSource, /\/\* \?IMPL \*\//);
+    // Ensure ?IMPL is NOT swallowed inside an unclosed template literal
+    const openBraceInPrompt = jsTmplRes.promptSource.indexOf('{');
+    assert.ok(openBraceInPrompt >= 0 && stripJsCommentsAndStrings(jsTmplRes.promptSource)[openBraceInPrompt] === '{');
+
+    const jsTickCommentSrc = `${jsPad}/*\n\`hello */\nexport function f(){\nconst x=1;\nreturn x;\n}${jsPad}`;
+    const jsTickRes = extractJsTsExercisesFromSource(jsTickCommentSrc, { relPath: 'tick.js', maxContextChars: 124 }).exercises[0];
+    assert.match(stripJsCommentsAndStrings(jsTickRes.promptSource), /export function f\(\)/);
+
+    // Preflight rejects existing directory at reserved manifest path without modifying --out or existing splits
+    const dirCol = path.join(tmpDir, 'dir_collision');
+    fs.mkdirSync(path.join(dirCol, 'verified_exercises_jsts_manifest.json'), { recursive: true });
+    const colTrain = path.join(dirCol, 'verified_exercises_jsts_train.jsonl');
+    fs.writeFileSync(colTrain, '{"keep":"col"}\n');
+    const colOut = path.join(tmpDir, 'col_out.jsonl');
+    assert.throws(() => execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', jsOne, '--limit', '1',
+        '--verify-reference', '--out', colOut, '--split-dir', dirCol,
+    ], { stdio: 'pipe' }));
+    assert.equal(fs.existsSync(colOut), false);
+    assert.equal(fs.readFileSync(colTrain, 'utf8'), '{"keep":"col"}\n');
+
+    // Preflight rejects --out equal to non-existent --split-dir before creating anything
+    const freshCol = path.join(tmpDir, 'fresh_collision');
+    assert.throws(() => execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', jsOne, '--limit', '1',
+        '--verify-reference', '--out', freshCol, '--split-dir', freshCol,
+    ], { stdio: 'pipe' }));
+    assert.equal(fs.existsSync(freshCol), false);
+
+    // Cross-extension JS symlink `alias.js -> real.ts` verifies cleanly using real target extension
+    const realTs = path.join(tmpDir, 'real_target.ts');
+    fs.writeFileSync(realTs, 'export function addTs(a: number, b: number): number {\n  const s: number = a + b;\n  return s;\n}\n');
+    const aliasJs = path.join(tmpDir, 'alias_ts.js');
+    fs.symlinkSync(realTs, aliasJs);
+    const aliasRep = JSON.parse(execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', aliasJs, '--limit', '1', '--verify-reference', '--json',
+    ], { encoding: 'utf8' }));
+    assert.equal(aliasRep.domains.jsts.verified, 1);
 });

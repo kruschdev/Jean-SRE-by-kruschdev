@@ -244,7 +244,7 @@ function main() {
             }
             extracted = limitExtracted(
                 extractJsTsExercisesFromSource(fs.readFileSync(realJsFile, 'utf8'), {
-                    relPath: path.basename(opts.jstsDir),
+                    relPath: path.basename(realJsFile),
                     privacyScope: 'portable',
                     maxContextChars: opts.maxContextChars,
                 }),
@@ -361,14 +361,16 @@ function main() {
 
     if (opts.out) {
         const outLex = path.resolve(opts.out);
-        if (fs.lstatSync(outLex, { throwIfNoEntry: false })?.isSymbolicLink()) {
-            throw new Error(`Refusing to overwrite symlink destination: ${outLex}`);
+        const outSt = fs.lstatSync(outLex, { throwIfNoEntry: false });
+        if (outSt && !outSt.isFile()) {
+            throw new Error(`Refusing to overwrite non-file destination: ${outLex}`);
         }
     }
 
     if (resolvedSplitDir) {
-        if (fs.lstatSync(resolvedSplitDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
-            throw new Error(`Refusing to write splits into symlink directory: ${resolvedSplitDir}`);
+        const dirSt = fs.lstatSync(resolvedSplitDir, { throwIfNoEntry: false });
+        if (dirSt && !dirSt.isDirectory()) {
+            throw new Error(`Refusing to write splits into non-directory path: ${resolvedSplitDir}`);
         }
         const realSplitDir = resolveCanonicalPath(resolvedSplitDir);
         const normLex = `${resolvedSplitDir.replace(/\\/g, '/')}/`;
@@ -377,8 +379,9 @@ function main() {
             throw new Error(`Refusing to write local/proprietary dataset inside public directory: ${resolvedSplitDir}`);
         }
         for (const r of reservedSplitPaths) {
-            if (fs.lstatSync(r, { throwIfNoEntry: false })?.isSymbolicLink()) {
-                throw new Error(`Refusing to modify symlink split destination: ${r}`);
+            const rSt = fs.lstatSync(r, { throwIfNoEntry: false });
+            if (rSt && !rSt.isFile()) {
+                throw new Error(`Refusing to modify non-file split destination: ${r}`);
             }
         }
     }
@@ -386,6 +389,15 @@ function main() {
     if (opts.out && resolvedSplitDir) {
         const outLex = path.resolve(opts.out);
         const outCanon = resolveCanonicalPath(outLex);
+        const realSplitDir = resolveCanonicalPath(resolvedSplitDir);
+        if (
+            outLex === resolvedSplitDir ||
+            outCanon === realSplitDir ||
+            resolvedSplitDir.startsWith(`${outLex}${path.sep}`) ||
+            realSplitDir.startsWith(`${outCanon}${path.sep}`)
+        ) {
+            throw new Error(`Refusing to write --out colliding with --split-dir path: ${opts.out}`);
+        }
         for (const r of reservedSplitPaths) {
             if (outLex === path.resolve(r) || outCanon === resolveCanonicalPath(r)) {
                 throw new Error(`Refusing to write --out to the same path as a --split-dir output: ${opts.out}`);

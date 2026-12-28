@@ -99,6 +99,7 @@ function stripLeanInternal(source) {
     const src = String(source ?? '');
     const chars = new Array(src.length);
     const lineStartBlockDepth = [0];
+    const lineStartSafe = [true];
     let i = 0;
     let blockDepth = 0;
     let inLineComment = false;
@@ -108,6 +109,7 @@ function stripLeanInternal(source) {
         if (src[idx] === '\n') {
             chars[idx] = '\n';
             lineStartBlockDepth.push(blockDepth);
+            lineStartSafe.push(blockDepth === 0 && !inString);
         } else {
             chars[idx] = ' ';
         }
@@ -122,6 +124,7 @@ function stripLeanInternal(source) {
                 inLineComment = false;
                 chars[i] = '\n';
                 lineStartBlockDepth.push(blockDepth);
+                lineStartSafe.push(blockDepth === 0 && !inString);
             } else {
                 chars[i] = ' ';
             }
@@ -200,11 +203,14 @@ function stripLeanInternal(source) {
         }
 
         chars[i] = ch;
-        if (ch === '\n') lineStartBlockDepth.push(blockDepth);
+        if (ch === '\n') {
+            lineStartBlockDepth.push(blockDepth);
+            lineStartSafe.push(blockDepth === 0 && !inString);
+        }
         i++;
     }
 
-    return { stripped: chars.join(''), lineStartBlockDepth };
+    return { stripped: chars.join(''), lineStartBlockDepth, lineStartSafe };
 }
 
 /**
@@ -236,9 +242,10 @@ function canStartRegexLiteral(prevSigChar, prevWord, closedControlParen) {
  * @param {string} source
  * @returns {string}
  */
-export function stripJsCommentsAndStrings(source) {
+function stripJsInternal(source) {
     const src = String(source ?? '');
     const chars = new Array(src.length);
+    const lineStartSafe = [true];
     let i = 0;
     let inLineComment = false;
     let inBlockComment = false;
@@ -255,8 +262,17 @@ export function stripJsCommentsAndStrings(source) {
     let currentWordAfterDot = false;
     let justClosedControlParen = false;
 
+    const pushJsLineSafe = () => {
+        lineStartSafe.push(!inBlockComment && !inTemplate && !quote && templateBraceStack.length === 0);
+    };
+
     const blank = (idx) => {
-        chars[idx] = src[idx] === '\n' ? '\n' : ' ';
+        if (src[idx] === '\n') {
+            chars[idx] = '\n';
+            pushJsLineSafe();
+        } else {
+            chars[idx] = ' ';
+        }
     };
 
     const flushWord = () => {
@@ -309,6 +325,7 @@ export function stripJsCommentsAndStrings(source) {
             if (ch === '\n') {
                 inLineComment = false;
                 chars[i] = '\n';
+                pushJsLineSafe();
                 currentWord = '';
             } else {
                 chars[i] = ' ';
@@ -342,6 +359,7 @@ export function stripJsCommentsAndStrings(source) {
                 inRegex = false;
                 inRegexCharClass = false;
                 chars[i] = '\n';
+                pushJsLineSafe();
                 prevWord = '';
                 i++;
                 continue;
@@ -489,11 +507,16 @@ export function stripJsCommentsAndStrings(source) {
         }
 
         chars[i] = ch;
+        if (ch === '\n') pushJsLineSafe();
         recordToken(ch);
         i++;
     }
 
-    return chars.join('');
+    return { stripped: chars.join(''), lineStartSafe };
+}
+
+export function stripJsCommentsAndStrings(source) {
+    return stripJsInternal(source).stripped;
 }
 
 function computeLineOffsets(source) {
@@ -690,7 +713,7 @@ export function buildCompactLeanPromptContext(src, declStartOffset, eqOffset, ma
 
     const headerCap = Math.min(4000, Math.floor(maxContextChars * 0.25));
     const prefixBeforeDecl = src.slice(0, declStartOffset);
-    const { stripped: strippedPrefix, lineStartBlockDepth } = stripLeanInternal(`${prefixBeforeDecl}\n`);
+    const { stripped: strippedPrefix, lineStartBlockDepth, lineStartSafe } = stripLeanInternal(`${prefixBeforeDecl}\n`);
     const strippedLines = strippedPrefix.split('\n');
     let committedHeaderEnd = 0;
     let cursor = 0;
@@ -740,7 +763,7 @@ export function buildCompactLeanPromptContext(src, declStartOffset, eqOffset, ma
         for (let k = 0; k < prefixLineOffsets.length; k++) {
             const off = prefixLineOffsets[k];
             if (off < localBeforeStart) continue;
-            if ((lineStartBlockDepth[k] ?? 0) === 0) {
+            if (lineStartSafe[k] === true) {
                 safeStart = off;
                 break;
             }
@@ -831,7 +854,7 @@ export function buildCompactJsPromptContext(src, fnStartOffset, openBraceOffset,
 
     const headerCap = Math.min(4000, Math.floor(maxContextChars * 0.25));
     const prefixBeforeFn = src.slice(0, fnStartOffset);
-    const strippedPrefix = stripJsCommentsAndStrings(prefixBeforeFn);
+    const { stripped: strippedPrefix, lineStartSafe } = stripJsInternal(prefixBeforeFn);
     let committedHeaderEnd = 0;
     let cursor = 0;
     let inBlockComment = false;
@@ -902,6 +925,19 @@ export function buildCompactJsPromptContext(src, fnStartOffset, openBraceOffset,
     if (rawBeforeStart > committedHeaderEnd && src[rawBeforeStart - 1] !== '\n') {
         const nl = src.indexOf('\n', rawBeforeStart);
         localBeforeStart = (nl >= 0 && nl < fnStartOffset) ? nl + 1 : fnStartOffset;
+    }
+    if (localBeforeStart < fnStartOffset) {
+        const prefixLineOffsets = computeLineOffsets(prefixBeforeFn);
+        let safeStart = fnStartOffset;
+        for (let k = 0; k < prefixLineOffsets.length; k++) {
+            const off = prefixLineOffsets[k];
+            if (off < localBeforeStart) continue;
+            if (lineStartSafe[k] === true) {
+                safeStart = off;
+                break;
+            }
+        }
+        localBeforeStart = safeStart;
     }
     const localBefore = src.slice(localBeforeStart, fnStartOffset);
     const gapMarker = (allowGapMarker && localBeforeStart > committedHeaderEnd) ? gapMarkerText : '';
