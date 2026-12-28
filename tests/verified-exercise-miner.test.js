@@ -358,7 +358,7 @@ test('JS/TS lexer, TypeScript return-type extractor, stripTypeScriptTypes check,
 
     const typePredSrc = [
         'export function isText(type: unknown):',
-        '  type is string {',
+        '  type /* narrowed by typeof */ is string {',
         '  const kind = typeof type;',
         '  return kind === "string";',
         '}',
@@ -366,6 +366,32 @@ test('JS/TS lexer, TypeScript return-type extractor, stripTypeScriptTypes check,
     assert.deepEqual(
         extractJsTsExercisesFromSource(typePredSrc, { relPath: 'pred.ts' }).parents.map((p) => p.localName),
         ['isText']
+    );
+
+    const objPredSrc = [
+        'export function isPoint(type: unknown):',
+        '  type is {',
+        '    x: number;',
+        '    y: number;',
+        '  } {',
+        '  const p = type as { x?: unknown; y?: unknown } | null;',
+        '  return typeof p?.x === "number" && typeof p.y === "number";',
+        '}',
+    ].join('\n');
+    const objPredWhole = extractJsTsExercisesFromSource(objPredSrc, { relPath: 'pt.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(objPredWhole.referenceSolution, /typeof p\?\.x === "number"/);
+
+    assert.equal(
+        extractJsTsExercisesFromSource('export function read(): string\ntype is = {\n  host: string\n  port: number\n}', { relPath: 'alias.ts' }).parents.length,
+        0
+    );
+    assert.equal(
+        extractJsTsExercisesFromSource('export function read(): string\n\u00a0declare class Config {\n  host: string\n  port: number\n}', { relPath: 'nbsp.d.ts' }).parents.length,
+        0
+    );
+    assert.deepEqual(
+        extractJsTsExercisesFromSource('export function getIs(): is {\n  const x = 1;\n  return x;\n}', { relPath: 'retis.ts' }).parents.map((p) => p.localName),
+        ['getIs']
     );
 
     // 2c. Method call named `if` followed by division (with and without space), empty blocks, and fenced resume fallback
@@ -547,6 +573,14 @@ test('splitByParentGroup defaults to file grouping to prevent sibling-prompt lea
     ];
     assert.throws(
         () => assertZeroParentLeakage({ train: [domainlessMixedMeta[0]], val: [domainlessMixedMeta[1]], test: [] }),
+        /File-context leakage detected/i
+    );
+    const mixedPrefixed = [
+        { parentId: 'jsts:src/f0.js::a', domain: 'jsts', relPath: 'src/f0.js' },
+        { parent_id: 'src/f0.js::b', domain: 'jsts', rel_path: 'src/f0.js' },
+    ];
+    assert.throws(
+        () => assertZeroParentLeakage({ train: [mixedPrefixed[0]], val: [mixedPrefixed[1]], test: [] }),
         /File-context leakage detected/i
     );
 });

@@ -1322,17 +1322,30 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
     let braceDepth = 0;
     let sawCloseParen = false;
     let inReturnType = false;
+    let expectTypeObjAfterKeyword = false;
     let prevSig = '';
     let prevSigIdx = -1;
     let prevPrevSig = '';
+
+    const isHorizWs = (c) => c !== '\n' && c !== '\r' && /\s/.test(c);
+    const readWordAt = (pos) => {
+        let q = pos;
+        while (q < stripped.length && /[A-Za-z0-9_$]/.test(stripped[q])) q++;
+        return { word: stripped.slice(pos, q), end: q };
+    };
+    const skipAnyWs = (pos) => {
+        let q = pos;
+        while (q < stripped.length && /\s/.test(stripped[q])) q++;
+        return q;
+    };
 
     for (let i = paramsStartOffset; i < stripped.length; i++) {
         const ch = stripped[i];
         const prev = i > 0 ? stripped[i - 1] : '';
 
         // Stop if a new top-level declaration starts before finding the body `{`.
-        // Skip arbitrary leading horizontal whitespace/stripped comments without a fixed-width slice,
-        // and exclude `type is <T>` return-type predicates.
+        // Skip arbitrary horizontal whitespace (including U+00A0), and distinguish
+        // `type is <T>` return-type predicates from `type Foo = ...` / `type is = ...` aliases.
         if (
             sawCloseParen &&
             parenDepth === 0 &&
@@ -1341,10 +1354,24 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
             (i === 0 || stripped[i - 1] === '\n')
         ) {
             let p = i;
-            while (p < stripped.length && (stripped[p] === ' ' || stripped[p] === '\t')) p++;
-            const head = stripped.slice(p, p + 24);
-            if (/^(?:export|declare|function|class|const|let|var|type(?!\s+is\b)|interface|enum|namespace)\b/.test(head)) {
+            while (p < stripped.length && isHorizWs(stripped[p])) p++;
+            const { word, end } = readWordAt(p);
+            if (
+                word === 'export' || word === 'declare' || word === 'function' ||
+                word === 'class' || word === 'const' || word === 'let' || word === 'var' ||
+                word === 'interface' || word === 'enum' || word === 'namespace'
+            ) {
                 return -1;
+            }
+            if (word === 'type') {
+                const afterType = skipAnyWs(end);
+                const next = readWordAt(afterType);
+                const afterNext = skipAnyWs(next.end);
+                const nextCh = stripped[afterNext] || '';
+                const isPredicate = inReturnType && prevSig === ':' && next.word === 'is' && nextCh !== '=' && nextCh !== '<';
+                if (!isPredicate) {
+                    return -1;
+                }
             }
         }
 
@@ -1366,6 +1393,7 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
         if (sawCloseParen && parenDepth === 0 && braceDepth === 0) {
             if (ch === ':' && angleDepth === 0) {
                 inReturnType = true;
+                expectTypeObjAfterKeyword = false;
                 prevPrevSig = prevSig;
                 prevSig = ch;
                 prevSigIdx = i;
@@ -1385,18 +1413,31 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
                 prevSigIdx = i;
                 continue;
             }
+            if (inReturnType && angleDepth === 0 && ch === 'i' && stripped[i + 1] === 's' && /[A-Za-z0-9_$]/.test(prevSig)) {
+                const beforeOk = i === 0 || !/[A-Za-z0-9_$]/.test(stripped[i - 1]);
+                const afterOk = i + 2 >= stripped.length || !/[A-Za-z0-9_$]/.test(stripped[i + 2]);
+                if (beforeOk && afterOk) {
+                    expectTypeObjAfterKeyword = true;
+                    prevPrevSig = prevSig;
+                    prevSig = 's';
+                    prevSigIdx = i + 1;
+                    i++;
+                    continue;
+                }
+            }
         }
         if (ch === '{') {
             if (sawCloseParen && parenDepth === 0 && angleDepth === 0 && braceDepth === 0) {
                 if (inReturnType) {
                     const afterArrow = prevPrevSig === '=' && prevSig === '>';
                     const gapHasLiteral = prevSigIdx >= 0 && hasNonCommentLiteralBetween(rawSrc, prevSigIdx + 1, i);
-                    // Skip object return-type literal `{ ... }` when immediately preceded by `:`, `|`, `&`, or `=>`.
+                    // Skip object return-type literal `{ ... }` when immediately preceded by `:`, `|`, `&`, `=>`, or predicate `is`.
                     // If a stripped literal token (e.g. `"none"`) lies between `|` and `{`, this `{` is the body.
-                    if (!gapHasLiteral && (prevSig === ':' || prevSig === '|' || prevSig === '&' || afterArrow)) {
+                    if (!gapHasLiteral && (expectTypeObjAfterKeyword || prevSig === ':' || prevSig === '|' || prevSig === '&' || afterArrow)) {
                         const closeType = findMatchingBrace(stripped, i);
                         if (closeType < 0) return -1;
                         i = closeType;
+                        expectTypeObjAfterKeyword = false;
                         prevPrevSig = prevSig;
                         prevSig = '}';
                         prevSigIdx = closeType;
@@ -1422,6 +1463,7 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
             return -1; // declaration/overload without body
         }
         if (!/\s/.test(ch)) {
+            if (expectTypeObjAfterKeyword) expectTypeObjAfterKeyword = false;
             prevPrevSig = prevSig;
             prevSig = ch;
             prevSigIdx = i;
@@ -2071,16 +2113,13 @@ function extractSplitGroupKey(row, groupBy) {
     const pid = String(row?.parentId || row?.parent_id || '');
     if (groupBy === 'parent') return pid;
     if (row?.splitGroup || row?.split_group) return String(row.splitGroup || row.split_group).replace(/\\/g, '/');
-    const colonIdx = pid.indexOf(':');
-    const sepIdx = pid.indexOf('::');
-    const hasDomainColon = colonIdx > 0 && (sepIdx < 0 || colonIdx < sepIdx);
-    const derivedDomain = hasDomainColon ? pid.slice(0, colonIdx) : (row?.domain || '');
     if (row?.relPath || row?.rel_path) {
-        const normRel = String(row.relPath || row.rel_path).replace(/\\/g, '/');
-        return hasDomainColon ? `${derivedDomain}:${normRel}` : normRel;
+        return String(row.relPath || row.rel_path).replace(/\\/g, '/');
     }
-    const filePart = (sepIdx > 0 ? pid.slice(0, sepIdx) : pid).replace(/\\/g, '/');
-    return hasDomainColon ? filePart : filePart;
+    const sepIdx = pid.indexOf('::');
+    let filePart = (sepIdx > 0 ? pid.slice(0, sepIdx) : pid).replace(/\\/g, '/');
+    filePart = filePart.replace(/^[A-Za-z][A-Za-z0-9_-]+:/, '');
+    return filePart;
 }
 
 /**
