@@ -12,6 +12,7 @@ import {
     exportLocalTrainingDatasets,
 } from '../src/pr-telemetry.js';
 import { assertNoPrivateLocalFilesInPublicDir } from '../scripts/build_public_sft_release.js';
+import { formatDemonstrationToChatMl } from '../src/verified-exercise-miner.js';
 
 const PROJECT_ROOT = path.resolve(import.meta.dirname, '..');
 
@@ -32,6 +33,10 @@ test('assertNoPrivateLocalFilesInPublicDir allows clean public splits and reject
     fs.rmSync(path.join(tmpDir, 'pr_review_dpo_local.jsonl'));
     fs.writeFileSync(path.join(tmpDir, 'antigravity_traces_sft_local.jsonl'), '{}\n');
     assert.throws(() => assertNoPrivateLocalFilesInPublicDir(tmpDir), /forbidden in public release/i);
+
+    fs.rmSync(path.join(tmpDir, 'antigravity_traces_sft_local.jsonl'));
+    fs.writeFileSync(path.join(tmpDir, 'verified_exercises_train_local.jsonl'), '{}\n');
+    assert.throws(() => assertNoPrivateLocalFilesInPublicDir(tmpDir), /forbidden in public release/i);
 });
 
 test('Colab QLoRA shell runners pass bash -n and default INCLUDE_LOCAL_PR_DATASETS=0', () => {
@@ -40,6 +45,7 @@ test('Colab QLoRA shell runners pass bash -n and default INCLUDE_LOCAL_PR_DATASE
         execFileSync('bash', ['-n', abs], { encoding: 'utf8' });
         const src = fs.readFileSync(abs, 'utf8');
         assert.match(src, /INCLUDE_LOCAL_PR_DATASETS="\$\{INCLUDE_LOCAL_PR_DATASETS:-0\}"/);
+        assert.match(src, /INCLUDE_LOCAL_VERIFIED_EXERCISES="\$\{INCLUDE_LOCAL_VERIFIED_EXERCISES:-0\}"/);
     }
 });
 
@@ -94,6 +100,21 @@ test('Qwen 30B & Gemma 4 31B Python trainers resolve optional PR splits and load
 
     assert.equal(exported.sftCount, 1);
     assert.equal(exported.dpoCount, 1);
+
+    const sampleVerifiedEx = formatDemonstrationToChatMl(
+        {
+            exerciseId: 'jsts:math.js::add#whole',
+            parentId: 'jsts:math.js::add',
+            domain: 'jsts',
+            format: 'whole',
+            privacyScope: 'portable',
+            promptPayload: 'Implement `add`.',
+            referenceAnswer: '  return a + b;',
+        },
+        { ok: true, verifier: 'jsts-syntax', axioms: [] }
+    );
+    const verifiedExPath = path.join(tmpDir, 'verified_exercises_train_local.jsonl');
+    fs.writeFileSync(verifiedExPath, JSON.stringify(sampleVerifiedEx) + '\n');
 
     const pyCheck = `
 import argparse
@@ -165,6 +186,16 @@ for mod in (qwen_tr, gemma_tr):
     assert len(rendered_sft) == 3, f"expected 3 SFT records, got {len(rendered_sft)}"
     dpo_ds = mod.load_dpo_dataset(dpos, tokenizer=tok, max_chars=36000)
     assert len(dpo_ds) == 2, f"expected 2 DPO pairs, got {len(dpo_ds)}"
+
+    # Verified exercises optional resolver + rendering check
+    vex_path = ${JSON.stringify(verifiedExPath)}
+    assert mod.resolve_optional_verified_exercise_paths(argparse.Namespace(verified_exercises_dataset=missing_path, verified_exercises_oversample=2)) == []
+    assert mod.resolve_optional_verified_exercise_paths(argparse.Namespace(verified_exercises_dataset=empty_path, verified_exercises_oversample=2)) == []
+    assert mod.resolve_optional_verified_exercise_paths(argparse.Namespace(verified_exercises_dataset=vex_path, verified_exercises_oversample=0)) == []
+    vex_resolved = mod.resolve_optional_verified_exercise_paths(argparse.Namespace(verified_exercises_dataset=vex_path, verified_exercises_oversample=2))
+    assert len(vex_resolved) == 2 and vex_resolved[0] == vex_path
+    rendered_vex = mod._read_rendered_sft_records(vex_resolved, tokenizer=tok, max_chars=36000)
+    assert len(rendered_vex) == 2, f"expected 2 verified exercise records, got {len(rendered_vex)}"
 
 print("PYTHON_TRAINERS_OK")
 `;

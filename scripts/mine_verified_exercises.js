@@ -6,10 +6,14 @@
  * targets without modifying any source repository.
  */
 
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+    extractLeanExercisesFromSource,
     extractLeanExercisesFromDir,
+    extractJsTsExercisesFromSource,
     extractJsTsExercisesFromDir,
     verifyLeanCandidate,
     verifyJsTsCandidate,
@@ -42,6 +46,8 @@ function parseCliArgs(argv) {
         limit: 10,
         verifyReference: false,
         out: '',
+        splitDir: '',
+        seed: 'riemann-8k-v1',
         splitSummary: false,
         json: false,
     };
@@ -60,6 +66,8 @@ function parseCliArgs(argv) {
             opts.limit = Number.parseInt(raw, 10);
         } else if (arg === '--verify-reference') opts.verifyReference = true;
         else if (arg === '--out') opts.out = path.resolve(requireFlagValue(argv, i++, arg));
+        else if (arg === '--split-dir') opts.splitDir = path.resolve(requireFlagValue(argv, i++, arg));
+        else if (arg === '--seed') opts.seed = requireFlagValue(argv, i++, arg);
         else if (arg === '--split-summary') opts.splitSummary = true;
         else if (arg === '--json') opts.json = true;
         else {
@@ -73,7 +81,51 @@ function parseCliArgs(argv) {
     if (opts.out && !opts.verifyReference) {
         throw new Error('Refusing to write --out without --verify-reference (cannot publish unverified demonstrations).');
     }
+    if (opts.splitDir && !opts.verifyReference) {
+        throw new Error('Refusing to write --split-dir without --verify-reference (cannot publish unverified demonstrations).');
+    }
     return opts;
+}
+
+function findNearestExistingAncestor(targetPath) {
+    let cur = path.resolve(targetPath);
+    while (!fs.existsSync(cur)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+    }
+    return cur;
+}
+
+function limitExtracted(res, limitParents) {
+    const parents = limitParents ? res.parents.slice(0, limitParents) : res.parents;
+    const allowed = new Set(parents.map((p) => p.parentId));
+    const exercises = res.exercises.filter((ex) => allowed.has(ex.parentId));
+    return { parents, exercises, filesScanned: 1 };
+}
+
+function writeAtomicJsonFile(filePath, data, mode) {
+    const resolved = path.resolve(filePath);
+    if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite symlink destination: ${resolved}`);
+    }
+    const parentDir = path.dirname(resolved);
+    fs.mkdirSync(parentDir, { recursive: true });
+    const base = path.basename(resolved);
+    const tmpPath = path.join(parentDir, `.${base}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    const body = JSON.stringify(data, null, 2) + '\n';
+    try {
+        fs.writeFileSync(tmpPath, body, { encoding: 'utf8', mode });
+        fs.chmodSync(tmpPath, mode);
+        fs.renameSync(tmpPath, resolved);
+    } finally {
+        try {
+            if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+            // best-effort temp cleanup
+        }
+    }
+    return { outPath: resolved, mode, sha256: crypto.createHash('sha256').update(body, 'utf8').digest('hex') };
 }
 
 function countByFormat(exercises) {
@@ -89,7 +141,7 @@ function main() {
     const report = {
         domain: opts.domain,
         verifyReference: opts.verifyReference,
-        dryRun: !opts.out,
+        dryRun: !opts.out && !opts.splitDir,
         domains: {},
     };
 
@@ -97,11 +149,19 @@ function main() {
     const allDemoRecords = [];
 
     if (opts.domain === 'lean' || opts.domain === 'all') {
-        const extracted = extractLeanExercisesFromDir(opts.leanDir, {
-            baseDir: opts.leanProject,
-            privacyScope: 'local',
-            limitParents: opts.limit,
-        });
+        const extracted = fs.statSync(opts.leanDir).isFile()
+            ? limitExtracted(
+                extractLeanExercisesFromSource(fs.readFileSync(opts.leanDir, 'utf8'), {
+                    relPath: path.relative(opts.leanProject, opts.leanDir).replace(/\\/g, '/'),
+                    privacyScope: 'local',
+                }),
+                opts.limit
+            )
+            : extractLeanExercisesFromDir(opts.leanDir, {
+                baseDir: opts.leanProject,
+                privacyScope: 'local',
+                limitParents: opts.limit,
+            });
         const stats = {
             filesScanned: extracted.filesScanned,
             parents: extracted.parents.length,
@@ -134,11 +194,19 @@ function main() {
     }
 
     if (opts.domain === 'jsts' || opts.domain === 'all') {
-        const extracted = extractJsTsExercisesFromDir(opts.jstsDir, {
-            baseDir: opts.jstsDir,
-            privacyScope: 'portable',
-            limitParents: opts.limit,
-        });
+        const extracted = fs.statSync(opts.jstsDir).isFile()
+            ? limitExtracted(
+                extractJsTsExercisesFromSource(fs.readFileSync(opts.jstsDir, 'utf8'), {
+                    relPath: path.basename(opts.jstsDir),
+                    privacyScope: 'portable',
+                }),
+                opts.limit
+            )
+            : extractJsTsExercisesFromDir(opts.jstsDir, {
+                baseDir: opts.jstsDir,
+                privacyScope: 'portable',
+                limitParents: opts.limit,
+            });
         const stats = {
             filesScanned: extracted.filesScanned,
             parents: extracted.parents.length,
@@ -178,13 +246,14 @@ function main() {
         multiSolutionExerciseCount: dedup.multiSolutionExerciseCount,
     };
 
+    const writingOutput = Boolean(opts.out || opts.splitDir);
     let downgradedCount = 0;
     for (const rec of dedup.unique) {
         const row = formatDemonstrationToChatMl(rec.ex, rec.ver, {
             teacherModel: 'reference',
             project: rec.ex.domain === 'lean' ? 'pascal-formal-kernel' : 'toolkit',
         });
-        if (opts.out && row.verification_status !== 'VERIFIED') {
+        if (writingOutput && row.verification_status !== 'VERIFIED') {
             downgradedCount++;
             continue;
         }
@@ -194,26 +263,82 @@ function main() {
         report.downgradedSkipped = downgradedCount;
     }
 
-    if (opts.splitSummary || opts.out) {
-        const splits = splitByParentGroup(allVerifiedRows, { valRatio: 0.1, testRatio: 0.1, groupBy: 'file' });
-        const check = assertZeroParentLeakage(splits, { groupBy: 'file' });
+    let computedSplits = null;
+    if (opts.splitSummary || opts.out || opts.splitDir) {
+        computedSplits = splitByParentGroup(allVerifiedRows, {
+            valRatio: 0.1,
+            testRatio: 0.1,
+            groupBy: 'file',
+            seed: opts.seed,
+        });
+        const check = assertZeroParentLeakage(computedSplits, { groupBy: 'file' });
         report.splits = {
             groupBy: 'file',
+            seed: opts.seed,
             counts: check.counts,
             uniqueParents: check.uniqueParents,
             parentLeakage: 0,
         };
     }
 
+    if (writingOutput && allVerifiedRows.length === 0) {
+        throw new Error('No verified demonstrations produced; refusing to write an empty dataset.');
+    }
+
+    const includesLean = opts.domain === 'lean' || opts.domain === 'all';
+    const hasLocal = includesLean || allVerifiedRows.some((r) => r.privacy_scope === 'local' || r.domain === 'lean');
+    const privacyScope = hasLocal ? 'local' : 'portable';
+
     if (opts.out) {
-        if (allVerifiedRows.length === 0) {
-            throw new Error('No verified demonstrations produced; refusing to overwrite --out with an empty dataset.');
-        }
-        const includesLean = opts.domain === 'lean' || opts.domain === 'all';
-        const hasLocal = includesLean || allVerifiedRows.some((r) => r.privacy_scope === 'local' || r.domain === 'lean');
-        const privacyScope = hasLocal ? 'local' : 'portable';
         const written = writeVerifiedDatasetJsonl(opts.out, allVerifiedRows, { privacyScope });
         report.output = written;
+    }
+
+    if (opts.splitDir) {
+        const resolvedSplitDir = path.resolve(opts.splitDir);
+        if (fs.existsSync(resolvedSplitDir) && fs.lstatSync(resolvedSplitDir).isSymbolicLink()) {
+            throw new Error(`Refusing to write splits into symlink directory: ${resolvedSplitDir}`);
+        }
+        const nearestAncestor = findNearestExistingAncestor(resolvedSplitDir);
+        const realAncestor = fs.realpathSync(nearestAncestor);
+        const realSplitDir = path.resolve(realAncestor, path.relative(nearestAncestor, resolvedSplitDir));
+        const normLex = `${resolvedSplitDir.replace(/\\/g, '/')}/`;
+        const normReal = `${realSplitDir.replace(/\\/g, '/')}/`;
+        if (privacyScope === 'local' && (/\/public\//i.test(normLex) || /\/public\//i.test(normReal))) {
+            throw new Error(`Refusing to write local/proprietary dataset inside public directory: ${resolvedSplitDir}`);
+        }
+
+        report.splitOutputs = {};
+        for (const splitName of ['train', 'val', 'test']) {
+            const rows = computedSplits[splitName] || [];
+            if (rows.length === 0) {
+                report.splitOutputs[splitName] = { written: 0, skipped: true };
+                continue;
+            }
+            const fileName = privacyScope === 'local'
+                ? `verified_exercises_${splitName}_local.jsonl`
+                : `verified_exercises_jsts_${splitName}.jsonl`;
+            const targetPath = path.join(resolvedSplitDir, fileName);
+            const written = writeVerifiedDatasetJsonl(targetPath, rows, { privacyScope });
+            const sha256 = crypto.createHash('sha256').update(fs.readFileSync(written.outPath)).digest('hex');
+            report.splitOutputs[splitName] = { ...written, sha256 };
+        }
+
+        const manifestName = privacyScope === 'local'
+            ? 'verified_exercises_manifest_local.json'
+            : 'verified_exercises_jsts_manifest.json';
+        const manifestMode = privacyScope === 'local' ? 0o600 : 0o644;
+        const manifestData = {
+            generatedAt: new Date().toISOString(),
+            seed: opts.seed,
+            domain: opts.domain,
+            privacyScope,
+            domains: report.domains,
+            dedup: report.dedup,
+            splits: report.splits,
+            files: report.splitOutputs,
+        };
+        report.manifest = writeAtomicJsonFile(path.join(resolvedSplitDir, manifestName), manifestData, manifestMode);
     }
 
     if (opts.json) {
@@ -229,6 +354,16 @@ function main() {
         }
         if (report.output) {
             console.log(`  [out] wrote ${report.output.written} rows to ${report.output.outPath}`);
+        }
+        if (report.splitOutputs) {
+            for (const [splitName, info] of Object.entries(report.splitOutputs)) {
+                console.log(info.skipped
+                    ? `  [split:${splitName}] skipped (0 rows)`
+                    : `  [split:${splitName}] wrote ${info.written} rows to ${info.outPath}`);
+            }
+        }
+        if (report.manifest) {
+            console.log(`  [manifest] ${report.manifest.outPath}`);
         }
     }
 }

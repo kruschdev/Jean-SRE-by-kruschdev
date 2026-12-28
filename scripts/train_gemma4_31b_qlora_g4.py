@@ -148,6 +148,17 @@ def parse_args() -> argparse.Namespace:
         help="Oversample factor for the optional local PR review DPO split (0 disables).",
     )
     parser.add_argument(
+        "--verified-exercises-dataset",
+        default="data/distillation/verified_exercises_train_local.jsonl",
+        help="Optional strictly local Riemann-8K verified exercise SFT train split.",
+    )
+    parser.add_argument(
+        "--verified-exercises-oversample",
+        type=int,
+        default=1,
+        help="Oversample factor for the optional Riemann-8K verified exercise SFT train split (0 disables).",
+    )
+    parser.add_argument(
         "--adapter-dir",
         default="",
         help="Optional existing PEFT LoRA checkpoint directory to resume/calibrate.",
@@ -188,6 +199,17 @@ def resolve_optional_pr_review_paths(args: argparse.Namespace) -> tuple[list[str
             dpo_paths.extend([p] * dpo_over)
 
     return sft_paths, dpo_paths
+
+
+def resolve_optional_verified_exercise_paths(args: argparse.Namespace) -> list[str]:
+    """Resolve optional strictly local Riemann-8K verified exercise SFT train split when present and non-empty."""
+    raw = str(getattr(args, "verified_exercises_dataset", "") or "").strip()
+    over = min(8, max(0, int(getattr(args, "verified_exercises_oversample", 0) or 0)))
+    if raw and over > 0:
+        p = Path(raw)
+        if p.is_file() and p.stat().st_size > 0:
+            return [str(p)] * over
+    return []
 
 
 def _clean_utf8(text: str) -> str:
@@ -752,6 +774,11 @@ def main() -> None:
         if argon_path.exists():
             data_files.extend([str(argon_path)] * 2)
             print(f"[QLoRA-Gemma4-31B] Including Argon Golden Remediation dataset (2x oversampled) from {argon_path}", flush=True)
+
+        verified_ex_paths = resolve_optional_verified_exercise_paths(args)
+        if verified_ex_paths:
+            data_files.extend(verified_ex_paths)
+            print(f"[QLoRA-Gemma4-31B] Including {len(verified_ex_paths)}x Riemann-8K verified exercise SFT split from {verified_ex_paths[0]}", flush=True)
 
         pinned_files = []
         cal_path = Path(args.calibration_dataset)

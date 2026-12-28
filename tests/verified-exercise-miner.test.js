@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,6 +28,7 @@ import {
     compareCheckpointsPaired,
 } from '../src/eval-metrics.js';
 import { assertNoPrivateLocalFilesInPublicDir } from '../scripts/build_public_sft_release.js';
+import { runEvalCli } from '../scripts/eval_checkpoint_riemann.js';
 
 const PROJECT_ROOT = path.resolve(import.meta.dirname, '..');
 const HOMELAB_ROOT = path.resolve(PROJECT_ROOT, '..', '..');
@@ -1028,4 +1030,142 @@ test('Riemann-8K Section 5.4 eval metrics validate bounds, k-ordered pass@k, and
     ];
     assert.equal(compareCheckpointsPaired(baseSkill, tunedSkill, { k: 1 }).diagnosis, 'SKILL_DOMINANT');
     assert.equal(compareCheckpointsPaired(tunedSkill, baseSkill, { k: 1 }).diagnosis, 'REGRESSION');
+});
+
+test('mine_verified_exercises CLI --split-dir supports single-file targets, writes 0600 splits + SHA-256 manifest, and enforces privacy guards', (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'riemann-split-cli-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const cliPath = path.join(PROJECT_ROOT, 'scripts/mine_verified_exercises.js');
+    const jsFixture = path.join(tmpDir, 'sample_util.js');
+    fs.writeFileSync(
+        jsFixture,
+        [
+            'export function addScaled(a, b, factor) {',
+            '  const sum = a + b;',
+            '  const scaled = sum * factor;',
+            '  const rounded = Math.round(scaled);',
+            '  return Math.max(0, rounded);',
+            '}',
+        ].join('\n')
+    );
+    const splitDir = path.join(tmpDir, 'splits_out');
+
+    // Rejects --split-dir without --verify-reference
+    assert.throws(() => execFileSync(NODE22_BIN, [cliPath, '--domain', 'jsts', '--jsts-dir', jsFixture, '--split-dir', splitDir], { stdio: 'pipe' }));
+
+    // Rejects /public/ destination for local/all domain
+    const pubDir = path.join(tmpDir, 'public', 'nested');
+    assert.throws(() => execFileSync(NODE22_BIN, [
+        cliPath,
+        '--domain', 'all',
+        '--lean-dir', UNITS_LEAN_PATH,
+        '--lean-project', PASCAL_FORMAL_ROOT,
+        '--jsts-dir', jsFixture,
+        '--limit', '1',
+        '--verify-reference',
+        '--split-dir', pubDir,
+    ], { stdio: 'pipe' }));
+
+    // Single .lean + single .js file targets succeed and emit 0600 splits + verified SHA-256 manifest
+    const raw = execFileSync(NODE22_BIN, [
+        cliPath,
+        '--domain', 'all',
+        '--lean-dir', UNITS_LEAN_PATH,
+        '--lean-project', PASCAL_FORMAL_ROOT,
+        '--jsts-dir', jsFixture,
+        '--limit', '2',
+        '--verify-reference',
+        '--seed', 'test-seed-1',
+        '--split-dir', splitDir,
+        '--json',
+    ], { encoding: 'utf8' });
+    const report = JSON.parse(raw);
+    assert.equal(report.dryRun, false);
+    assert.equal(report.domains.lean.filesScanned, 1);
+    assert.equal(report.domains.jsts.filesScanned, 1);
+    assert.ok(report.domains.lean.verified >= 1);
+    assert.equal(report.domains.jsts.verified, 3);
+    assert.equal(report.splits.parentLeakage, 0);
+    assert.equal(report.splits.seed, 'test-seed-1');
+
+    const manifestPath = path.join(splitDir, 'verified_exercises_manifest_local.json');
+    assert.ok(fs.existsSync(manifestPath));
+    assert.equal(fs.statSync(manifestPath).mode & 0o777, 0o600);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    assert.equal(manifest.privacyScope, 'local');
+    let totalWritten = 0;
+    for (const [name, info] of Object.entries(manifest.files)) {
+        if (info.skipped) continue;
+        assert.ok(info.outPath.endsWith(`verified_exercises_${name}_local.jsonl`));
+        assert.equal(fs.statSync(info.outPath).mode & 0o777, 0o600);
+        const bytes = fs.readFileSync(info.outPath);
+        const actualSha = crypto.createHash('sha256').update(bytes).digest('hex');
+        assert.equal(actualSha, info.sha256);
+        totalWritten += info.written;
+    }
+    assert.equal(totalWritten, report.dedup.unique);
+});
+
+test('eval_checkpoint_riemann CLI evaluates single and paired snake_case JSONL, gates regressions, and protects --out symlinks', (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'riemann-eval-cli-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+    const baseFile = path.join(tmpDir, 'base.jsonl');
+    const tunedBudgetFile = path.join(tmpDir, 'tuned_budget.jsonl');
+    const tunedSkillFile = path.join(tmpDir, 'tuned_skill.jsonl');
+    const badFile = path.join(tmpDir, 'bad.jsonl');
+
+    fs.writeFileSync(baseFile, [
+        JSON.stringify({ problem_id: 'p1', draw_index: 0, submitted: false, accepted: false, output_tokens: 32768 }),
+        JSON.stringify({ problem_id: 'p2', draw_index: 0, submitted: true, accepted: false, output_tokens: 5000 }),
+    ].join('\n') + '\n');
+    fs.writeFileSync(tunedBudgetFile, [
+        JSON.stringify({ problem_id: 'p1', draw_index: 0, submitted: true, accepted: true, output_tokens: 12000 }),
+        JSON.stringify({ problem_id: 'p2', draw_index: 0, submitted: true, accepted: false, output_tokens: 4000 }),
+    ].join('\n') + '\n');
+    fs.writeFileSync(tunedSkillFile, [
+        JSON.stringify({ problem_id: 'p1', draw_index: 0, submitted: false, accepted: false, output_tokens: 32768 }),
+        JSON.stringify({ problem_id: 'p2', draw_index: 0, submitted: true, accepted: true, output_tokens: 4000 }),
+    ].join('\n') + '\n');
+    fs.writeFileSync(badFile, JSON.stringify({ problem_id: 'p1', draw_index: 0, submitted: 'yes', accepted: false, output_tokens: 100 }) + '\n');
+
+    // Single mode
+    const single = runEvalCli(['--attempts', tunedSkillFile, '--k', '1', '--json']);
+    assert.equal(single.mode, 'single');
+    assert.equal(single.exitCode, 0);
+    assert.equal(single.result.acceptedAttempts, 1);
+
+    // Paired diagnoses
+    const outReport = path.join(tmpDir, 'report.json');
+    const budget = runEvalCli(['--base', baseFile, '--tuned', tunedBudgetFile, '--k', '1', '--out', outReport]);
+    assert.equal(budget.result.diagnosis, 'BUDGET_CALIBRATION_DOMINANT');
+    assert.equal(budget.exitCode, 0);
+    assert.equal(JSON.parse(fs.readFileSync(outReport, 'utf8')).diagnosis, 'BUDGET_CALIBRATION_DOMINANT');
+
+    const skill = runEvalCli(['--base', baseFile, '--tuned', tunedSkillFile, '--k', '1']);
+    assert.equal(skill.result.diagnosis, 'SKILL_DOMINANT');
+    assert.equal(skill.exitCode, 0);
+
+    // Regression exit code 2 when --fail-on-regression is set (both programmatic and subprocess)
+    const reg = runEvalCli(['--base', tunedSkillFile, '--tuned', baseFile, '--k', '1', '--fail-on-regression']);
+    assert.equal(reg.result.diagnosis, 'REGRESSION');
+    assert.equal(reg.exitCode, 2);
+
+    const cliPath = path.join(PROJECT_ROOT, 'scripts/eval_checkpoint_riemann.js');
+    let subExit = 0;
+    try {
+        execFileSync(NODE22_BIN, [cliPath, '--base', tunedSkillFile, '--tuned', baseFile, '--k', '1', '--fail-on-regression', '--json'], { stdio: 'pipe' });
+    } catch (err) {
+        subExit = err.status;
+    }
+    assert.equal(subExit, 2);
+
+    // Symlink --out refused and malformed JSONL refused
+    const targetFile = path.join(tmpDir, 'real_target.json');
+    fs.writeFileSync(targetFile, '{}');
+    const linkOut = path.join(tmpDir, 'link_out.json');
+    fs.symlinkSync(targetFile, linkOut);
+    assert.throws(() => runEvalCli(['--attempts', tunedSkillFile, '--out', linkOut]), /symlink/i);
+    assert.throws(() => runEvalCli(['--attempts', badFile]), /boolean/i);
 });

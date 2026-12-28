@@ -16,6 +16,7 @@
     "harvest-sft": "node scripts/harvest_lego_and_referee_calibration.js",
     "harvest-agy": "node scripts/harvest_antigravity_traces.js",
     "build-sft": "node scripts/build_public_sft_release.js",
-    "mine-exercises": "node scripts/mine_verified_exercises.js"
+    "mine-exercises": "node scripts/mine_verified_exercises.js",
+    "eval-riemann": "node scripts/eval_checkpoint_riemann.js"
   }
 }
