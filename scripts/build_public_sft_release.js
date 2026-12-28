@@ -527,22 +527,72 @@ function main() {
 }
 
 const PUBLIC_EXCLUDED_FILE_RE = /(?:_local\.jsonl$|^pr_review_|pascal[-_]formal)/i;
+const LOCAL_PRIVACY_SCOPE_RE = /"privacy_scope"\s*:\s*"local"/;
+
+function fileContainsLocalPrivacyScope(filePath) {
+    const fd = fs.openSync(filePath, 'r');
+    const chunkSize = 1024 * 1024;
+    const overlap = 64;
+    const buf = Buffer.allocUnsafe(chunkSize);
+    let tail = '';
+    try {
+        while (true) {
+            const bytesRead = fs.readSync(fd, buf, 0, chunkSize, null);
+            if (bytesRead <= 0) break;
+            const text = tail + buf.subarray(0, bytesRead).toString('utf8');
+            if (LOCAL_PRIVACY_SCOPE_RE.test(text)) return true;
+            tail = text.length > overlap ? text.slice(-overlap) : text;
+        }
+    } finally {
+        fs.closeSync(fd);
+    }
+    return false;
+}
 
 /**
  * Guard against accidentally bundling strictly local/private training splits
- * (such as `pr_review_*_local.jsonl` or `*_local.jsonl`) into `publicDir`.
+ * (such as `pr_review_*_local.jsonl`, `*_local.jsonl`, `pascal[-_]formal*`,
+ * symlinks, or JSONL rows marked `"privacy_scope":"local"`) into `publicDir`,
+ * scanning recursively across all nested subdirectories.
  *
  * @param {string} publicDir
  * @returns {string[]}
  */
 export function assertNoPrivateLocalFilesInPublicDir(publicDir) {
     if (!fs.existsSync(publicDir)) return [];
-    const entries = fs.readdirSync(publicDir);
-    const blocked = entries.filter((name) => PUBLIC_EXCLUDED_FILE_RE.test(name));
+    const allowedEntries = [];
+    const blocked = [];
+
+    const walk = (dir) => {
+        const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+        for (const entry of entries) {
+            const fullPath = path.join(dir, entry.name);
+            const rel = path.relative(publicDir, fullPath).replace(/\\/g, '/');
+            if (entry.isSymbolicLink()) {
+                blocked.push(`${rel} (symlink)`);
+                continue;
+            }
+            if (entry.isDirectory()) {
+                walk(fullPath);
+                continue;
+            }
+            if (PUBLIC_EXCLUDED_FILE_RE.test(entry.name) || PUBLIC_EXCLUDED_FILE_RE.test(rel)) {
+                blocked.push(rel);
+                continue;
+            }
+            if (entry.name.endsWith('.jsonl') && fileContainsLocalPrivacyScope(fullPath)) {
+                blocked.push(`${rel} (privacy_scope:local)`);
+                continue;
+            }
+            allowedEntries.push(rel);
+        }
+    };
+
+    walk(publicDir);
     if (blocked.length > 0) {
         throw new Error(`Private/local dataset(s) forbidden in public release directory: ${blocked.join(', ')}`);
     }
-    return entries;
+    return allowedEntries;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {

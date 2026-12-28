@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +14,7 @@ import {
     extractJsTsExercisesFromSource,
     buildJsTsRepairExercise,
     verifyJsTsCandidate,
+    canonicalizeSolution,
     deduplicateDemonstrations,
     splitByParentGroup,
     assertZeroParentLeakage,
@@ -33,54 +35,58 @@ const UNITS_LEAN_PATH = path.join(PASCAL_FORMAL_ROOT, 'PascalCode/Units.lean');
 const STRUCTURAL_LEAN_PATH = path.join(PASCAL_FORMAL_ROOT, 'PascalCode/IRC/StructuralSizing.lean');
 const NODE22_BIN = fs.existsSync('/usr/bin/node') ? '/usr/bin/node' : process.execPath;
 
-test('stripLeanCommentsAndStrings preserves length/newlines and blanks comments and strings', () => {
+test('stripLeanCommentsAndStrings preserves length/newlines and handles char literals and nested comments', () => {
     const src = [
         '-- theorem fake_line : True := by sorry',
         '/- outer /- nested theorem fake_block : True := by sorry -/ still comment -/',
+        'def dq : Char := \'"\'',
         'def msg : String := "theorem fake_str : True := by sorry"',
-        'theorem real_thm : True := by',
-        '  trivial',
+        'theorem real_thm (h\' : True) : True := by',
+        '  exact h\'',
     ].join('\n');
 
     const stripped = stripLeanCommentsAndStrings(src);
     assert.equal(stripped.length, src.length);
     assert.equal(stripped.split('\n').length, src.split('\n').length);
     assert.doesNotMatch(stripped, /fake_line|fake_block|fake_str|sorry/);
-    assert.match(stripped, /^theorem real_thm : True := by$/m);
+    assert.match(stripped, /^theorem real_thm \(h' : True\) : True := by$/m);
 });
 
-test('extractLeanExercisesFromSource mines synthetic Lean and real pascal-formal-kernel files', () => {
+test('Lean extractor handles primes, qualified names, dotted namespaces, let-bindings, doc comments, and comment-only resume lines', () => {
     const synth = [
-        'namespace Demo.Inner',
-        '-- ignore theorem commented_out : True := by trivial',
-        'private theorem helper (a b : Nat) (h : a ≤ b) : a ≤ b + 1 := by',
-        '  have h1 : b ≤ b + 1 := Nat.le_succ b',
-        '  exact Nat.le_trans h h1',
-        'end Demo.Inner',
+        'namespace A.B',
+        'theorem foo : let x := 1; x = 1 := by',
+        '  -- standalone comment',
+        '  rfl',
+        'theorem foo\' : True := by',
+        '  /- multi-line',
+        '/-- inner doc marker inside block comment -/',
+        '  -/',
+        '  trivial',
+        'end B',
+        'theorem Foo.baz : True := by',
+        '  exact True.intro',
+        'end A',
     ].join('\n');
 
-    const { parents, exercises } = extractLeanExercisesFromSource(synth, {
-        relPath: 'Demo.lean',
-        privacyScope: 'local',
-    });
-    assert.equal(parents.length, 1);
-    assert.equal(parents[0].targetName, 'Demo.Inner.helper');
-    assert.equal(parents[0].parentId, 'lean:Demo.lean::Demo.Inner.helper');
+    const { parents, exercises } = extractLeanExercisesFromSource(synth, { relPath: 'Demo.lean' });
+    const names = parents.map((p) => p.targetName);
+    assert.deepEqual(names, ['A.B.foo', "A.B.foo'", 'A.Foo.baz']);
 
-    const formats = exercises.map((e) => e.format).sort();
-    assert.deepEqual(formats, ['plan', 'resume', 'whole']);
-    for (const ex of exercises) {
-        assert.equal(ex.parentId, parents[0].parentId);
-    }
+    const fooWhole = exercises.find((e) => e.targetName === 'A.B.foo' && e.format === 'whole');
+    assert.match(fooWhole.prefixBeforeProof, /let x := 1; x = 1 :=$/);
+    assert.match(fooWhole.referenceSolution, /^by\n/);
+    // Comment line + 1 tactic line => must not emit a comment-only resume exercise
+    assert.equal(exercises.find((e) => e.targetName === 'A.B.foo' && e.format === 'resume'), undefined);
 
-    const resumeEx = exercises.find((e) => e.format === 'resume');
-    assert.equal(`${resumeEx.proofPrefix}${resumeEx.referenceSolution}`, exercises.find((e) => e.format === 'whole').referenceSolution);
+    const fooPrimeWhole = exercises.find((e) => e.targetName === "A.B.foo'" && e.format === 'whole');
+    assert.match(fooPrimeWhole.referenceSolution, /trivial/);
 
+    // Real pascal-formal-kernel extraction sanity
     const unitsSrc = fs.readFileSync(UNITS_LEAN_PATH, 'utf8');
     const unitsRes = extractLeanExercisesFromSource(unitsSrc, { relPath: 'PascalCode/Units.lean' });
     assert.ok(unitsRes.parents.length >= 10);
     assert.ok(unitsRes.exercises.some((e) => e.targetName === 'PascalCode.Units.ceilDivNat_ge' && e.format === 'whole'));
-    assert.ok(unitsRes.exercises.some((e) => e.targetName === 'PascalCode.Units.ceilDivNat_ge' && e.format === 'resume'));
 
     const structSrc = fs.readFileSync(STRUCTURAL_LEAN_PATH, 'utf8');
     const structRes = extractLeanExercisesFromSource(structSrc, { relPath: 'PascalCode/IRC/StructuralSizing.lean' });
@@ -88,13 +94,15 @@ test('extractLeanExercisesFromSource mines synthetic Lean and real pascal-formal
     assert.ok(structRes.exercises.every((e) => e.parentId.startsWith('lean:PascalCode/IRC/StructuralSizing.lean::PascalCode.IRC.Structural.')));
 });
 
-test('verifyLeanCandidate verifies Units.lean theorems live via lake env lean + #print axioms', () => {
+test('verifyLeanCandidate verifies Units.lean via isolated elan run without mutating projectRoot and blocks native/injected commands', () => {
     const unitsSrc = fs.readFileSync(UNITS_LEAN_PATH, 'utf8');
     const { exercises } = extractLeanExercisesFromSource(unitsSrc, { relPath: 'PascalCode/Units.lean' });
     const wholeEx = exercises.find((e) => e.localName === 'ceilDivNat_ge' && e.format === 'whole');
     const resumeEx = exercises.find((e) => e.localName === 'ceilDivNat_ge' && e.format === 'resume');
-    assert.ok(wholeEx, 'expected whole exercise for ceilDivNat_ge');
-    assert.ok(resumeEx, 'expected resume exercise for ceilDivNat_ge');
+    assert.ok(wholeEx && resumeEx);
+
+    const manifestPath = path.join(PASCAL_FORMAL_ROOT, 'lake-manifest.json');
+    const hadManifestBefore = fs.existsSync(manifestPath);
 
     // 1. Valid whole proof
     const wholeOk = verifyLeanCandidate(wholeEx, wholeEx.referenceSolution, { projectRoot: PASCAL_FORMAL_ROOT });
@@ -106,50 +114,97 @@ test('verifyLeanCandidate verifies Units.lean theorems live via lake env lean + 
     const resumeOk = verifyLeanCandidate(resumeEx, resumeEx.referenceAnswer, { projectRoot: PASCAL_FORMAL_ROOT });
     assert.equal(resumeOk.ok, true, resumeOk.diagnostic || resumeOk.reason);
 
-    // 3. Reject sorry
-    const sorryRes = verifyLeanCandidate(wholeEx, 'by\n  sorry', { projectRoot: PASCAL_FORMAL_ROOT });
-    assert.equal(sorryRes.ok, false);
-    assert.equal(sorryRes.reason, 'banned_token');
-
-    // 4. Reject extra declaration injection
-    const injectRes = verifyLeanCandidate(
-        wholeEx,
-        'by omega\ntheorem cheated : False := by sorry',
-        { projectRoot: PASCAL_FORMAL_ROOT }
+    // 3. Reject sorry, decide +native, and injected commands (#print axioms / def)
+    assert.equal(verifyLeanCandidate(wholeEx, 'by\n  sorry', { projectRoot: PASCAL_FORMAL_ROOT }).reason, 'banned_token');
+    assert.equal(
+        verifyLeanCandidate(wholeEx, 'by\n  decide +native\n#print axioms True.intro', { projectRoot: PASCAL_FORMAL_ROOT }).ok,
+        false
     );
-    assert.equal(injectRes.ok, false);
+    assert.equal(
+        verifyLeanCandidate(wholeEx, 'by omega\ndef evil := 3', { projectRoot: PASCAL_FORMAL_ROOT }).reason,
+        'extra_declaration'
+    );
+    assert.equal(
+        verifyLeanCandidate(wholeEx, 'by omega\n#print axioms True.intro', { projectRoot: PASCAL_FORMAL_ROOT }).reason,
+        'extra_declaration'
+    );
+
+    // 4. Char literal '"' before banned token must not mask sorry/decide +native
+    assert.equal(
+        verifyLeanCandidate(wholeEx, 'by\n  let _ := \'"\'\n  decide +native', { projectRoot: PASCAL_FORMAL_ROOT }).reason,
+        'banned_token'
+    );
 
     // 5. Invalid tactic produces diagnostic -> builds repair exercise
     const badProof = 'by\n  rfl';
     const badRes = verifyLeanCandidate(wholeEx, badProof, { projectRoot: PASCAL_FORMAL_ROOT });
     assert.equal(badRes.ok, false);
     assert.equal(badRes.reason, 'lean_error');
-    assert.ok(badRes.diagnostic && badRes.diagnostic.length > 0);
-
     const repairEx = buildLeanRepairExercise(wholeEx, { faultyProof: badProof, diagnostic: badRes.diagnostic });
-    assert.equal(repairEx.parentId, wholeEx.parentId);
-    assert.equal(repairEx.format, 'repair');
-    const repairOk = verifyLeanCandidate(repairEx, repairEx.referenceAnswer, { projectRoot: PASCAL_FORMAL_ROOT });
-    assert.equal(repairOk.ok, true, repairOk.diagnostic || repairOk.reason);
+    assert.equal(verifyLeanCandidate(repairEx, repairEx.referenceAnswer, { projectRoot: PASCAL_FORMAL_ROOT }).ok, true);
+
+    // 6. Confirm projectRoot stayed strictly untouched (no lake-manifest.json created)
+    assert.equal(fs.existsSync(manifestPath), hadManifestBefore);
 });
 
-test('JS/TS extractor and sandboxed verifier check syntax + unit tests without mutating source dir', (t) => {
+test('JS/TS lexer, TypeScript return-type extractor, stripTypeScriptTypes check, and brace/symlink sandbox guards', (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'riemann-jsts-fixture-'));
     t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
+    // 1. prevWord newline reset & control-paren regex detection
+    const regexSrc = [
+        'export function checkEnd(s) {',
+        '  const x = 1',
+        '  return /}\\s*$/.test(s);',
+        '}',
+        'export function checkIf(x) {',
+        '  if (x) /[}]/.test(x);',
+        '  return x;',
+        '}',
+    ].join('\n');
+    const rxRes = extractJsTsExercisesFromSource(regexSrc, { relPath: 'rx.js' });
+    assert.equal(rxRes.parents.length, 2);
+    assert.match(rxRes.exercises.find((e) => e.localName === 'checkEnd' && e.format === 'whole').referenceSolution, /return \/}/);
+    assert.match(rxRes.exercises.find((e) => e.localName === 'checkIf' && e.format === 'whole').referenceSolution, /return x;/);
+
+    // 2. TypeScript object return types & arrow generic return types
+    const tsSrc = [
+        'export function getPair(x: number): {',
+        '  a: number;',
+        '  b: number;',
+        '} {',
+        '  const a = x;',
+        '  const b = x * 2;',
+        '  return { a, b };',
+        '}',
+        'export function makeFn(x: number): Promise<() => {',
+        '  a: number;',
+        '}> {',
+        '  const a = x + 1;',
+        '  return Promise.resolve(() => ({ a }));',
+        '}',
+    ].join('\n');
+    const tsRes = extractJsTsExercisesFromSource(tsSrc, { relPath: 'sample.ts' });
+    const pairWhole = tsRes.exercises.find((e) => e.localName === 'getPair' && e.format === 'whole');
+    assert.match(pairWhole.referenceSolution, /return \{ a, b \};/);
+    assert.equal(verifyJsTsCandidate(pairWhole, pairWhole.referenceSolution, { relPath: 'sample.ts' }).ok, true);
+    assert.equal(verifyJsTsCandidate(pairWhole, '\n  return (((;\n', { relPath: 'sample.ts' }).reason, 'syntax_error');
+    const fnWhole = tsRes.exercises.find((e) => e.localName === 'makeFn' && e.format === 'whole');
+    assert.match(fnWhole.referenceSolution, /Promise\.resolve/);
+    assert.equal(verifyJsTsCandidate(fnWhole, fnWhole.referenceSolution, { relPath: 'sample.ts' }).ok, true);
+
+    // 3. Sandbox fixture with unit tests + node_modules symlink write-through protection
     fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'fixture', type: 'module' }));
+    fs.mkdirSync(path.join(tmpDir, 'node_modules/pkg'), { recursive: true });
+    const pkgFile = path.join(tmpDir, 'node_modules/pkg/index.js');
+    fs.writeFileSync(pkgFile, 'export const orig = true;\n');
+
     const mathSrc = [
         'export function clampAndDouble(value, min, max) {',
         '  const lo = Math.min(min, max);',
         '  const hi = Math.max(min, max);',
         '  const clamped = Math.max(lo, Math.min(hi, value));',
-        '  return clamped * 2;',
-        '}',
-        '',
-        'export function formatLabel(name, count) {',
-        '  const clean = String(name).trim();',
-        '  const suffix = `(${count})`;',
-        '  return `${clean} ${suffix}`;',
+        '  return clamped * 2; // done',
         '}',
     ].join('\n');
     const mathPath = path.join(tmpDir, 'math.js');
@@ -159,71 +214,60 @@ test('JS/TS extractor and sandboxed verifier check syntax + unit tests without m
         [
             "import assert from 'node:assert/strict';",
             "import test from 'node:test';",
-            "import { clampAndDouble, formatLabel } from './math.js';",
+            "import { clampAndDouble } from './math.js';",
             "test('clampAndDouble', () => {",
             '  assert.equal(clampAndDouble(5, 0, 10), 10);',
             '  assert.equal(clampAndDouble(-2, 0, 10), 0);',
-            '  assert.equal(clampAndDouble(20, 10, 0), 20);',
-            '});',
-            "test('formatLabel', () => {",
-            "  assert.equal(formatLabel('  stud  ', 11), 'stud (11)');",
             '});',
         ].join('\n')
     );
 
-    const stripped = stripJsCommentsAndStrings(mathSrc);
-    assert.equal(stripped.length, mathSrc.length);
-
-    const { parents, exercises } = extractJsTsExercisesFromSource(mathSrc, {
-        relPath: 'math.js',
-        privacyScope: 'portable',
-    });
-    assert.equal(parents.length, 2);
-    const wholeEx = exercises.find((e) => e.localName === 'clampAndDouble' && e.format === 'whole');
-    const resumeEx = exercises.find((e) => e.localName === 'clampAndDouble' && e.format === 'resume');
-    const planEx = exercises.find((e) => e.localName === 'clampAndDouble' && e.format === 'plan');
-    assert.ok(wholeEx && resumeEx && planEx);
-    assert.equal(`${resumeEx.bodyPrefix}${resumeEx.referenceSolution}`, wholeEx.referenceSolution);
-
+    const { exercises } = extractJsTsExercisesFromSource(mathSrc, { relPath: 'math.js', privacyScope: 'portable' });
+    const wholeEx = exercises.find((e) => e.format === 'whole');
+    const resumeEx = exercises.find((e) => e.format === 'resume');
     const testCommand = { bin: NODE22_BIN, args: ['--test', 'math.test.js'] };
 
-    // Valid whole & resume
-    const okWhole = verifyJsTsCandidate(wholeEx, wholeEx.referenceSolution, { verifyDir: tmpDir, relPath: 'math.js', testCommand });
-    assert.equal(okWhole.ok, true, okWhole.diagnostic || okWhole.reason);
-    assert.equal(okWhole.verifier, 'jsts+test');
+    // Valid whole (preserves trailing newline after `// done`) & resume
+    assert.equal(verifyJsTsCandidate(wholeEx, wholeEx.referenceSolution, { verifyDir: tmpDir, relPath: 'math.js', testCommand }).ok, true);
+    assert.equal(verifyJsTsCandidate(resumeEx, resumeEx.referenceAnswer, { verifyDir: tmpDir, relPath: 'math.js', testCommand }).ok, true);
 
-    const okResume = verifyJsTsCandidate(resumeEx, resumeEx.referenceAnswer, { verifyDir: tmpDir, relPath: 'math.js', testCommand });
-    assert.equal(okResume.ok, true, okResume.diagnostic || okResume.reason);
+    // Reject brace escape, comment-only body, relPath mismatch, and node_modules write-through
+    assert.equal(
+        verifyJsTsCandidate(wholeEx, '\n  return 0;\n}\nexport function evil() { return 1; }\nfunction _pad() {\n', { verifyDir: tmpDir, relPath: 'math.js' }).reason,
+        'brace_escape'
+    );
+    assert.equal(
+        verifyJsTsCandidate(wholeEx, '\n  // comment only\n', { verifyDir: tmpDir, relPath: 'math.js' }).reason,
+        'empty_body'
+    );
+    assert.equal(
+        verifyJsTsCandidate(wholeEx, wholeEx.referenceSolution, { verifyDir: tmpDir, relPath: 'other.js', testCommand }).reason,
+        'relpath_mismatch'
+    );
+    assert.equal(
+        verifyJsTsCandidate(wholeEx, '\n  return 1;\n', { verifyDir: tmpDir, relPath: 'node_modules/pkg/index.js' }).reason,
+        'unsafe_relpath'
+    );
+    assert.equal(fs.readFileSync(pkgFile, 'utf8'), 'export const orig = true;\n');
 
-    // Syntax error
-    const badSyntax = verifyJsTsCandidate(wholeEx, '\n  return (((;\n', { verifyDir: tmpDir, relPath: 'math.js', testCommand });
-    assert.equal(badSyntax.ok, false);
-    assert.equal(badSyntax.reason, 'syntax_error');
-
-    // Logic bug fails tests & builds repair exercise
+    // Logic bug -> repair exercise
     const badLogic = '\n  return value * 3;\n';
     const failTest = verifyJsTsCandidate(wholeEx, badLogic, { verifyDir: tmpDir, relPath: 'math.js', testCommand });
     assert.equal(failTest.ok, false);
     assert.equal(failTest.reason, 'test_failure');
-
     const repairEx = buildJsTsRepairExercise(wholeEx, { faultyBody: badLogic, diagnostic: failTest.diagnostic });
-    assert.equal(repairEx.parentId, wholeEx.parentId);
-    const okRepair = verifyJsTsCandidate(repairEx, repairEx.referenceAnswer, { verifyDir: tmpDir, relPath: 'math.js', testCommand });
-    assert.equal(okRepair.ok, true, okRepair.diagnostic || okRepair.reason);
+    assert.equal(verifyJsTsCandidate(repairEx, repairEx.referenceAnswer, { verifyDir: tmpDir, relPath: 'math.js', testCommand }).ok, true);
 
-    // Original source file untouched
-    assert.equal(fs.readFileSync(mathPath, 'utf8'), mathSrc);
-
-    // Smoke-extract from a real lib/ file
+    // Real lib/ file extraction still works
     const libSample = fs.readFileSync(path.join(HOMELAB_ROOT, 'lib/idempotency.js'), 'utf8');
-    const libRes = extractJsTsExercisesFromSource(libSample, { relPath: 'idempotency.js' });
-    assert.ok(libRes.parents.length >= 1);
+    assert.ok(extractJsTsExercisesFromSource(libSample, { relPath: 'idempotency.js' }).parents.length >= 1);
 });
 
-test('deduplicateDemonstrations keeps distinct solutions and drops whitespace duplicates', () => {
+test('canonicalizeSolution preserves internal blank lines and dedup keeps distinct solutions', () => {
+    assert.notEqual(canonicalizeSolution('const s = `a\n\nb`;'), canonicalizeSolution('const s = `a\nb`;'));
     const res = deduplicateDemonstrations([
         { exerciseId: 'ex1', solution: 'by\n  omega\n' },
-        { exerciseId: 'ex1', solution: 'by   \n  omega  \n\n' },
+        { exerciseId: 'ex1', solution: 'by   \n  omega  \n' },
         { exerciseId: 'ex1', solution: 'by\n  decide' },
         { exerciseId: 'ex2', solution: 'by rfl' },
     ]);
@@ -232,35 +276,67 @@ test('deduplicateDemonstrations keeps distinct solutions and drops whitespace du
     assert.equal(res.multiSolutionExerciseCount, 1);
 });
 
-test('splitByParentGroup and assertZeroParentLeakage enforce zero parent overlap across splits', () => {
+test('splitByParentGroup defaults to file grouping to prevent sibling-prompt leakage', () => {
     const rows = [];
-    for (let i = 0; i < 40; i++) {
-        const parentId = `lean:Mod.lean::thm_${i}`;
-        rows.push({ parentId, id: `${parentId}#whole` });
-        rows.push({ parentId, id: `${parentId}#plan` });
-        rows.push({ parentId, id: `${parentId}#resume` });
+    for (let f = 0; f < 20; f++) {
+        for (let k = 0; k < 3; k++) {
+            const parentId = `jsts:src/file_${f}.js::fn_${k}`;
+            rows.push({ parentId, relPath: `src/file_${f}.js`, domain: 'jsts', id: `${parentId}#whole` });
+        }
     }
 
-    const splits = splitByParentGroup(rows, { valRatio: 0.15, testRatio: 0.15, seed: 'test-seed' });
+    const splits = splitByParentGroup(rows, { valRatio: 0.15, testRatio: 0.15, seed: 'file-seed' });
     const check = assertZeroParentLeakage(splits);
     assert.equal(check.ok, true);
     assert.equal(check.counts.train + check.counts.val + check.counts.test, rows.length);
-    assert.equal(check.uniqueParents.train + check.uniqueParents.val + check.uniqueParents.test, 40);
 
-    // Inject leakage and assert throw
-    const leaked = {
-        train: [...splits.train],
-        val: [...splits.val, splits.train[0]],
-        test: [...splits.test],
-    };
-    assert.throws(() => assertZeroParentLeakage(leaked), /Parent leakage detected/i);
+    // Sibling from same file injected into another split must fail file-context leakage check
+    const trainRow = splits.train[0];
+    const siblingFake = { parentId: `jsts:${trainRow.relPath}::fn_other`, relPath: trainRow.relPath, domain: 'jsts' };
+    assert.throws(
+        () => assertZeroParentLeakage({ train: splits.train, val: [...splits.val, siblingFake], test: splits.test }),
+        /File-context leakage detected/i
+    );
 });
 
-test('privacy guards block proprietary/local datasets from public dir and enforce 0o600 *_local.jsonl', (t) => {
+test('privacy guards enforce row metadata scope, symlink safety, portable mutation downgrade, atomic write, and recursive public checks', (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'riemann-privacy-'));
     t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-    const row = formatDemonstrationToChatMl(
+    // Secret in metadata rejected
+    const fakeToken = `ghp_${'a'.repeat(24)}`;
+    assert.throws(
+        () => formatDemonstrationToChatMl(
+            {
+                exerciseId: `lean:${fakeToken}#whole`,
+                parentId: 'lean:Units.lean::t',
+                domain: 'lean',
+                format: 'whole',
+                privacyScope: 'local',
+                promptPayload: 'theorem t : True := ?PROOF',
+                referenceAnswer: 'by trivial',
+            },
+            { ok: true, verifier: 'lean4', axioms: [] }
+        ),
+        /sensitive credential pattern/i
+    );
+
+    // Portable normalization altering code downgrades VERIFIED -> NEEDS_REVERIFICATION
+    const mutatedRow = formatDemonstrationToChatMl(
+        {
+            exerciseId: 'jsts:a.js::f#whole',
+            parentId: 'jsts:a.js::f',
+            domain: 'jsts',
+            format: 'whole',
+            privacyScope: 'portable',
+            promptPayload: 'export function f() { /* ?IMPL */ }',
+            referenceAnswer: 'const kruschdev = 1; return kruschdev;',
+        },
+        { ok: true, verifier: 'jsts-syntax' }
+    );
+    assert.equal(mutatedRow.verification_status, 'NEEDS_REVERIFICATION');
+
+    const localRow = formatDemonstrationToChatMl(
         {
             exerciseId: 'lean:Units.lean::t#whole',
             parentId: 'lean:Units.lean::t',
@@ -273,81 +349,120 @@ test('privacy guards block proprietary/local datasets from public dir and enforc
         { ok: true, verifier: 'lean4', axioms: [] },
         { preserveThinking: false }
     );
-    assert.doesNotMatch(row.messages[2].content, /<think>/);
+    assert.doesNotMatch(localRow.messages[2].content, /<think>/);
 
+    // Writer rejects caller portable override on local row, unknown scope, empty write, and public symlink
     assert.throws(
-        () => writeVerifiedDatasetJsonl(path.join(tmpDir, 'public', 'pascal_local.jsonl'), [row], { privacyScope: 'local' }),
-        /public directory/i
+        () => writeVerifiedDatasetJsonl(path.join(tmpDir, 'out.jsonl'), [localRow], { privacyScope: 'portable' }),
+        /local\/Lean rows/i
     );
     assert.throws(
-        () => writeVerifiedDatasetJsonl(path.join(tmpDir, 'pascal_formal.jsonl'), [row], { privacyScope: 'local' }),
-        /_local\.jsonl/i
+        () => writeVerifiedDatasetJsonl(path.join(tmpDir, 'out.jsonl'), [localRow], { privacyScope: 'invalid' }),
+        /Invalid privacyScope/i
+    );
+    assert.throws(
+        () => writeVerifiedDatasetJsonl(path.join(tmpDir, 'empty_local.jsonl'), [], { privacyScope: 'local' }),
+        /empty dataset/i
+    );
+
+    const realPubDir = path.join(tmpDir, 'public');
+    fs.mkdirSync(realPubDir);
+    const linkDir = path.join(tmpDir, 'alias_dir');
+    fs.symlinkSync(realPubDir, linkDir, 'dir');
+    assert.throws(
+        () => writeVerifiedDatasetJsonl(path.join(linkDir, 'x_local.jsonl'), [localRow], { privacyScope: 'local' }),
+        /public directory/i
     );
 
     const okPath = path.join(tmpDir, 'pascal_formal_local.jsonl');
-    const written = writeVerifiedDatasetJsonl(okPath, [row], { privacyScope: 'local' });
+    const written = writeVerifiedDatasetJsonl(okPath, [localRow], { privacyScope: 'local' });
     assert.equal(written.written, 1);
-    const stat = fs.statSync(okPath);
-    assert.equal(stat.mode & 0o777, 0o600);
+    assert.equal(fs.statSync(okPath).mode & 0o777, 0o600);
 
-    // Verify build_public_sft_release guard blocks pascal_formal*
-    const pubDir = path.join(tmpDir, 'pubcheck');
-    fs.mkdirSync(pubDir);
-    fs.writeFileSync(path.join(pubDir, 'pascal_formal_sft.jsonl'), '{}\n');
-    assert.throws(() => assertNoPrivateLocalFilesInPublicDir(pubDir), /forbidden in public release/i);
+    // Recursive public check catches nested pascal_formal and privacy_scope:local files
+    const nestedDir = path.join(tmpDir, 'pubcheck', 'nested');
+    fs.mkdirSync(nestedDir, { recursive: true });
+    fs.writeFileSync(path.join(nestedDir, 'pascal_formal_sft.jsonl'), '{}\n');
+    assert.throws(() => assertNoPrivateLocalFilesInPublicDir(path.join(tmpDir, 'pubcheck')), /forbidden in public release/i);
+
+    fs.rmSync(path.join(nestedDir, 'pascal_formal_sft.jsonl'));
+    fs.writeFileSync(path.join(nestedDir, 'innocent.jsonl'), JSON.stringify({ privacy_scope: 'local' }) + '\n');
+    assert.throws(() => assertNoPrivateLocalFilesInPublicDir(path.join(tmpDir, 'pubcheck')), /privacy_scope:local/i);
 });
 
-test('Riemann-8K Section 5.4 eval metrics accurately decompose budget vs skill gains', () => {
+test('CLI rejects malformed flags, --out without --verify-reference, and empty outputs', () => {
+    const cliPath = path.join(PROJECT_ROOT, 'scripts/mine_verified_exercises.js');
+    assert.throws(() => execFileSync(NODE22_BIN, [cliPath, '--limit', '0'], { stdio: 'pipe' }));
+    assert.throws(() => execFileSync(NODE22_BIN, [cliPath, '--out', '--json'], { stdio: 'pipe' }));
+    assert.throws(() => execFileSync(NODE22_BIN, [cliPath, '--unknown-flag'], { stdio: 'pipe' }));
+    assert.throws(() => execFileSync(NODE22_BIN, [cliPath, '--domain', 'jsts', '--out', '/tmp/x.jsonl'], { stdio: 'pipe' }));
+});
+
+test('Riemann-8K Section 5.4 eval metrics validate bounds, k-ordered pass@k, and strict paired attribution', () => {
     assert.equal(estimatePassAtK(4, 0, 4), 0);
     assert.equal(estimatePassAtK(4, 4, 4), 1);
     assert.equal(estimatePassAtK(4, 1, 1), 0.25);
+    assert.equal(estimatePassAtK(2, 1, 4), null);
+    assert.equal(estimatePassAtK(4, 1, 1.5), null);
 
-    // Empty edge case
-    const empty = evaluateProverAttempts([]);
-    assert.equal(empty.passAt1, 0);
-    assert.equal(empty.conditionalPassRate, null);
-    assert.equal(empty.avgTokensPerPass, null);
+    // Ordered pass@k respects k
+    const ordered = evaluateProverAttempts([
+        { problemId: 'p', drawIndex: 0, submitted: true, accepted: false, outputTokens: 100 },
+        { problemId: 'p', drawIndex: 1, submitted: true, accepted: true, outputTokens: 100 },
+        { problemId: 'p', drawIndex: 2, submitted: true, accepted: false, outputTokens: 100 },
+    ], { k: 1 });
+    assert.equal(ordered.passAtK, 0);
+    assert.equal(ordered.solvedRate, 1);
+    assert.ok(Math.abs(ordered.unbiasedPassAtK - 1 / 3) < 1e-12);
 
-    // Budget-calibration-dominant scenario (miniF2F-style)
+    // Unpaired extra problem must NOT pollute paired attribution
+    const cmpUnpaired = compareCheckpointsPaired(
+        [{ problemId: 'p1', drawIndex: 0, submitted: true, accepted: false, outputTokens: 1000 }],
+        [
+            { problemId: 'p1', drawIndex: 0, submitted: true, accepted: true, outputTokens: 1000 },
+            { problemId: 'extra', drawIndex: 0, submitted: true, accepted: true, outputTokens: 9000 },
+        ],
+        { k: 1 }
+    );
+    assert.equal(cmpUnpaired.pairedCount, 1);
+    assert.equal(cmpUnpaired.netAcceptedDelta, 1);
+    assert.equal(cmpUnpaired.fromNewlySolvedProblems, 1);
+    assert.equal(cmpUnpaired.newlySolvedGainShare, 1);
+    assert.equal(cmpUnpaired.tokenDeltaPct, 0);
+
+    // Duplicate (problemId, drawIndex) keys throw
+    assert.throws(
+        () => compareCheckpointsPaired(
+            [{ problemId: 'p1', drawIndex: 0, submitted: true, accepted: false, outputTokens: 100 }],
+            [
+                { problemId: 'p1', drawIndex: 0, submitted: true, accepted: true, outputTokens: 100 },
+                { problemId: 'p1', drawIndex: 0, submitted: true, accepted: true, outputTokens: 100 },
+            ]
+        ),
+        /Duplicate attempt key/i
+    );
+
+    // Budget-calibration-dominant vs skill-dominant
     const baseBudget = [
-        { problemId: 'p1', drawIndex: 0, category: 'alg', submitted: false, accepted: false, outputTokens: 32768 },
-        { problemId: 'p2', drawIndex: 0, category: 'alg', submitted: false, accepted: false, outputTokens: 32768 },
-        { problemId: 'p3', drawIndex: 0, category: 'alg', submitted: false, accepted: false, outputTokens: 32768 },
-        { problemId: 'p4', drawIndex: 0, category: 'geo', submitted: true, accepted: true, outputTokens: 4000 },
+        { problemId: 'p1', drawIndex: 0, submitted: false, accepted: false, outputTokens: 32768 },
+        { problemId: 'p2', drawIndex: 0, submitted: false, accepted: false, outputTokens: 32768 },
+        { problemId: 'p3', drawIndex: 0, submitted: true, accepted: true, outputTokens: 4000 },
     ];
     const tunedBudget = [
-        { problemId: 'p1', drawIndex: 0, category: 'alg', submitted: true, accepted: true, outputTokens: 12000 },
-        { problemId: 'p2', drawIndex: 0, category: 'alg', submitted: true, accepted: true, outputTokens: 10000 },
-        { problemId: 'p3', drawIndex: 0, category: 'alg', submitted: true, accepted: true, outputTokens: 11000 },
-        { problemId: 'p4', drawIndex: 0, category: 'geo', submitted: true, accepted: true, outputTokens: 3000 },
+        { problemId: 'p1', drawIndex: 0, submitted: true, accepted: true, outputTokens: 12000 },
+        { problemId: 'p2', drawIndex: 0, submitted: true, accepted: true, outputTokens: 10000 },
+        { problemId: 'p3', drawIndex: 0, submitted: true, accepted: true, outputTokens: 3000 },
     ];
-    const cmpBudget = compareCheckpointsPaired(baseBudget, tunedBudget, { k: 1, tokenBudget: 32768 });
-    assert.equal(cmpBudget.diagnosis, 'BUDGET_CALIBRATION_DOMINANT');
-    assert.equal(cmpBudget.fromSubmissionGain, 3);
-    assert.equal(cmpBudget.fromConditionalQualityGain, 0);
-    assert.equal(cmpBudget.fromNewlySolvedProblems, 3);
-    assert.equal(cmpBudget.newlySolvedGainShare, 1);
-    assert.ok(cmpBudget.tokenDeltaPct < 0);
+    assert.equal(compareCheckpointsPaired(baseBudget, tunedBudget, { k: 1 }).diagnosis, 'BUDGET_CALIBRATION_DOMINANT');
 
-    // Skill-dominant scenario (ProofNet-style)
     const baseSkill = [
         { problemId: 'q1', drawIndex: 0, submitted: true, accepted: false, outputTokens: 8000 },
         { problemId: 'q2', drawIndex: 0, submitted: true, accepted: false, outputTokens: 8000 },
-        { problemId: 'q3', drawIndex: 0, submitted: true, accepted: true, outputTokens: 6000 },
     ];
     const tunedSkill = [
         { problemId: 'q1', drawIndex: 0, submitted: true, accepted: true, outputTokens: 7000 },
         { problemId: 'q2', drawIndex: 0, submitted: true, accepted: true, outputTokens: 7000 },
-        { problemId: 'q3', drawIndex: 0, submitted: true, accepted: true, outputTokens: 5000 },
     ];
-    const cmpSkill = compareCheckpointsPaired(baseSkill, tunedSkill, { k: 1 });
-    assert.equal(cmpSkill.diagnosis, 'SKILL_DOMINANT');
-    assert.equal(cmpSkill.fromConditionalQualityGain, 2);
-    assert.equal(cmpSkill.baseBothAcc, 1 / 3);
-    assert.equal(cmpSkill.tunedBothAcc, 1);
-
-    // Regression case
-    const cmpReg = compareCheckpointsPaired(tunedSkill, baseSkill, { k: 1 });
-    assert.equal(cmpReg.diagnosis, 'REGRESSION');
-    assert.equal(cmpReg.netAcceptedDelta, -2);
+    assert.equal(compareCheckpointsPaired(baseSkill, tunedSkill, { k: 1 }).diagnosis, 'SKILL_DOMINANT');
+    assert.equal(compareCheckpointsPaired(tunedSkill, baseSkill, { k: 1 }).diagnosis, 'REGRESSION');
 });

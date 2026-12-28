@@ -4,19 +4,23 @@
  * for both Lean 4 (`pascal-formal-kernel`, local-only) and test-backed JS/TS repositories.
  *
  * Capabilities:
- *   - Comment/string-aware extraction of theorem/function parents into `whole`, `plan`,
- *     `resume`, and `repair` exercises sharing a single `parentId`.
+ *   - Comment/string/char-aware Lean 4 & comment/string/template/regex-aware JS/TS extraction
+ *     of theorem/function parents into `whole`, `plan`, `resume`, and `repair` exercises.
  *   - Deterministic verification gates:
- *       * Lean 4: `lake env lean` + strict `#print axioms` verification with statement lock.
- *       * JS/TS: isolated temp-sandbox syntax + optional unit-test command (never mutates live repo).
- *   - Multi-solution canonical deduplication (keeps distinct verified approaches per exercise).
- *   - Deterministic parent-grouped `train`/`val`/`test` splitting with zero-leakage assertion.
- *   - ChatML formatting and fail-closed local-only privacy writer (`*_local.jsonl`, `0o600`).
+ *       * Lean 4: isolated `elan run <toolchain> lean` (never writes to source tree) +
+ *         target-bound `#print axioms` verification + strict single-proof-term & `+native` guards.
+ *       * JS/TS: brace-escape & executable-body check + `stripTypeScriptTypes` for `.ts`/`.mts`/`.cts` +
+ *         isolated temp-sandbox syntax + optional unit-test command (symlink-safe, strips `NODE_TEST_CONTEXT`).
+ *   - Conservative semantic-preserving deduplication (`canonicalizeSolution`, `deduplicateDemonstrations`).
+ *   - Leak-free splitting grouped by `file` (default, prevents sibling-prompt leakage) or `parent`.
+ *   - ChatML formatting (checks portable normalization invariance before stamping `VERIFIED`)
+ *     and fail-closed atomic local-only privacy writer (`*_local.jsonl`, `0o600`, no symlinks).
  */
 
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { normalizePortableSftText } from './harness.js';
@@ -24,11 +28,11 @@ import { normalizePortableSftText } from './harness.js';
 export const ALLOWED_LEAN_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot.sound']);
 export const BANNED_LEAN_AXIOMS = new Set(['sorryAx', 'Lean.ofReduceBool', 'Lean.trustCompiler']);
 
-const BANNED_LEAN_TOKENS_RE = /\b(?:sorry|admit|axiom|native_decide|implemented_by|extern)\b/;
-const EXTRA_LEAN_DECL_LINE_RE = /^[ \t]*(?:import|axiom|theorem|lemma|opaque|unsafe|partial|end|namespace)\b/m;
-const LEAN_TOP_LEVEL_DECL_RE = /^(?:(?:private|protected)\s+)?(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_']*)\b/;
-const LEAN_NAMESPACE_RE = /^namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)\b/;
-const LEAN_SECTION_RE = /^section(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\b/;
+const BANNED_LEAN_TOKENS_RE = /\b(?:sorry|admit|axiom|native_decide|implemented_by|extern|run_cmd|initialize)\b|\+\s*native\b/;
+const FORBIDDEN_LEAN_CMD_LINE_RE = /^[ \t]*(?:#|import|export|axiom|theorem|lemma|def|abbrev|noncomputable|private|protected|instance|example|inductive|structure|class|opaque|unsafe|partial|mutual|open|section|end|namespace|variable|attribute|set_option|syntax|macro|elab|local|scoped|run_cmd|initialize)\b/m;
+const LEAN_TOP_LEVEL_DECL_RE = /^(?:(?:private|protected)\s+)?(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_'.]*)(?=\s|$|:|\(|\[|\{)/;
+const LEAN_NAMESPACE_RE = /^namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)\s*$/;
+const LEAN_SECTION_RE = /^section(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$/;
 const LEAN_END_RE = /^end(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$/;
 const LEAN_BOUNDARY_RE = /^(?:theorem|lemma|def|abbrev|structure|inductive|instance|class|namespace|end|section|variable|open|private|protected|axiom|example|noncomputable|mutual|unsafe|partial|attribute|set_option|import|export|syntax|macro|elab|notation|infix|prefix|postfix|local|scoped|@\[|#\[|#)/;
 
@@ -45,6 +49,12 @@ const JS_STOP_CALLS = new Set([
     'throw', 'else', 'try', 'finally', 'case', 'default', 'in', 'of', 'instanceof',
 ]);
 
+const REGEX_PREV_KEYWORDS = new Set([
+    'return', 'throw', 'case', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'await', 'yield',
+]);
+
+const CONTROL_PAREN_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
+
 const JS_STUB_PLACEHOLDER_RE = /\/\*\s*\?IMPL\s*\*\/|throw\s+new\s+Error\(\s*['"]Not implemented['"]\s*\)/;
 const SECRET_SCRUB_RE = new RegExp(
     '(?:' +
@@ -60,23 +70,47 @@ const SECRET_SCRUB_RE = new RegExp(
 
 const SKIP_DIRS = new Set(['.git', '.lake', 'node_modules', 'dist', 'data']);
 
-/**
- * Strip Lean 4 line comments (`--`), nested block comments (`/- ... -/`),
- * and string literals (`"..."`) while preserving exact character offsets and newlines.
- *
- * @param {string} source
- * @returns {string}
- */
-export function stripLeanCommentsAndStrings(source) {
+function isLeanIdentChar(ch) {
+    return Boolean(ch && /[A-Za-z0-9_']/.test(ch));
+}
+
+function tryConsumeLeanCharLiteral(src, i) {
+    // Only treat `'` as a char literal start if not immediately preceded by an identifier char (e.g., `h'`, `x'`).
+    if (i > 0 && isLeanIdentChar(src[i - 1])) return 0;
+    if (i + 2 >= src.length) return 0;
+    if (src[i + 1] === '\\') {
+        if (src[i + 2] === 'x' && i + 5 < src.length && src[i + 5] === "'") return 6;
+        if (src[i + 2] === 'u') {
+            if (src[i + 3] === '{') {
+                const close = src.indexOf("}'", i + 4);
+                if (close > i + 4 && close - i <= 12) return close + 2 - i;
+            } else if (i + 7 < src.length && src[i + 7] === "'") {
+                return 8;
+            }
+        }
+        if (i + 3 < src.length && src[i + 3] === "'") return 4;
+        return 0;
+    }
+    if (src[i + 1] !== '\n' && src[i + 1] !== "'" && src[i + 2] === "'") return 3;
+    return 0;
+}
+
+function stripLeanInternal(source) {
     const src = String(source ?? '');
     const chars = new Array(src.length);
+    const lineStartBlockDepth = [0];
     let i = 0;
     let blockDepth = 0;
     let inLineComment = false;
     let inString = false;
 
     const blank = (idx) => {
-        chars[idx] = src[idx] === '\n' ? '\n' : ' ';
+        if (src[idx] === '\n') {
+            chars[idx] = '\n';
+            lineStartBlockDepth.push(blockDepth);
+        } else {
+            chars[idx] = ' ';
+        }
     };
 
     while (i < src.length) {
@@ -87,6 +121,7 @@ export function stripLeanCommentsAndStrings(source) {
             if (ch === '\n') {
                 inLineComment = false;
                 chars[i] = '\n';
+                lineStartBlockDepth.push(blockDepth);
             } else {
                 chars[i] = ' ';
             }
@@ -148,6 +183,15 @@ export function stripLeanCommentsAndStrings(source) {
             continue;
         }
 
+        if (ch === "'") {
+            const consumed = tryConsumeLeanCharLiteral(src, i);
+            if (consumed > 0) {
+                for (let k = 0; k < consumed; k++) blank(i + k);
+                i += consumed;
+                continue;
+            }
+        }
+
         if (ch === '"') {
             inString = true;
             chars[i] = ' ';
@@ -156,17 +200,27 @@ export function stripLeanCommentsAndStrings(source) {
         }
 
         chars[i] = ch;
+        if (ch === '\n') lineStartBlockDepth.push(blockDepth);
         i++;
     }
 
-    return chars.join('');
+    return { stripped: chars.join(''), lineStartBlockDepth };
 }
 
-const REGEX_PREV_KEYWORDS = new Set([
-    'return', 'throw', 'case', 'in', 'of', 'typeof', 'void', 'delete', 'new', 'await', 'yield',
-]);
+/**
+ * Strip Lean 4 line comments (`--`), nested block comments (`/- ... -/`),
+ * character literals (`'"'`, `'\n'`), and string literals (`"..."`) while
+ * preserving exact character offsets and newlines.
+ *
+ * @param {string} source
+ * @returns {string}
+ */
+export function stripLeanCommentsAndStrings(source) {
+    return stripLeanInternal(source).stripped;
+}
 
-function canStartRegexLiteral(prevSigChar, prevWord) {
+function canStartRegexLiteral(prevSigChar, prevWord, closedControlParen) {
+    if (closedControlParen) return true;
     if (!prevSigChar) return true;
     if ('([{:;,!&|?+-*%^~<>=}\n'.includes(prevSigChar)) return true;
     if (REGEX_PREV_KEYWORDS.has(prevWord)) return true;
@@ -174,9 +228,10 @@ function canStartRegexLiteral(prevSigChar, prevWord) {
 }
 
 /**
- * Strip JS/TS comments (`//`, `/* *\/`), regex literals, single/double-quoted strings,
- * and template literals (tracking `${ ... }` expressions) while preserving exact
- * character offsets and newlines.
+ * Strip JS/TS comments (`//`, `/* *\/`), regex literals (including control-flow
+ * header awareness for `if (x) /}/`), single/double-quoted strings, and template
+ * literals (tracking `${ ... }` expressions) while preserving exact character offsets
+ * and newlines.
  *
  * @param {string} source
  * @returns {string}
@@ -190,23 +245,45 @@ export function stripJsCommentsAndStrings(source) {
     let inRegex = false;
     let inRegexCharClass = false;
     let quote = null; // "'" | '"' | null
-    const templateBraceStack = []; // brace depth inside active ${ ... }
+    const templateBraceStack = [];
+    const parenIsControlStack = [];
     let inTemplate = false;
     let prevSigChar = '';
     let prevWord = '';
+    let currentWord = '';
+    let justClosedControlParen = false;
 
     const blank = (idx) => {
         chars[idx] = src[idx] === '\n' ? '\n' : ' ';
     };
 
-    const recordToken = (ch) => {
-        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') return;
-        prevSigChar = ch;
-        if (/[A-Za-z0-9_$]/.test(ch)) {
-            prevWord += ch;
-        } else {
-            prevWord = '';
+    const flushWord = () => {
+        if (currentWord) {
+            prevWord = currentWord;
+            currentWord = '';
         }
+    };
+
+    const recordToken = (ch) => {
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+            flushWord();
+            return;
+        }
+        justClosedControlParen = false;
+        if (/[A-Za-z0-9_$]/.test(ch)) {
+            currentWord += ch;
+            prevSigChar = ch;
+            return;
+        }
+        flushWord();
+        if (ch === '(') {
+            parenIsControlStack.push(CONTROL_PAREN_KEYWORDS.has(prevWord));
+        } else if (ch === ')') {
+            const wasControl = parenIsControlStack.length > 0 ? parenIsControlStack.pop() : false;
+            justClosedControlParen = wasControl;
+        }
+        prevSigChar = ch;
+        prevWord = '';
     };
 
     while (i < src.length) {
@@ -217,6 +294,7 @@ export function stripJsCommentsAndStrings(source) {
             if (ch === '\n') {
                 inLineComment = false;
                 chars[i] = '\n';
+                currentWord = '';
             } else {
                 chars[i] = ' ';
             }
@@ -229,6 +307,7 @@ export function stripJsCommentsAndStrings(source) {
                 inBlockComment = false;
                 chars[i] = ' ';
                 chars[i + 1] = ' ';
+                currentWord = '';
                 i += 2;
                 continue;
             }
@@ -245,10 +324,10 @@ export function stripJsCommentsAndStrings(source) {
                 continue;
             }
             if (ch === '\n') {
-                // Defensive bailout if '/' was actually division
                 inRegex = false;
                 inRegexCharClass = false;
                 chars[i] = '\n';
+                prevWord = '';
                 i++;
                 continue;
             }
@@ -274,6 +353,7 @@ export function stripJsCommentsAndStrings(source) {
                 }
                 prevSigChar = ')';
                 prevWord = '';
+                justClosedControlParen = false;
                 continue;
             }
             blank(i);
@@ -293,6 +373,7 @@ export function stripJsCommentsAndStrings(source) {
                 chars[i] = ' ';
                 prevSigChar = ')';
                 prevWord = '';
+                justClosedControlParen = false;
                 i++;
                 continue;
             }
@@ -313,6 +394,7 @@ export function stripJsCommentsAndStrings(source) {
                 chars[i] = ' ';
                 prevSigChar = ')';
                 prevWord = '';
+                justClosedControlParen = false;
                 i++;
                 continue;
             }
@@ -323,6 +405,7 @@ export function stripJsCommentsAndStrings(source) {
                 chars[i + 1] = ' ';
                 prevSigChar = '{';
                 prevWord = '';
+                justClosedControlParen = false;
                 i += 2;
                 continue;
             }
@@ -335,6 +418,7 @@ export function stripJsCommentsAndStrings(source) {
             inLineComment = true;
             chars[i] = ' ';
             chars[i + 1] = ' ';
+            flushWord();
             i += 2;
             continue;
         }
@@ -343,11 +427,12 @@ export function stripJsCommentsAndStrings(source) {
             inBlockComment = true;
             chars[i] = ' ';
             chars[i + 1] = ' ';
+            flushWord();
             i += 2;
             continue;
         }
 
-        if (ch === '/' && canStartRegexLiteral(prevSigChar, prevWord)) {
+        if (ch === '/' && (flushWord(), canStartRegexLiteral(prevSigChar, prevWord, justClosedControlParen))) {
             inRegex = true;
             inRegexCharClass = false;
             chars[i] = ' ';
@@ -409,12 +494,14 @@ function resolveLeanNamespace(stack) {
     return parts.join('.');
 }
 
-function findLeanProofSeparator(stripped, startOffset) {
+function findLeanProofSeparator(stripped, startOffset, maxOffset) {
     let parenDepth = 0;
     let bracketDepth = 0;
     let braceDepth = 0;
+    let letDepth = 0;
+    const limit = Math.min(stripped.length - 1, maxOffset);
 
-    for (let i = startOffset; i < stripped.length - 1; i++) {
+    for (let i = startOffset; i < limit; i++) {
         const ch = stripped[i];
         const next = stripped[i + 1];
 
@@ -424,8 +511,29 @@ function findLeanProofSeparator(stripped, startOffset) {
         else if (ch === ']') bracketDepth = Math.max(0, bracketDepth - 1);
         else if (ch === '{') braceDepth++;
         else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
-        else if (ch === ':' && next === '=' && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-            return i;
+        else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+            if (
+                ch === 'l' &&
+                stripped.slice(i, i + 3) === 'let' &&
+                (i === 0 || !isLeanIdentChar(stripped[i - 1])) &&
+                !isLeanIdentChar(stripped[i + 3])
+            ) {
+                letDepth++;
+                i += 2;
+                continue;
+            }
+            if (ch === ';' && letDepth > 0) {
+                letDepth--;
+                continue;
+            }
+            if (ch === ':' && next === '=') {
+                if (letDepth > 0) {
+                    // This `:=` binds a `let` inside the theorem statement type, not the proof body.
+                    i++;
+                    continue;
+                }
+                return i;
+            }
         }
     }
     return -1;
@@ -454,10 +562,11 @@ function splitLeanResumeProof(referenceProof) {
 
     const header = `by${byMatch[1]}`;
     const rest = byMatch[2];
+    const strippedRestLines = stripLeanCommentsAndStrings(rest).split('\n');
     const lines = rest.split('\n');
     const nonEmptyIndices = [];
     for (let i = 0; i < lines.length; i++) {
-        if (lines[i].trim().length > 0) nonEmptyIndices.push(i);
+        if ((strippedRestLines[i] ?? '').trim().length > 0) nonEmptyIndices.push(i);
     }
     if (nonEmptyIndices.length < 2) return null;
 
@@ -465,7 +574,7 @@ function splitLeanResumeProof(referenceProof) {
     const lastPrefixLineIdx = nonEmptyIndices[splitCount - 1];
     const proofPrefix = header + lines.slice(0, lastPrefixLineIdx + 1).join('\n') + '\n';
     const referenceCompletion = lines.slice(lastPrefixLineIdx + 1).join('\n');
-    if (referenceCompletion.trim().length === 0) return null;
+    if (stripLeanCommentsAndStrings(referenceCompletion).trim().length === 0) return null;
 
     return { proofPrefix, referenceCompletion };
 }
@@ -486,6 +595,13 @@ function trimLeanProofTail(rawProof, strippedProofSlice) {
     return rawLines.slice(0, end).join('\n').trimStart();
 }
 
+function isLeanBoundaryLine(rawLine, strippedLine, startBlockDepth) {
+    if (startBlockDepth > 0) return false;
+    if (LEAN_BOUNDARY_RE.test(strippedLine)) return true;
+    if (rawLine.startsWith('/-!') || rawLine.startsWith('/--')) return true;
+    return false;
+}
+
 /**
  * Extract `whole`, `plan`, and `resume` exercises from a Lean 4 source file.
  *
@@ -504,7 +620,7 @@ export function extractLeanExercisesFromSource(source, {
     if (!relPath) throw new TypeError('extractLeanExercisesFromSource requires relPath');
     const normalizedRel = String(relPath).replace(/\\/g, '/');
     const src = String(source ?? '').replace(/\r\n/g, '\n');
-    const stripped = stripLeanCommentsAndStrings(src);
+    const { stripped, lineStartBlockDepth } = stripLeanInternal(src);
     const rawLines = src.split('\n');
     const strippedLines = stripped.split('\n');
     const lineOffsets = computeLineOffsets(src);
@@ -515,29 +631,40 @@ export function extractLeanExercisesFromSource(source, {
     const exercises = [];
 
     for (let lineIdx = 0; lineIdx < strippedLines.length; lineIdx++) {
+        if ((lineStartBlockDepth[lineIdx] ?? 0) > 0) continue;
         const sLine = strippedLines[lineIdx];
 
         const nsMatch = sLine.match(LEAN_NAMESPACE_RE);
         if (nsMatch) {
-            scopeStack.push({ kind: 'namespace', name: nsMatch[1] });
+            const parts = nsMatch[1].split('.').filter(Boolean);
+            for (const part of parts) {
+                scopeStack.push({ kind: 'namespace', name: part });
+            }
             continue;
         }
         const secMatch = sLine.match(LEAN_SECTION_RE);
         if (secMatch) {
-            scopeStack.push({ kind: 'section', name: secMatch[1] || '' });
+            const parts = (secMatch[1] || '').split('.').filter(Boolean);
+            if (parts.length === 0) {
+                scopeStack.push({ kind: 'section', name: '' });
+            } else {
+                for (const part of parts) scopeStack.push({ kind: 'section', name: part });
+            }
             continue;
         }
         const endMatch = sLine.match(LEAN_END_RE);
         if (endMatch) {
-            const target = endMatch[1] || '';
+            const targetParts = (endMatch[1] || '').split('.').filter(Boolean).reverse();
             if (scopeStack.length > 0) {
-                if (!target || scopeStack[scopeStack.length - 1].name === target) {
+                if (targetParts.length === 0) {
                     scopeStack.pop();
                 } else {
-                    for (let j = scopeStack.length - 1; j >= 0; j--) {
-                        if (scopeStack[j].name === target) {
-                            scopeStack.splice(j);
-                            break;
+                    for (const part of targetParts) {
+                        for (let j = scopeStack.length - 1; j >= 0; j--) {
+                            if (scopeStack[j].name === part) {
+                                scopeStack.splice(j, 1);
+                                break;
+                            }
                         }
                     }
                 }
@@ -552,26 +679,23 @@ export function extractLeanExercisesFromSource(source, {
         const nsPrefix = resolveLeanNamespace(scopeStack);
         const qualifiedName = nsPrefix ? `${nsPrefix}.${localName}` : localName;
         const declStartOffset = lineOffsets[lineIdx];
-        const eqOffset = findLeanProofSeparator(stripped, declStartOffset + declMatch[0].length);
+
+        // Bound separator search to the next top-level declaration line.
+        let declLimitLine = strippedLines.length;
+        for (let k = lineIdx + 1; k < strippedLines.length; k++) {
+            if (isLeanBoundaryLine(rawLines[k], strippedLines[k], lineStartBlockDepth[k] ?? 0)) {
+                declLimitLine = k;
+                break;
+            }
+        }
+        const declLimitOffset = declLimitLine < lineOffsets.length ? lineOffsets[declLimitLine] : src.length;
+        const eqOffset = findLeanProofSeparator(stripped, declStartOffset + declMatch[0].length, declLimitOffset);
         if (eqOffset < 0) continue;
 
         const eqLineIdx = stripped.slice(0, eqOffset).split('\n').length - 1;
         let endLineIdx = strippedLines.length;
         for (let k = eqLineIdx + 1; k < strippedLines.length; k++) {
-            const candidateStripped = strippedLines[k];
-            const candidateRaw = rawLines[k];
-            if (
-                LEAN_BOUNDARY_RE.test(candidateStripped) ||
-                candidateRaw.startsWith('/-!') ||
-                candidateRaw.startsWith('/--')
-            ) {
-                // Only treat doc comment as a boundary if we are not inside a block comment.
-                if (
-                    (candidateRaw.startsWith('/-!') || candidateRaw.startsWith('/--')) &&
-                    candidateStripped.trim().length > 0
-                ) {
-                    continue;
-                }
+            if (isLeanBoundaryLine(rawLines[k], strippedLines[k], lineStartBlockDepth[k] ?? 0)) {
                 endLineIdx = k;
                 break;
             }
@@ -582,7 +706,7 @@ export function extractLeanExercisesFromSource(source, {
         const rawProofSlice = src.slice(eqOffset + 2, proofEndOffset);
         const strippedProofSlice = stripped.slice(eqOffset + 2, proofEndOffset);
         const referenceProof = trimLeanProofTail(rawProofSlice, strippedProofSlice);
-        if (!referenceProof) continue;
+        if (!referenceProof || stripLeanCommentsAndStrings(referenceProof).trim().length === 0) continue;
 
         const parentId = `lean:${normalizedRel}::${qualifiedName}`;
         const promptSource = `${prefixBeforeProof} ?PROOF`;
@@ -597,9 +721,8 @@ export function extractLeanExercisesFromSource(source, {
             privacyScope,
         });
 
-        let wholeEx = null;
         if (formatSet.has('whole')) {
-            wholeEx = {
+            exercises.push({
                 exerciseId: `${parentId}#whole`,
                 parentId,
                 domain: 'lean',
@@ -614,8 +737,7 @@ export function extractLeanExercisesFromSource(source, {
                 promptPayload: `\`\`\`lean\n${promptSource}\n\`\`\``,
                 referenceSolution: referenceProof,
                 referenceAnswer: referenceProof,
-            };
-            exercises.push(wholeEx);
+            });
         }
 
         if (formatSet.has('plan')) {
@@ -720,7 +842,9 @@ export function buildLeanRepairExercise(wholeExercise, { faultyProof, diagnostic
 }
 
 function collectFilesSorted(rootDir, exts) {
-    if (!fs.existsSync(rootDir)) return [];
+    if (!fs.existsSync(rootDir)) {
+        throw new Error(`Input directory does not exist: ${rootDir}`);
+    }
     const results = [];
     const walk = (dir) => {
         const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
@@ -742,11 +866,6 @@ function collectFilesSorted(rootDir, exts) {
  *
  * @param {string} dirPath
  * @param {object} [options]
- * @param {string} [options.baseDir]
- * @param {'local'|'portable'} [options.privacyScope='local']
- * @param {string[]} [options.includeFormats]
- * @param {number} [options.limitParents]
- * @param {number} [options.limitExercises]
  * @returns {{ parents: object[], exercises: object[], filesScanned: number }}
  */
 export function extractLeanExercisesFromDir(dirPath, options = {}) {
@@ -783,32 +902,40 @@ export function extractLeanExercisesFromDir(dirPath, options = {}) {
     return { parents, exercises, filesScanned };
 }
 
-function resolveLakeBinary() {
-    const localBin = path.join(os.homedir(), '.local', 'bin', 'lake');
-    if (fs.existsSync(localBin)) return localBin;
-    return 'lake';
+function resolveElanBinary() {
+    const localElan = path.join(os.homedir(), '.local', 'bin', 'elan');
+    if (fs.existsSync(localElan)) return localElan;
+    return 'elan';
+}
+
+function resolveLeanBinary() {
+    const localLean = path.join(os.homedir(), '.local', 'bin', 'lean');
+    if (fs.existsSync(localLean)) return localLean;
+    return 'lean';
 }
 
 function unwrapCandidatePayload(exercise, rawCandidate, allowRawFallback = false) {
-    let text = String(rawCandidate ?? '').trim();
-    const fenceMatch = text.match(/^```(?:lean|lean4|json|js|javascript|ts|typescript)?\s*\n([\s\S]*?)\n```$/);
+    const rawStr = String(rawCandidate ?? '');
+    let text = rawStr;
+    const fenceMatch = rawStr.match(/^```(?:lean|lean4|json|js|javascript|ts|typescript)?[ \t]*\r?\n([\s\S]*?)\r?\n```[ \t]*$/);
     if (fenceMatch) {
         text = fenceMatch[1];
     }
 
     if (exercise.format === 'whole') {
-        return { ok: true, value: text };
+        // Preserve raw JS/TS whitespace (e.g. trailing newline after `// comment`).
+        return { ok: true, value: exercise.domain === 'lean' ? text.trim() : text };
     }
 
     if (exercise.format === 'resume') {
         try {
-            const parsed = JSON.parse(text);
-            if (parsed && typeof parsed.completion === 'string') {
+            const parsed = JSON.parse(text.trim());
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.completion === 'string') {
                 return { ok: true, value: parsed.completion };
             }
             return { ok: false, reason: 'missing_completion_field' };
         } catch {
-            if (allowRawFallback) return { ok: true, value: String(rawCandidate ?? '') };
+            if (allowRawFallback) return { ok: true, value: rawStr };
             return { ok: false, reason: 'invalid_json_completion' };
         }
     }
@@ -816,13 +943,13 @@ function unwrapCandidatePayload(exercise, rawCandidate, allowRawFallback = false
     if (exercise.format === 'plan' || exercise.format === 'repair') {
         const key = exercise.domain === 'lean' ? 'proof' : 'body';
         try {
-            const parsed = JSON.parse(text);
-            if (parsed && typeof parsed[key] === 'string') {
+            const parsed = JSON.parse(text.trim());
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed[key] === 'string') {
                 return { ok: true, value: parsed[key] };
             }
             return { ok: false, reason: `missing_${key}_field` };
         } catch {
-            if (allowRawFallback) return { ok: true, value: text };
+            if (allowRawFallback) return { ok: true, value: exercise.domain === 'lean' ? text.trim() : text };
             return { ok: false, reason: `invalid_json_${key}` };
         }
     }
@@ -830,28 +957,48 @@ function unwrapCandidatePayload(exercise, rawCandidate, allowRawFallback = false
     return { ok: true, value: text };
 }
 
-function parseLeanAxiomsOutput(output, targetName) {
-    const noAxiomsMatch = output.match(/'[^']+'\s+does not depend on any axioms/);
-    if (noAxiomsMatch) {
-        return { found: true, axioms: [] };
+function isMatchingLeanAxiomTarget(reportedName, targetName, localName) {
+    if (!reportedName) return false;
+    if (reportedName === targetName || reportedName === localName) return true;
+    if (targetName && reportedName.endsWith(`.${targetName}`)) return true;
+    if (localName && reportedName.endsWith(`.${localName}`)) return true;
+    if (reportedName.startsWith('_private.')) {
+        if (targetName && (reportedName.endsWith(`.${targetName}`) || reportedName.endsWith(`.0.${targetName}`))) return true;
+        if (localName && (reportedName.endsWith(`.${localName}`) || reportedName.endsWith(`.0.${localName}`))) return true;
     }
-    const depMatch = output.match(/'[^']+'\s+depends on axioms:\s*\[([^\]]*)\]/);
-    if (depMatch) {
-        const axioms = depMatch[1]
-            .split(',')
-            .map((s) => s.trim())
-            .filter(Boolean);
-        return { found: true, axioms };
+    return false;
+}
+
+function parseLeanAxiomsOutput(output, targetName, localName) {
+    const reports = [];
+    const noAxiomsRe = /'([^']+)'\s+does not depend on any axioms/g;
+    const depAxiomsRe = /'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]/g;
+    let m;
+    while ((m = noAxiomsRe.exec(output)) !== null) {
+        reports.push({ name: m[1], axioms: [] });
     }
-    // Check target-scoped line defensively if Lean ever formats differently
-    if (targetName && output.includes(targetName) && output.includes('does not depend on any axioms')) {
-        return { found: true, axioms: [] };
+    while ((m = depAxiomsRe.exec(output)) !== null) {
+        const axioms = m[2].split(',').map((s) => s.trim()).filter(Boolean);
+        reports.push({ name: m[1], axioms });
     }
-    return { found: false, axioms: [] };
+
+    if (reports.length === 0) {
+        return { found: false, ambiguous: false, axioms: [] };
+    }
+    if (reports.length > 1) {
+        return { found: false, ambiguous: true, axioms: [], reports };
+    }
+    const only = reports[0];
+    if (!isMatchingLeanAxiomTarget(only.name, targetName, localName)) {
+        return { found: false, ambiguous: true, axioms: only.axioms, reports };
+    }
+    return { found: true, ambiguous: false, axioms: only.axioms };
 }
 
 /**
- * Deterministically verify a Lean 4 candidate proof using `lake env lean` and `#print axioms`.
+ * Deterministically verify a Lean 4 candidate proof inside an isolated temp working
+ * directory (never writes `lake-manifest.json` or any artifact into `projectRoot`),
+ * enforcing single-proof-term, banned-token, and target-bound `#print axioms` checks.
  *
  * @param {object} exercise
  * @param {string} candidate
@@ -859,14 +1006,16 @@ function parseLeanAxiomsOutput(output, targetName) {
  * @param {string} options.projectRoot
  * @param {number} [options.timeoutMs=60000]
  * @param {boolean} [options.allowRawFallback=true]
- * @param {string} [options.lakeBin]
+ * @param {string} [options.leanBin]
+ * @param {string} [options.elanBin]
  * @returns {{ ok: boolean, reason?: string, diagnostic?: string, axioms: string[], reconstructedProof: string, durationMs: number, verifier: 'lean4' }}
  */
 export function verifyLeanCandidate(exercise, candidate, {
     projectRoot,
     timeoutMs = 60_000,
     allowRawFallback = true,
-    lakeBin,
+    leanBin,
+    elanBin,
 } = {}) {
     const start = Date.now();
     if (!projectRoot) throw new TypeError('verifyLeanCandidate requires projectRoot');
@@ -888,11 +1037,12 @@ export function verifyLeanCandidate(exercise, candidate, {
         ? `${exercise.proofPrefix}${unwrapped.value}`
         : unwrapped.value;
 
-    if (!reconstructedProof.trim()) {
+    const strippedProof = stripLeanCommentsAndStrings(reconstructedProof);
+    if (!strippedProof.trim()) {
         return {
             ok: false,
             reason: 'empty_proof',
-            diagnostic: 'Candidate proof is empty.',
+            diagnostic: 'Candidate proof is empty or comment-only.',
             axioms: [],
             reconstructedProof,
             durationMs: Date.now() - start,
@@ -900,12 +1050,11 @@ export function verifyLeanCandidate(exercise, candidate, {
         };
     }
 
-    const strippedProof = stripLeanCommentsAndStrings(reconstructedProof);
     if (BANNED_LEAN_TOKENS_RE.test(strippedProof)) {
         return {
             ok: false,
             reason: 'banned_token',
-            diagnostic: 'Candidate proof contains a forbidden token (sorry, admit, axiom, native_decide, implemented_by, or extern).',
+            diagnostic: 'Candidate proof contains a forbidden token (sorry, admit, axiom, native_decide, +native, implemented_by, extern, run_cmd, or initialize).',
             axioms: [],
             reconstructedProof,
             durationMs: Date.now() - start,
@@ -913,11 +1062,11 @@ export function verifyLeanCandidate(exercise, candidate, {
         };
     }
 
-    if (EXTRA_LEAN_DECL_LINE_RE.test(strippedProof)) {
+    if (FORBIDDEN_LEAN_CMD_LINE_RE.test(strippedProof)) {
         return {
             ok: false,
             reason: 'extra_declaration',
-            diagnostic: 'Candidate proof injects a forbidden top-level declaration or import.',
+            diagnostic: 'Candidate proof injects a forbidden top-level command or declaration.',
             axioms: [],
             reconstructedProof,
             durationMs: Date.now() - start,
@@ -925,55 +1074,81 @@ export function verifyLeanCandidate(exercise, candidate, {
         };
     }
 
-    const tmpFile = path.join(os.tmpdir(), `riemann_verify_${crypto.randomBytes(8).toString('hex')}.lean`);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'riemann_lean_'));
+    const tmpFile = path.join(tmpDir, 'verify.lean');
     const fileBody = `${exercise.prefixBeforeProof} ${reconstructedProof}\n\n#print axioms ${exercise.localName}\n`;
-    const bin = lakeBin || resolveLakeBinary();
+
+    const toolchainPath = path.join(projectRoot, 'lean-toolchain');
+    const toolchain = fs.existsSync(toolchainPath)
+        ? fs.readFileSync(toolchainPath, 'utf8').trim()
+        : '';
+
+    const childEnv = { ...process.env };
+    const builtLibDir = path.join(projectRoot, '.lake', 'build', 'lib', 'lean');
+    if (fs.existsSync(builtLibDir)) {
+        childEnv.LEAN_PATH = childEnv.LEAN_PATH ? `${builtLibDir}:${childEnv.LEAN_PATH}` : builtLibDir;
+    }
 
     try {
         fs.writeFileSync(tmpFile, fileBody, 'utf8');
-        let stdout = '';
-        try {
-            stdout = execFileSync(bin, ['env', 'lean', tmpFile], {
-                cwd: projectRoot,
+        let res;
+        if (leanBin) {
+            res = spawnSync(leanBin, [tmpFile], {
+                cwd: tmpDir,
+                env: childEnv,
                 encoding: 'utf8',
                 timeout: timeoutMs,
-                stdio: ['ignore', 'pipe', 'pipe'],
             });
-        } catch (err) {
-            if (err && err.code === 'ENOENT' && bin === 'lake') {
-                const fallback = path.join(os.homedir(), '.local', 'bin', 'lake');
-                if (fs.existsSync(fallback)) {
-                    stdout = execFileSync(fallback, ['env', 'lean', tmpFile], {
-                        cwd: projectRoot,
-                        encoding: 'utf8',
-                        timeout: timeoutMs,
-                        stdio: ['ignore', 'pipe', 'pipe'],
-                    });
-                } else {
-                    throw err;
-                }
-            } else {
-                const combined = `${err?.stdout ?? ''}\n${err?.stderr ?? ''}`.trim() || String(err?.message || err);
-                const reason = /unknown module prefix|object file.*does not exist/i.test(combined)
-                    ? 'missing_olean'
-                    : 'lean_error';
-                return {
-                    ok: false,
-                    reason,
-                    diagnostic: combined,
-                    axioms: [],
-                    reconstructedProof,
-                    durationMs: Date.now() - start,
-                    verifier: 'lean4',
-                };
-            }
+        } else if (toolchain) {
+            const elan = elanBin || resolveElanBinary();
+            res = spawnSync(elan, ['run', toolchain, 'lean', tmpFile], {
+                cwd: tmpDir,
+                env: childEnv,
+                encoding: 'utf8',
+                timeout: timeoutMs,
+            });
+        } else {
+            res = spawnSync(resolveLeanBinary(), [tmpFile], {
+                cwd: tmpDir,
+                env: childEnv,
+                encoding: 'utf8',
+                timeout: timeoutMs,
+            });
         }
 
-        if (/declaration uses ['`]sorry['`]/i.test(stdout)) {
+        if (res.error) {
+            return {
+                ok: false,
+                reason: res.error.code === 'ENOENT' ? 'lean_unavailable' : 'lean_exec_error',
+                diagnostic: String(res.error.message || res.error),
+                axioms: [],
+                reconstructedProof,
+                durationMs: Date.now() - start,
+                verifier: 'lean4',
+            };
+        }
+
+        const combined = `${res.stdout ?? ''}\n${res.stderr ?? ''}`.trim();
+        if (res.status !== 0) {
+            const reason = /unknown module prefix|object file.*does not exist/i.test(combined)
+                ? 'missing_olean'
+                : 'lean_error';
+            return {
+                ok: false,
+                reason,
+                diagnostic: combined,
+                axioms: [],
+                reconstructedProof,
+                durationMs: Date.now() - start,
+                verifier: 'lean4',
+            };
+        }
+
+        if (/declaration uses ['`]sorry['`]/i.test(combined)) {
             return {
                 ok: false,
                 reason: 'sorry_used',
-                diagnostic: stdout.trim(),
+                diagnostic: combined,
                 axioms: ['sorryAx'],
                 reconstructedProof,
                 durationMs: Date.now() - start,
@@ -981,12 +1156,23 @@ export function verifyLeanCandidate(exercise, candidate, {
             };
         }
 
-        const axiomInfo = parseLeanAxiomsOutput(stdout, exercise.localName);
+        const axiomInfo = parseLeanAxiomsOutput(combined, exercise.targetName, exercise.localName);
+        if (axiomInfo.ambiguous) {
+            return {
+                ok: false,
+                reason: 'ambiguous_axiom_report',
+                diagnostic: `Unexpected or ambiguous #print axioms output: ${combined}`,
+                axioms: axiomInfo.axioms,
+                reconstructedProof,
+                durationMs: Date.now() - start,
+                verifier: 'lean4',
+            };
+        }
         if (!axiomInfo.found) {
             return {
                 ok: false,
                 reason: 'missing_axiom_report',
-                diagnostic: stdout.trim() || 'Missing #print axioms output.',
+                diagnostic: combined || 'Missing #print axioms output.',
                 axioms: [],
                 reconstructedProof,
                 durationMs: Date.now() - start,
@@ -1017,7 +1203,7 @@ export function verifyLeanCandidate(exercise, candidate, {
         };
     } finally {
         try {
-            if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+            fs.rmSync(tmpDir, { recursive: true, force: true });
         } catch {
             // best-effort temp cleanup
         }
@@ -1042,24 +1228,81 @@ function findFunctionOpenBrace(stripped, paramsStartOffset) {
     let angleDepth = 0;
     let braceDepth = 0;
     let sawCloseParen = false;
+    let inReturnType = false;
+    let prevSig = '';
+    let prevPrevSig = '';
 
     for (let i = paramsStartOffset; i < stripped.length; i++) {
         const ch = stripped[i];
-        if (ch === '(') parenDepth++;
-        else if (ch === ')') {
+        const prev = i > 0 ? stripped[i - 1] : '';
+
+        if (ch === '(') {
+            parenDepth++;
+            prevPrevSig = prevSig;
+            prevSig = ch;
+            continue;
+        }
+        if (ch === ')') {
             parenDepth = Math.max(0, parenDepth - 1);
-            if (parenDepth === 0) sawCloseParen = true;
-        } else if (ch === '<' && sawCloseParen) angleDepth++;
-        else if (ch === '>' && sawCloseParen && angleDepth > 0) angleDepth--;
-        else if (ch === '{') {
+            if (parenDepth === 0 && angleDepth === 0 && braceDepth === 0) sawCloseParen = true;
+            prevPrevSig = prevSig;
+            prevSig = ch;
+            continue;
+        }
+        if (sawCloseParen && parenDepth === 0 && braceDepth === 0) {
+            if (ch === ':' && angleDepth === 0) {
+                inReturnType = true;
+                prevPrevSig = prevSig;
+                prevSig = ch;
+                continue;
+            }
+            if (ch === '<') {
+                angleDepth++;
+                prevPrevSig = prevSig;
+                prevSig = ch;
+                continue;
+            }
+            if (ch === '>' && prev !== '=' && angleDepth > 0) {
+                angleDepth--;
+                prevPrevSig = prevSig;
+                prevSig = ch;
+                continue;
+            }
+        }
+        if (ch === '{') {
             if (sawCloseParen && parenDepth === 0 && angleDepth === 0 && braceDepth === 0) {
+                if (inReturnType) {
+                    const afterArrow = prevPrevSig === '=' && prevSig === '>';
+                    // Skip object return-type literal `{ ... }` when preceded by `:`, `|`, `&`, or `=>` (not generic closing `>`).
+                    if (prevSig === ':' || prevSig === '|' || prevSig === '&' || afterArrow) {
+                        const closeType = findMatchingBrace(stripped, i);
+                        if (closeType < 0) return -1;
+                        i = closeType;
+                        inReturnType = false;
+                        prevPrevSig = prevSig;
+                        prevSig = '}';
+                        continue;
+                    }
+                }
                 return i;
             }
             braceDepth++;
-        } else if (ch === '}') {
+            prevPrevSig = prevSig;
+            prevSig = ch;
+            continue;
+        }
+        if (ch === '}') {
             braceDepth = Math.max(0, braceDepth - 1);
-        } else if (ch === ';' && sawCloseParen && parenDepth === 0 && braceDepth === 0) {
+            prevPrevSig = prevSig;
+            prevSig = ch;
+            continue;
+        }
+        if (ch === ';' && sawCloseParen && parenDepth === 0 && braceDepth === 0 && angleDepth === 0) {
             return -1; // declaration/overload without body
+        }
+        if (!/\s/.test(ch)) {
+            prevPrevSig = prevSig;
+            prevSig = ch;
         }
     }
     return -1;
@@ -1083,10 +1326,11 @@ function extractJsPlanHints(strippedBody) {
 }
 
 function splitJsResumeBody(referenceBody) {
+    const strippedBodyLines = stripJsCommentsAndStrings(referenceBody).split('\n');
     const lines = referenceBody.split('\n');
     const nonEmptyIndices = [];
     for (let i = 0; i < lines.length; i++) {
-        if (lines[i].trim().length > 0) nonEmptyIndices.push(i);
+        if ((strippedBodyLines[i] ?? '').trim().length > 0) nonEmptyIndices.push(i);
     }
     if (nonEmptyIndices.length < 4) return null;
 
@@ -1094,7 +1338,7 @@ function splitJsResumeBody(referenceBody) {
     const lastPrefixIdx = nonEmptyIndices[splitCount - 1];
     const bodyPrefix = lines.slice(0, lastPrefixIdx + 1).join('\n') + '\n';
     const referenceCompletion = lines.slice(lastPrefixIdx + 1).join('\n');
-    if (referenceCompletion.trim().length === 0) return null;
+    if (stripJsCommentsAndStrings(referenceCompletion).trim().length === 0) return null;
 
     return { bodyPrefix, referenceCompletion };
 }
@@ -1136,7 +1380,8 @@ export function extractJsTsExercisesFromSource(source, {
         const prefixBeforeBody = src.slice(0, openBraceOffset + 1);
         const referenceBody = src.slice(openBraceOffset + 1, closeBraceOffset);
         const suffixAfterBody = src.slice(closeBraceOffset);
-        const nonEmptyBodyLines = referenceBody.split('\n').filter((l) => l.trim().length > 0);
+        const strippedBody = stripJsCommentsAndStrings(referenceBody);
+        const nonEmptyBodyLines = strippedBody.split('\n').filter((l) => l.trim().length > 0);
         if (nonEmptyBodyLines.length < 2) continue;
 
         const line = src.slice(0, m.index).split('\n').length;
@@ -1175,7 +1420,6 @@ export function extractJsTsExercisesFromSource(source, {
         }
 
         if (formatSet.has('plan')) {
-            const strippedBody = stripJsCommentsAndStrings(referenceBody);
             const hints = extractJsPlanHints(strippedBody);
             if (hints.length >= 2) {
                 const payload = {
@@ -1342,18 +1586,37 @@ function resolveNode22Binary() {
     return process.execPath;
 }
 
+function findNearestExistingAncestor(targetPath) {
+    let cur = path.resolve(targetPath);
+    while (!fs.existsSync(cur)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+    }
+    return cur;
+}
+
+function checkJsBodyBraceBalance(strippedBody) {
+    let depth = 0;
+    for (let i = 0; i < strippedBody.length; i++) {
+        const ch = strippedBody[i];
+        if (ch === '{') depth++;
+        else if (ch === '}') {
+            depth--;
+            if (depth < 0) return false;
+        }
+    }
+    return depth === 0;
+}
+
 /**
  * Deterministically verify a JS/TS candidate body inside an isolated temp sandbox.
- * Never mutates the live repository.
+ * Enforces brace-balance lock, `stripTypeScriptTypes` validation for TypeScript,
+ * symlink-safe sandbox writes, source identity matching, and zero live-repo mutation.
  *
  * @param {object} exercise
  * @param {string} candidate
  * @param {object} [options]
- * @param {string} [options.verifyDir]
- * @param {string} [options.relPath]
- * @param {{ bin: string, args: string[] }} [options.testCommand]
- * @param {number} [options.timeoutMs=30000]
- * @param {boolean} [options.allowRawFallback=true]
  * @returns {{ ok: boolean, reason?: string, diagnostic?: string, reconstructedFile: string, durationMs: number, verifier: 'jsts-syntax'|'jsts+test' }}
  */
 export function verifyJsTsCandidate(exercise, candidate, {
@@ -1381,11 +1644,12 @@ export function verifyJsTsCandidate(exercise, candidate, {
         ? `${exercise.bodyPrefix}${unwrapped.value}`
         : unwrapped.value;
 
-    if (!candidateBody.trim()) {
+    const strippedBody = stripJsCommentsAndStrings(candidateBody);
+    if (!strippedBody.trim()) {
         return {
             ok: false,
             reason: 'empty_body',
-            diagnostic: 'Candidate function body is empty.',
+            diagnostic: 'Candidate function body is empty or comment-only.',
             reconstructedFile: '',
             durationMs: Date.now() - start,
             verifier,
@@ -1403,20 +1667,49 @@ export function verifyJsTsCandidate(exercise, candidate, {
         };
     }
 
-    const reconstructedFile = `${exercise.prefixBeforeBody}${candidateBody}${exercise.suffixAfterBody}`;
-    if (!reconstructedFile.startsWith(exercise.prefixBeforeBody)) {
+    if (!checkJsBodyBraceBalance(strippedBody)) {
         return {
             ok: false,
-            reason: 'signature_modified',
-            diagnostic: 'Function signature lock violated.',
-            reconstructedFile,
+            reason: 'brace_escape',
+            diagnostic: 'Candidate body leaves unmatched braces or escapes the enclosing function block.',
+            reconstructedFile: '',
             durationMs: Date.now() - start,
             verifier,
         };
     }
 
-    const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'riemann_jsts_'));
     const effectiveRel = relPath || exercise.relPath || 'candidate.mjs';
+    const normalizedEffectiveRel = effectiveRel.replace(/\\/g, '/');
+    const normalizedExerciseRel = (exercise.relPath || '').replace(/\\/g, '/');
+
+    if (
+        normalizedEffectiveRel.split('/').includes('node_modules') ||
+        normalizedEffectiveRel.split('/').includes('..') ||
+        path.isAbsolute(effectiveRel)
+    ) {
+        return {
+            ok: false,
+            reason: 'unsafe_relpath',
+            diagnostic: `Refusing unsafe target path inside sandbox: ${effectiveRel}`,
+            reconstructedFile: '',
+            durationMs: Date.now() - start,
+            verifier,
+        };
+    }
+
+    if (testCommand && normalizedExerciseRel && relPath && normalizedEffectiveRel !== normalizedExerciseRel) {
+        return {
+            ok: false,
+            reason: 'relpath_mismatch',
+            diagnostic: `Target path "${normalizedEffectiveRel}" does not match exercise source "${normalizedExerciseRel}".`,
+            reconstructedFile: '',
+            durationMs: Date.now() - start,
+            verifier,
+        };
+    }
+
+    const reconstructedFile = `${exercise.prefixBeforeBody}${candidateBody}${exercise.suffixAfterBody}`;
+    const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'riemann_jsts_'));
     const nodeBin = resolveNode22Binary();
 
     try {
@@ -1428,9 +1721,32 @@ export function verifyJsTsCandidate(exercise, candidate, {
             if (fs.existsSync(srcNodeModules)) {
                 fs.symlinkSync(srcNodeModules, path.join(sandboxDir, 'node_modules'), 'dir');
             }
+            const realSandbox = fs.realpathSync(sandboxDir);
             targetFile = path.resolve(sandboxDir, effectiveRel);
             if (!targetFile.startsWith(sandboxDir + path.sep)) {
                 throw new Error(`Refusing path traversal outside sandbox: ${effectiveRel}`);
+            }
+            const nearest = findNearestExistingAncestor(targetFile);
+            const realNearest = fs.realpathSync(nearest);
+            if (realNearest !== realSandbox && !realNearest.startsWith(realSandbox + path.sep)) {
+                return {
+                    ok: false,
+                    reason: 'unsafe_relpath',
+                    diagnostic: `Target resolves outside sandbox: ${effectiveRel}`,
+                    reconstructedFile,
+                    durationMs: Date.now() - start,
+                    verifier,
+                };
+            }
+            if (fs.existsSync(targetFile) && fs.lstatSync(targetFile).isSymbolicLink()) {
+                return {
+                    ok: false,
+                    reason: 'unsafe_relpath',
+                    diagnostic: `Refusing to overwrite symlink target inside sandbox: ${effectiveRel}`,
+                    reconstructedFile,
+                    durationMs: Date.now() - start,
+                    verifier,
+                };
             }
             fs.mkdirSync(path.dirname(targetFile), { recursive: true });
             fs.writeFileSync(targetFile, reconstructedFile, 'utf8');
@@ -1441,13 +1757,43 @@ export function verifyJsTsCandidate(exercise, candidate, {
             fs.writeFileSync(targetFile, reconstructedFile, 'utf8');
         }
 
-        // 1. Syntax gate
-        const isTs = /\.(?:ts|tsx|mts|cts)$/.test(effectiveRel);
-        const checkArgs = isTs
-            ? ['--experimental-strip-types', '--check', targetFile]
-            : ['--check', targetFile];
+        // 1. Syntax gate (use stripTypeScriptTypes for .ts/.mts/.cts because Node 22 `--experimental-strip-types --check` silently exits 0).
+        const ext = path.extname(effectiveRel).toLowerCase();
+        if (ext === '.tsx') {
+            return {
+                ok: false,
+                reason: 'unsupported_tsx',
+                diagnostic: 'TSX syntax checking requires tsc; unsupported by Node strip-only mode.',
+                reconstructedFile,
+                durationMs: Date.now() - start,
+                verifier,
+            };
+        }
+
+        let syntaxCheckTarget = targetFile;
+        let tempStrippedFile = '';
+        if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
+            let strippedJs;
+            try {
+                strippedJs = stripTypeScriptTypes(reconstructedFile, { mode: 'strip' });
+            } catch (err) {
+                return {
+                    ok: false,
+                    reason: 'syntax_error',
+                    diagnostic: String(err?.message || err),
+                    reconstructedFile,
+                    durationMs: Date.now() - start,
+                    verifier,
+                };
+            }
+            const jsExt = ext === '.cts' ? '.cjs' : '.mjs';
+            tempStrippedFile = path.join(sandboxDir, `__riemann_syntax_check${jsExt}`);
+            fs.writeFileSync(tempStrippedFile, strippedJs, 'utf8');
+            syntaxCheckTarget = tempStrippedFile;
+        }
+
         try {
-            execFileSync(nodeBin, checkArgs, {
+            execFileSync(nodeBin, ['--check', syntaxCheckTarget], {
                 cwd: sandboxDir,
                 encoding: 'utf8',
                 timeout: timeoutMs,
@@ -1463,6 +1809,10 @@ export function verifyJsTsCandidate(exercise, candidate, {
                 durationMs: Date.now() - start,
                 verifier,
             };
+        } finally {
+            if (tempStrippedFile && fs.existsSync(tempStrippedFile)) {
+                fs.unlinkSync(tempStrippedFile);
+            }
         }
 
         // 2. Optional isolated unit-test gate
@@ -1507,7 +1857,8 @@ export function verifyJsTsCandidate(exercise, candidate, {
 }
 
 /**
- * Canonicalize a solution string for whitespace-insensitive deduplication.
+ * Conservative canonical hash for deduplication that preserves internal blank lines
+ * inside multiline strings/templates.
  *
  * @param {string} text
  * @returns {string}
@@ -1515,11 +1866,10 @@ export function verifyJsTsCandidate(exercise, candidate, {
 export function canonicalizeSolution(text) {
     const normalized = String(text ?? '')
         .replace(/\r\n/g, '\n')
+        .replace(/^\n+|\n+$/g, '')
         .split('\n')
         .map((line) => line.replace(/[ \t]+$/g, ''))
-        .join('\n')
-        .trim()
-        .replace(/\n{2,}/g, '\n');
+        .join('\n');
     return crypto.createHash('sha256').update(normalized).digest('hex');
 }
 
@@ -1561,23 +1911,41 @@ function hashToUnitFloat(input) {
     return uint32 / 0x100000000;
 }
 
+function extractSplitGroupKey(row, groupBy) {
+    if (groupBy === 'parent') return row?.parentId || row?.parent_id;
+    if (row?.splitGroup || row?.split_group) return row.splitGroup || row.split_group;
+    if (row?.relPath || row?.rel_path) return `${row.domain || 'any'}:${row.relPath || row.rel_path}`;
+    const pid = row?.parentId || row?.parent_id || '';
+    const sepIdx = pid.indexOf('::');
+    return sepIdx > 0 ? pid.slice(0, sepIdx) : pid;
+}
+
 /**
- * Assign rows deterministically to `train`, `val`, and `test` grouped strictly by `parentId`.
+ * Assign rows deterministically to `train`, `val`, and `test`.
+ * Defaults to `groupBy: 'file'` so sibling theorems/functions sharing file context
+ * never leak held-out answers inside training prompts.
  *
  * @param {object[]} rows
- * @param {{ valRatio?: number, testRatio?: number, seed?: string }} [options]
+ * @param {{ valRatio?: number, testRatio?: number, seed?: string, groupBy?: 'file'|'parent' }} [options]
  * @returns {{ train: object[], val: object[], test: object[] }}
  */
 export function splitByParentGroup(rows, {
     valRatio = 0.1,
     testRatio = 0.1,
     seed = 'riemann-8k-v1',
+    groupBy = 'file',
 } = {}) {
-    if (valRatio < 0 || testRatio < 0 || valRatio + testRatio >= 1) {
-        throw new RangeError('splitByParentGroup requires valRatio >= 0, testRatio >= 0, and valRatio + testRatio < 1');
+    if (
+        !Number.isFinite(valRatio) ||
+        !Number.isFinite(testRatio) ||
+        valRatio < 0 ||
+        testRatio < 0 ||
+        valRatio + testRatio >= 1
+    ) {
+        throw new RangeError('splitByParentGroup requires finite valRatio >= 0, testRatio >= 0, and valRatio + testRatio < 1');
     }
 
-    const bucketByParent = new Map();
+    const bucketByGroup = new Map();
     const train = [];
     const val = [];
     const test = [];
@@ -1587,13 +1955,14 @@ export function splitByParentGroup(rows, {
         if (!parentId || typeof parentId !== 'string') {
             throw new Error('splitByParentGroup requires every row to have a non-empty parentId/parent_id');
         }
-        let bucket = bucketByParent.get(parentId);
+        const groupKey = extractSplitGroupKey(row, groupBy);
+        let bucket = bucketByGroup.get(groupKey);
         if (!bucket) {
-            const u = hashToUnitFloat(`${seed}::${parentId}`);
+            const u = hashToUnitFloat(`${seed}::${groupKey}`);
             if (u < testRatio) bucket = 'test';
             else if (u < testRatio + valRatio) bucket = 'val';
             else bucket = 'train';
-            bucketByParent.set(parentId, bucket);
+            bucketByGroup.set(groupKey, bucket);
         }
         if (bucket === 'test') test.push(row);
         else if (bucket === 'val') val.push(row);
@@ -1604,25 +1973,28 @@ export function splitByParentGroup(rows, {
 }
 
 /**
- * Assert zero overlap of `parentId`/`parent_id` across `train`, `val`, and `test` splits.
+ * Assert zero overlap of `parentId` (and source file group when `groupBy: 'file'`)
+ * across `train`, `val`, and `test` splits.
  *
  * @param {{ train?: object[], val?: object[], test?: object[] }} splits
+ * @param {{ groupBy?: 'file'|'parent' }} [options]
  * @returns {{ ok: true, counts: { train: number, val: number, test: number }, uniqueParents: { train: number, val: number, test: number } }}
  */
-export function assertZeroParentLeakage({ train = [], val = [], test = [] } = {}) {
-    const collect = (arr) => {
+export function assertZeroParentLeakage({ train = [], val = [], test = [] } = {}, { groupBy = 'file' } = {}) {
+    const collect = (arr, fn) => {
         const s = new Set();
         for (const r of arr) {
-            const pid = r?.parentId || r?.parent_id;
-            if (!pid) throw new Error('assertZeroParentLeakage encountered row without parentId/parent_id');
-            s.add(pid);
+            const val = fn(r);
+            if (!val) throw new Error('assertZeroParentLeakage encountered row without parentId/parent_id');
+            s.add(val);
         }
         return s;
     };
 
-    const pTrain = collect(train);
-    const pVal = collect(val);
-    const pTest = collect(test);
+    const getParent = (r) => r?.parentId || r?.parent_id;
+    const pTrain = collect(train, getParent);
+    const pVal = collect(val, getParent);
+    const pTest = collect(test, getParent);
 
     const leaked = [];
     for (const pid of pTrain) {
@@ -1631,9 +2003,24 @@ export function assertZeroParentLeakage({ train = [], val = [], test = [] } = {}
     for (const pid of pVal) {
         if (pTest.has(pid) && !leaked.includes(pid)) leaked.push(pid);
     }
-
     if (leaked.length > 0) {
         throw new Error(`Parent leakage detected across splits (${leaked.length}): ${leaked.slice(0, 5).join(', ')}`);
+    }
+
+    if (groupBy === 'file') {
+        const gTrain = collect(train, (r) => extractSplitGroupKey(r, 'file'));
+        const gVal = collect(val, (r) => extractSplitGroupKey(r, 'file'));
+        const gTest = collect(test, (r) => extractSplitGroupKey(r, 'file'));
+        const leakedFiles = [];
+        for (const g of gTrain) {
+            if (gVal.has(g) || gTest.has(g)) leakedFiles.push(g);
+        }
+        for (const g of gVal) {
+            if (gTest.has(g) && !leakedFiles.includes(g)) leakedFiles.push(g);
+        }
+        if (leakedFiles.length > 0) {
+            throw new Error(`File-context leakage detected across splits (${leakedFiles.length}): ${leakedFiles.slice(0, 5).join(', ')}`);
+        }
     }
 
     return {
@@ -1643,13 +2030,22 @@ export function assertZeroParentLeakage({ train = [], val = [], test = [] } = {}
     };
 }
 
+function containsSecretPattern(text) {
+    SECRET_SCRUB_RE.lastIndex = 0;
+    const matched = SECRET_SCRUB_RE.test(String(text ?? ''));
+    SECRET_SCRUB_RE.lastIndex = 0;
+    return matched;
+}
+
 function scrubSecretsOnly(text) {
     return String(text ?? '').replace(SECRET_SCRUB_RE, '[REDACTED_SECRET]');
 }
 
 /**
  * Format a verified demonstration into a ChatML SFT row.
- * Defaults to `preserveThinking: false` to avoid synthetic-CoT collapse (Memory #1160).
+ * - Defaults to `preserveThinking: false` to avoid synthetic-CoT collapse (Memory #1160).
+ * - Rejects secrets inside metadata/identifier fields.
+ * - Downgrades `verification_status` to `NEEDS_REVERIFICATION` if portable normalization alters the answer.
  *
  * @param {object} exercise
  * @param {object} verification
@@ -1666,20 +2062,32 @@ export function formatDemonstrationToChatMl(exercise, verification, {
     const privacyScope = exercise.privacyScope || 'local';
     const isLocal = privacyScope === 'local';
 
+    for (const metaVal of [exercise.exerciseId, exercise.parentId, exercise.relPath, project, teacherModel]) {
+        if (containsSecretPattern(metaVal)) {
+            throw new Error('Refusing to emit ChatML row containing sensitive credential pattern in metadata.');
+        }
+    }
+
     const sanitize = (s) => (isLocal ? scrubSecretsOnly(s) : normalizePortableSftText(scrubSecretsOnly(s), project));
 
     const systemPrompt = exercise.domain === 'lean'
         ? 'You are a Lean 4 theorem prover. Return only the requested proof or JSON completion using the supplied context. Do not change the statement, add imports, or use sorry, admit, axioms, or native_decide.'
         : 'You are a Principal JS/TS Engineer. Implement the requested function body or JSON completion without altering the signature or adding placeholders.';
 
-    const finalAnswer = answer !== undefined ? String(answer) : String(exercise.referenceAnswer ?? exercise.referenceSolution ?? '');
+    const rawAnswer = answer !== undefined ? String(answer) : String(exercise.referenceAnswer ?? exercise.referenceSolution ?? '');
+    const sanitizedAnswer = sanitize(rawAnswer);
+    const answerMutatedBySanitize = sanitizedAnswer !== rawAnswer;
+    const verificationStatus = verification?.ok
+        ? (answerMutatedBySanitize ? 'NEEDS_REVERIFICATION' : 'VERIFIED')
+        : 'UNVERIFIED';
+
     const assistantContent = preserveThinking && reasoning
-        ? `<think>\n${sanitize(reasoning)}\n</think>\n${sanitize(finalAnswer)}`
-        : sanitize(finalAnswer);
+        ? `<think>\n${sanitize(reasoning)}\n</think>\n${sanitizedAnswer}`
+        : sanitizedAnswer;
 
     const idHash = crypto
         .createHash('sha256')
-        .update(`${exercise.exerciseId}::${finalAnswer}`)
+        .update(`${exercise.exerciseId}::${sanitizedAnswer}`)
         .digest('hex')
         .slice(0, 16);
 
@@ -1692,7 +2100,7 @@ export function formatDemonstrationToChatMl(exercise, verification, {
         project,
         source: 'riemann8k_verified_miner',
         teacher_model: teacherModel,
-        verification_status: verification?.ok ? 'VERIFIED' : 'UNVERIFIED',
+        verification_status: verificationStatus,
         verifier: verification?.verifier || exercise.domain,
         axioms: Array.isArray(verification?.axioms) ? verification.axioms : [],
         privacy_scope: privacyScope,
@@ -1705,21 +2113,52 @@ export function formatDemonstrationToChatMl(exercise, verification, {
 }
 
 /**
- * Write verified dataset rows to JSONL with a fail-closed privacy gate.
- * Local/proprietary splits must end in `_local.jsonl`, stay outside `/public/`, and use mode `0o600`.
+ * Write verified dataset rows atomically to JSONL with a fail-closed privacy gate.
+ * - Rejects unknown `privacyScope` values.
+ * - Derives `'local'` scope if any row has `privacy_scope === 'local'` or `domain === 'lean'`.
+ * - Rejects symlinks and resolved `/public/` paths for local/proprietary splits.
+ * - Refuses empty writes unless `allowEmpty: true`.
  *
  * @param {string} outPath
  * @param {object[]} rows
- * @param {{ privacyScope?: 'local'|'portable' }} [options]
- * @returns {{ written: number, outPath: string, mode: number }}
+ * @param {{ privacyScope?: 'local'|'portable', allowEmpty?: boolean }} [options]
+ * @returns {{ written: number, outPath: string, mode: number, privacyScope: 'local'|'portable' }}
  */
-export function writeVerifiedDatasetJsonl(outPath, rows, { privacyScope = 'local' } = {}) {
+export function writeVerifiedDatasetJsonl(outPath, rows, {
+    privacyScope = 'local',
+    allowEmpty = false,
+} = {}) {
+    if (privacyScope !== 'local' && privacyScope !== 'portable') {
+        throw new Error(`Invalid privacyScope "${privacyScope}". Expected "local" or "portable".`);
+    }
+    const list = Array.isArray(rows) ? rows : [];
+    if (list.length === 0 && !allowEmpty) {
+        throw new Error('Refusing to write empty dataset JSONL (pass allowEmpty: true to override).');
+    }
+
+    const rowHasLocal = list.some((r) => r?.privacy_scope === 'local' || r?.domain === 'lean');
+    if (privacyScope === 'portable' && rowHasLocal) {
+        throw new Error('Refusing to write local/Lean rows with privacyScope "portable".');
+    }
+    const effectiveScope = rowHasLocal ? 'local' : privacyScope;
+
     const resolved = path.resolve(outPath);
-    const normalized = resolved.replace(/\\/g, '/');
+    const parentDir = path.dirname(resolved);
     const base = path.basename(resolved);
 
-    if (privacyScope === 'local') {
-        if (/\/public\//i.test(normalized)) {
+    // Reject existing symlink destinations.
+    if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite symlink destination: ${resolved}`);
+    }
+
+    const nearestAncestor = findNearestExistingAncestor(parentDir);
+    const realAncestor = fs.realpathSync(nearestAncestor);
+    const realParentCandidate = path.resolve(realAncestor, path.relative(nearestAncestor, parentDir));
+    const normalizedReal = path.join(realParentCandidate, base).replace(/\\/g, '/');
+    const normalizedLex = resolved.replace(/\\/g, '/');
+
+    if (effectiveScope === 'local') {
+        if (/\/public\//i.test(normalizedLex) || /\/public\//i.test(normalizedReal)) {
             throw new Error(`Refusing to write local/proprietary dataset inside public directory: ${resolved}`);
         }
         if (!base.endsWith('_local.jsonl')) {
@@ -1727,12 +2166,20 @@ export function writeVerifiedDatasetJsonl(outPath, rows, { privacyScope = 'local
         }
     }
 
-    fs.mkdirSync(path.dirname(resolved), { recursive: true });
-    const body = rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length > 0 ? '\n' : '');
-    const mode = privacyScope === 'local' ? 0o600 : 0o644;
-    fs.writeFileSync(resolved, body, { encoding: 'utf8', mode });
-    if (privacyScope === 'local') {
-        fs.chmodSync(resolved, 0o600);
+    fs.mkdirSync(parentDir, { recursive: true });
+    const body = list.map((r) => JSON.stringify(r)).join('\n') + (list.length > 0 ? '\n' : '');
+    const mode = effectiveScope === 'local' ? 0o600 : 0o644;
+    const tmpPath = path.join(parentDir, `.${base}.${crypto.randomBytes(6).toString('hex')}.tmp`);
+    try {
+        fs.writeFileSync(tmpPath, body, { encoding: 'utf8', mode });
+        fs.chmodSync(tmpPath, mode);
+        fs.renameSync(tmpPath, resolved);
+    } finally {
+        try {
+            if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {
+            // best-effort temp cleanup
+        }
     }
-    return { written: rows.length, outPath: resolved, mode };
+    return { written: list.length, outPath: resolved, mode, privacyScope: effectiveScope };
 }

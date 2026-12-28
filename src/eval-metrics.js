@@ -5,27 +5,30 @@
  * Decomposes headline pass@1 / pass@k gains into:
  *   - Submission & token-budget truncation rates (`submissionRate`, `truncationRate`)
  *   - Conditional acceptance quality (`conditionalPassRate`)
- *   - Paired checkpoint attribution (`fromSubmissionGain` vs `fromConditionalQualityGain`)
+ *   - Exact k-budget empirical `passAtK` + unrestricted `solvedRate`
+ *   - Paired checkpoint attribution computed strictly over unique matched `(problemId, drawIndex)` pairs
  *   - Newly solved problem share (`fromNewlySolvedProblems`, `newlySolvedGainShare`)
  *   - Token efficiency (`avgTokensPerAttempt`, `avgTokensPerPass`, `tokenDeltaPct`)
  */
 
 /**
  * Unbiased Chen et al. pass@k estimator: `1 - C(n - c, k) / C(n, k)`.
+ * Returns `null` when counts are non-integer/negative or `k > n` (undersampled).
  *
- * @param {number} n - Total attempts for a problem
- * @param {number} c - Accepted attempts for a problem
- * @param {number} k - Evaluation budget k
- * @returns {number}
+ * @param {number} n - Total attempts for a problem (integer >= 1)
+ * @param {number} c - Accepted attempts for a problem (integer, 0 <= c <= n)
+ * @param {number} k - Evaluation budget k (integer >= 1, k <= n)
+ * @returns {number|null}
  */
 export function estimatePassAtK(n, c, k) {
-    if (!Number.isFinite(n) || !Number.isFinite(c) || !Number.isFinite(k) || n <= 0 || k <= 0) {
-        return 0;
+    if (!Number.isInteger(n) || !Number.isInteger(c) || !Number.isInteger(k)) {
+        return null;
     }
-    if (c <= 0) return 0;
-    if (c >= n) return 1;
-    if (k > n) return c > 0 ? 1 : 0;
-    if (n - c < k) return 1;
+    if (n <= 0 || k <= 0 || c < 0 || c > n || k > n) {
+        return null;
+    }
+    if (c === 0) return 0;
+    if (c === n || n - c < k) return 1;
 
     let ratio = 1;
     for (let i = 0; i < k; i++) {
@@ -46,7 +49,9 @@ function summarizeBucket(attempts, k, tokenBudget) {
             solvedProblems: 0,
             passAt1: 0,
             passAtK: 0,
-            unbiasedPassAtK: 0,
+            solvedRate: 0,
+            unbiasedPassAtK: null,
+            unbiasedEligibleProblems: 0,
             submissionRate: 0,
             truncationRate: 0,
             conditionalPassRate: null,
@@ -73,21 +78,37 @@ function summarizeBucket(attempts, k, tokenBudget) {
         if (truncated) truncatedAttempts++;
         totalOutputTokens += tokens;
 
-        let stats = byProblem.get(att.problemId);
-        if (!stats) {
-            stats = { n: 0, c: 0 };
-            byProblem.set(att.problemId, stats);
+        let list = byProblem.get(att.problemId);
+        if (!list) {
+            list = [];
+            byProblem.set(att.problemId, list);
         }
-        stats.n++;
-        if (accepted) stats.c++;
+        list.push(att);
     }
 
     const totalProblems = byProblem.size;
     let solvedProblems = 0;
+    let solvedWithinK = 0;
     let unbiasedSum = 0;
-    for (const stats of byProblem.values()) {
-        if (stats.c > 0) solvedProblems++;
-        unbiasedSum += estimatePassAtK(stats.n, stats.c, k);
+    let unbiasedEligibleProblems = 0;
+
+    for (const rows of byProblem.values()) {
+        const ordered = [...rows].sort((a, b) => {
+            const da = Number.isFinite(Number(a.drawIndex)) ? Number(a.drawIndex) : 0;
+            const db = Number.isFinite(Number(b.drawIndex)) ? Number(b.drawIndex) : 0;
+            return da - db;
+        });
+        const c = ordered.reduce((acc, r) => acc + (r.accepted ? 1 : 0), 0);
+        if (c > 0) solvedProblems++;
+
+        const firstK = ordered.slice(0, Math.max(0, Number.isInteger(k) ? k : 0));
+        if (firstK.some((r) => r.accepted)) solvedWithinK++;
+
+        const est = estimatePassAtK(ordered.length, c, k);
+        if (est !== null) {
+            unbiasedSum += est;
+            unbiasedEligibleProblems++;
+        }
     }
 
     return {
@@ -98,8 +119,10 @@ function summarizeBucket(attempts, k, tokenBudget) {
         truncatedAttempts,
         solvedProblems,
         passAt1: acceptedAttempts / totalAttempts,
-        passAtK: totalProblems > 0 ? solvedProblems / totalProblems : 0,
-        unbiasedPassAtK: totalProblems > 0 ? unbiasedSum / totalProblems : 0,
+        passAtK: totalProblems > 0 ? solvedWithinK / totalProblems : 0,
+        solvedRate: totalProblems > 0 ? solvedProblems / totalProblems : 0,
+        unbiasedPassAtK: unbiasedEligibleProblems > 0 ? unbiasedSum / unbiasedEligibleProblems : null,
+        unbiasedEligibleProblems,
         submissionRate: submittedAttempts / totalAttempts,
         truncationRate: truncatedAttempts / totalAttempts,
         conditionalPassRate: submittedAttempts > 0 ? acceptedAttempts / submittedAttempts : null,
@@ -140,9 +163,22 @@ export function evaluateProverAttempts(attempts = [], { k = 4, tokenBudget = 32_
     };
 }
 
+function indexUniqueAttempts(attempts, label) {
+    const map = new Map();
+    for (const att of attempts || []) {
+        const key = `${att.problemId}::${att.drawIndex}`;
+        if (map.has(key)) {
+            throw new Error(`Duplicate attempt key "${key}" in ${label}`);
+        }
+        map.set(key, att);
+    }
+    return map;
+}
+
 /**
- * Compare base vs. fine-tuned checkpoints paired strictly by `(problemId, drawIndex)`
- * following Riemann-8K Sections 4.2 and 5.4.
+ * Compare base vs. fine-tuned checkpoints paired strictly by unique `(problemId, drawIndex)`
+ * following Riemann-8K Sections 4.2 and 5.4. All attribution and token deltas are computed
+ * over the exact same matched pair universe.
  *
  * @param {Array<object>} baseAttempts
  * @param {Array<object>} tunedAttempts
@@ -153,12 +189,11 @@ export function compareCheckpointsPaired(baseAttempts = [], tunedAttempts = [], 
     k = 4,
     tokenBudget = 32_768,
 } = {}) {
+    const baseByKey = indexUniqueAttempts(baseAttempts, 'baseAttempts');
+    const tunedByKey = indexUniqueAttempts(tunedAttempts, 'tunedAttempts');
+
     const base = evaluateProverAttempts(baseAttempts, { k, tokenBudget });
     const tuned = evaluateProverAttempts(tunedAttempts, { k, tokenBudget });
-
-    const pairKey = (a) => `${a.problemId}::${a.drawIndex}`;
-    const baseByKey = new Map();
-    for (const att of baseAttempts || []) baseByKey.set(pairKey(att), att);
 
     let pairedCount = 0;
     let baseAcceptedInPairs = 0;
@@ -171,20 +206,14 @@ export function compareCheckpointsPaired(baseAttempts = [], tunedAttempts = [], 
     let onlyTunedSubmittedPairs = 0;
     let onlyBaseSubmittedPairs = 0;
     let neitherSubmittedPairs = 0;
+    let basePairedTokens = 0;
+    let tunedPairedTokens = 0;
 
-    const baseSolvedByProblem = new Map();
-    for (const att of baseAttempts || []) {
-        const prev = baseSolvedByProblem.get(att.problemId) || 0;
-        baseSolvedByProblem.set(att.problemId, prev + (att.accepted ? 1 : 0));
-    }
-    const tunedSolvedByProblem = new Map();
-    for (const att of tunedAttempts || []) {
-        const prev = tunedSolvedByProblem.get(att.problemId) || 0;
-        tunedSolvedByProblem.set(att.problemId, prev + (att.accepted ? 1 : 0));
-    }
+    const baseSolvedInPairs = new Map();
+    const tunedSolvedInPairs = new Map();
 
-    for (const tAtt of tunedAttempts || []) {
-        const bAtt = baseByKey.get(pairKey(tAtt));
+    for (const [key, tAtt] of tunedByKey.entries()) {
+        const bAtt = baseByKey.get(key);
         if (!bAtt) continue;
         pairedCount++;
 
@@ -192,9 +221,17 @@ export function compareCheckpointsPaired(baseAttempts = [], tunedAttempts = [], 
         const tSub = Boolean(tAtt.submitted);
         const bAcc = Boolean(bAtt.accepted);
         const tAcc = Boolean(tAtt.accepted);
+        const bTok = Number.isFinite(Number(bAtt.outputTokens)) ? Math.max(0, Number(bAtt.outputTokens)) : 0;
+        const tTok = Number.isFinite(Number(tAtt.outputTokens)) ? Math.max(0, Number(tAtt.outputTokens)) : 0;
+
+        basePairedTokens += bTok;
+        tunedPairedTokens += tTok;
 
         if (bAcc) baseAcceptedInPairs++;
         if (tAcc) tunedAcceptedInPairs++;
+
+        baseSolvedInPairs.set(tAtt.problemId, (baseSolvedInPairs.get(tAtt.problemId) || 0) + (bAcc ? 1 : 0));
+        tunedSolvedInPairs.set(tAtt.problemId, (tunedSolvedInPairs.get(tAtt.problemId) || 0) + (tAcc ? 1 : 0));
 
         if (bSub && tSub) {
             bothSubmittedPairs++;
@@ -214,11 +251,11 @@ export function compareCheckpointsPaired(baseAttempts = [], tunedAttempts = [], 
 
     const netAcceptedDelta = tunedAcceptedInPairs - baseAcceptedInPairs;
 
-    // Section 4.2: newly solved problems (0/N in base, >=1 in tuned)
+    // Section 4.2: newly solved problems strictly over matched paired observations.
     let fromNewlySolvedProblems = 0;
     let newlySolvedAttemptGain = 0;
-    for (const [problemId, tunedAccepted] of tunedSolvedByProblem.entries()) {
-        const baseAccepted = baseSolvedByProblem.get(problemId) || 0;
+    for (const [problemId, tunedAccepted] of tunedSolvedInPairs.entries()) {
+        const baseAccepted = baseSolvedInPairs.get(problemId) || 0;
         if (baseAccepted === 0 && tunedAccepted > 0) {
             fromNewlySolvedProblems++;
             newlySolvedAttemptGain += tunedAccepted;
@@ -229,12 +266,16 @@ export function compareCheckpointsPaired(baseAttempts = [], tunedAttempts = [], 
         ? newlySolvedAttemptGain / netAcceptedDelta
         : 0;
 
-    const tokenDeltaPct = base.avgTokensPerAttempt > 0
-        ? ((tuned.avgTokensPerAttempt - base.avgTokensPerAttempt) / base.avgTokensPerAttempt) * 100
+    const baseAvgTokPaired = pairedCount > 0 ? basePairedTokens / pairedCount : 0;
+    const tunedAvgTokPaired = pairedCount > 0 ? tunedPairedTokens / pairedCount : 0;
+    const tokenDeltaPct = baseAvgTokPaired > 0
+        ? ((tunedAvgTokPaired - baseAvgTokPaired) / baseAvgTokPaired) * 100
         : null;
 
-    const tokensPerPassDeltaPct = (base.avgTokensPerPass !== null && base.avgTokensPerPass > 0 && tuned.avgTokensPerPass !== null)
-        ? ((tuned.avgTokensPerPass - base.avgTokensPerPass) / base.avgTokensPerPass) * 100
+    const baseTokPerPass = baseAcceptedInPairs > 0 ? basePairedTokens / baseAcceptedInPairs : null;
+    const tunedTokPerPass = tunedAcceptedInPairs > 0 ? tunedPairedTokens / tunedAcceptedInPairs : null;
+    const tokensPerPassDeltaPct = (baseTokPerPass !== null && baseTokPerPass > 0 && tunedTokPerPass !== null)
+        ? ((tunedTokPerPass - baseTokPerPass) / baseTokPerPass) * 100
         : null;
 
     let diagnosis = 'NO_CHANGE';

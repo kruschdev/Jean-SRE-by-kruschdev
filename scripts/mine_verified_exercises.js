@@ -25,6 +25,14 @@ const __dirname = path.dirname(__filename);
 const PROJECT_ROOT = path.resolve(__dirname, '..');
 const HOMELAB_ROOT = path.resolve(PROJECT_ROOT, '..', '..');
 
+function requireFlagValue(argv, i, flag) {
+    const val = argv[i + 1];
+    if (val === undefined || val === '' || val.startsWith('--')) {
+        throw new Error(`Flag ${flag} requires a non-empty value.`);
+    }
+    return val;
+}
+
 function parseCliArgs(argv) {
     const opts = {
         domain: 'all',
@@ -40,19 +48,30 @@ function parseCliArgs(argv) {
 
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
-        if (arg === '--domain' && argv[i + 1]) opts.domain = argv[++i];
-        else if (arg === '--lean-dir' && argv[i + 1]) opts.leanDir = path.resolve(argv[++i]);
-        else if (arg === '--lean-project' && argv[i + 1]) opts.leanProject = path.resolve(argv[++i]);
-        else if (arg === '--jsts-dir' && argv[i + 1]) opts.jstsDir = path.resolve(argv[++i]);
-        else if (arg === '--limit' && argv[i + 1]) opts.limit = Math.max(1, Number.parseInt(argv[++i], 10) || 10);
-        else if (arg === '--verify-reference') opts.verifyReference = true;
-        else if (arg === '--out' && argv[i + 1]) opts.out = path.resolve(argv[++i]);
+        if (arg === '--domain') opts.domain = requireFlagValue(argv, i++, arg);
+        else if (arg === '--lean-dir') opts.leanDir = path.resolve(requireFlagValue(argv, i++, arg));
+        else if (arg === '--lean-project') opts.leanProject = path.resolve(requireFlagValue(argv, i++, arg));
+        else if (arg === '--jsts-dir') opts.jstsDir = path.resolve(requireFlagValue(argv, i++, arg));
+        else if (arg === '--limit') {
+            const raw = requireFlagValue(argv, i++, arg);
+            if (!/^[1-9]\d*$/.test(raw)) {
+                throw new Error(`Flag --limit requires a positive integer, got "${raw}".`);
+            }
+            opts.limit = Number.parseInt(raw, 10);
+        } else if (arg === '--verify-reference') opts.verifyReference = true;
+        else if (arg === '--out') opts.out = path.resolve(requireFlagValue(argv, i++, arg));
         else if (arg === '--split-summary') opts.splitSummary = true;
         else if (arg === '--json') opts.json = true;
+        else {
+            throw new Error(`Unknown CLI argument: "${arg}".`);
+        }
     }
 
     if (!['lean', 'jsts', 'all'].includes(opts.domain)) {
         throw new Error(`Invalid --domain "${opts.domain}". Expected lean | jsts | all.`);
+    }
+    if (opts.out && !opts.verifyReference) {
+        throw new Error('Refusing to write --out without --verify-reference (cannot publish unverified demonstrations).');
     }
     return opts;
 }
@@ -169,9 +188,10 @@ function main() {
     }
 
     if (opts.splitSummary || opts.out) {
-        const splits = splitByParentGroup(allVerifiedRows, { valRatio: 0.1, testRatio: 0.1 });
-        const check = assertZeroParentLeakage(splits);
+        const splits = splitByParentGroup(allVerifiedRows, { valRatio: 0.1, testRatio: 0.1, groupBy: 'file' });
+        const check = assertZeroParentLeakage(splits, { groupBy: 'file' });
         report.splits = {
+            groupBy: 'file',
             counts: check.counts,
             uniqueParents: check.uniqueParents,
             parentLeakage: 0,
@@ -179,7 +199,11 @@ function main() {
     }
 
     if (opts.out) {
-        const hasLocal = allVerifiedRows.some((r) => r.privacy_scope === 'local');
+        if (allVerifiedRows.length === 0) {
+            throw new Error('No verified demonstrations produced; refusing to overwrite --out with an empty dataset.');
+        }
+        const includesLean = opts.domain === 'lean' || opts.domain === 'all';
+        const hasLocal = includesLean || allVerifiedRows.some((r) => r.privacy_scope === 'local' || r.domain === 'lean');
         const privacyScope = hasLocal ? 'local' : 'portable';
         const written = writeVerifiedDatasetJsonl(opts.out, allVerifiedRows, { privacyScope });
         report.output = written;
@@ -194,7 +218,7 @@ function main() {
         }
         console.log(`  [dedup] unique=${report.dedup.unique}/${report.dedup.input} dropped=${report.dedup.droppedDuplicates}`);
         if (report.splits) {
-            console.log(`  [splits] counts=${JSON.stringify(report.splits.counts)} uniqueParents=${JSON.stringify(report.splits.uniqueParents)} leakage=${report.splits.parentLeakage}`);
+            console.log(`  [splits] groupBy=${report.splits.groupBy} counts=${JSON.stringify(report.splits.counts)} uniqueParents=${JSON.stringify(report.splits.uniqueParents)} leakage=${report.splits.parentLeakage}`);
         }
         if (report.output) {
             console.log(`  [out] wrote ${report.output.written} rows to ${report.output.outPath}`);
