@@ -464,6 +464,23 @@ function main() {
     const publicAgenticDpoPath = path.join(PUBLIC_DIR, 'agentic_tool_calling_dpo.jsonl');
     const publicAreteDpoPath = path.join(PUBLIC_DIR, 'arete_values_dpo.jsonl');
 
+    // Preflight all directly-copied public splits before copying anything into PUBLIC_DIR.
+    for (const srcPath of [
+        ARGON_PATH,
+        ELITIST_PATH,
+        LEGO_CALIBRATION_SFT_PATH,
+        AGENTIC_TOOL_CALLING_SFT_PATH,
+        ANTIGRAVITY_TRACES_SFT_PATH,
+        ARETE_VALUES_SFT_PATH,
+        REFEREE_DPO_PATH,
+        AGENTIC_TOOL_CALLING_DPO_PATH,
+        ARETE_VALUES_DPO_PATH,
+    ]) {
+        if (fs.existsSync(srcPath) && fileContainsLocalPrivacyScope(srcPath)) {
+            throw new Error(`Private/local dataset guard: refusing to copy source containing privacy_scope "local" into public release: ${path.basename(srcPath)}`);
+        }
+    }
+
     fs.copyFileSync(ARGON_PATH, publicArgonPath);
     fs.copyFileSync(ELITIST_PATH, publicElitistPath);
     fs.copyFileSync(LEGO_CALIBRATION_SFT_PATH, publicLegoCalPath);

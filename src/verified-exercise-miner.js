@@ -29,7 +29,7 @@ export const ALLOWED_LEAN_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot
 export const BANNED_LEAN_AXIOMS = new Set(['sorryAx', 'Lean.ofReduceBool', 'Lean.trustCompiler']);
 
 const BANNED_LEAN_TOKENS_RE = /\b(?:sorry|admit|axiom|native_decide|implemented_by|extern|run_cmd|initialize|builtin_initialize)\b|\+\s*native\b/;
-const FORBIDDEN_LEAN_CMD_LINE_RE = /^[ \t]*(?:#|@\[|(?:import|export|axiom|theorem|lemma|def|abbrev|noncomputable|private|protected|instance|example|inductive|structure|class|coinductive|opaque|unsafe|partial|mutual|open|section|end|namespace|variable|attribute|set_option|syntax|macro|macro_rules|elab|elab_rules|binder_predicate|local|scoped|run_cmd|initialize|builtin_initialize)\b)/m;
+const FORBIDDEN_LEAN_CMD_LINE_RE = /^[ \t]*(?:#(?!\[)|@\[|(?:import|export|axiom|theorem|lemma|def|abbrev|noncomputable|private|protected|instance|example|inductive|structure|class|coinductive|opaque|unsafe|partial|mutual|open|section|end|namespace|variable|attribute|set_option|syntax|macro|macro_rules|elab|elab_rules|binder_predicate|local|scoped|run_cmd|initialize|builtin_initialize)\b)/m;
 const LEAN_TOP_LEVEL_DECL_RE = /^(?:(?:private|protected)\s+)?(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_'.]*)(?=\s|$|:|\(|\[|\{)/;
 const LEAN_NAMESPACE_RE = /^namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)\s*$/;
 const LEAN_SECTION_RE = /^section(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$/;
@@ -71,7 +71,7 @@ const SECRET_SCRUB_RE = new RegExp(
 const SKIP_DIRS = new Set(['.git', '.lake', 'node_modules', 'dist', 'data']);
 
 function isLeanIdentChar(ch) {
-    return Boolean(ch && /[A-Za-z0-9_']/.test(ch));
+    return Boolean(ch && /[\p{L}\p{N}_'₀-₉⁰-⁹ₐ-ₜᵢ-ᵪ]/u.test(ch));
 }
 
 function tryConsumeLeanCharLiteral(src, i) {
@@ -1319,7 +1319,7 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
             angleDepth === 0 &&
             braceDepth === 0 &&
             (i === 0 || stripped[i - 1] === '\n') &&
-            /^(?:export|function|class|const|let|var|type|interface)\b/.test(stripped.slice(i, i + 16))
+            /^[ \t]*(?:export|declare|function|class|const|let|var|type|interface|enum|namespace)\b/.test(stripped.slice(i, i + 40))
         ) {
             return -1;
         }
@@ -1895,24 +1895,33 @@ export function verifyJsTsCandidate(exercise, candidate, {
         }
 
         // Verify the submitted span itself retains executable code in the full reconstructed
-        // (and, for TS, type-erased offset-preserving) file context.
+        // (and, for TS, type-erased offset-preserving) file context. Account for Node 22 BOM removal.
         const strippedFull = stripJsCommentsAndStrings(typeErasedOrRawFile);
+        const bomOffset = reconstructedFile.startsWith('\uFEFF') && !typeErasedOrRawFile.startsWith('\uFEFF') ? 1 : 0;
+        if (typeErasedOrRawFile.length + bomOffset !== reconstructedFile.length) {
+            return {
+                ok: false,
+                reason: 'offset_mismatch',
+                diagnostic: 'Unexpected length mismatch after TypeScript type stripping.',
+                reconstructedFile,
+                durationMs: Date.now() - start,
+                verifier,
+            };
+        }
         const bodyStart = exercise.prefixBeforeBody.length;
-        const spanStart = exercise.format === 'resume'
+        const spanStart = Math.max(0, (exercise.format === 'resume'
             ? bodyStart + String(exercise.bodyPrefix ?? '').length
-            : bodyStart;
-        const spanEnd = bodyStart + candidateBody.length;
-        if (typeErasedOrRawFile.length === reconstructedFile.length) {
-            if (!hasExecutableToken(strippedFull.slice(spanStart, spanEnd))) {
-                return {
-                    ok: false,
-                    reason: 'empty_body',
-                    diagnostic: 'Submitted code span contains no executable statements.',
-                    reconstructedFile,
-                    durationMs: Date.now() - start,
-                    verifier,
-                };
-            }
+            : bodyStart) - bomOffset);
+        const spanEnd = Math.max(spanStart, bodyStart + candidateBody.length - bomOffset);
+        if (!hasExecutableToken(strippedFull.slice(spanStart, spanEnd))) {
+            return {
+                ok: false,
+                reason: 'empty_body',
+                diagnostic: 'Submitted code span contains no executable statements.',
+                reconstructedFile,
+                durationMs: Date.now() - start,
+                verifier,
+            };
         }
 
         try {
@@ -2040,11 +2049,13 @@ function extractSplitGroupKey(row, groupBy) {
     if (row?.splitGroup || row?.split_group) return String(row.splitGroup || row.split_group).replace(/\\/g, '/');
     const colonIdx = pid.indexOf(':');
     const sepIdx = pid.indexOf('::');
-    const derivedDomain = row?.domain || (colonIdx > 0 && (sepIdx < 0 || colonIdx < sepIdx) ? pid.slice(0, colonIdx) : 'any');
+    const hasDomainColon = colonIdx > 0 && (sepIdx < 0 || colonIdx < sepIdx);
+    const derivedDomain = row?.domain || (hasDomainColon ? pid.slice(0, colonIdx) : 'any');
     if (row?.relPath || row?.rel_path) {
         return `${derivedDomain}:${String(row.relPath || row.rel_path).replace(/\\/g, '/')}`;
     }
-    return (sepIdx > 0 ? pid.slice(0, sepIdx) : pid).replace(/\\/g, '/');
+    const filePart = (sepIdx > 0 ? pid.slice(0, sepIdx) : pid).replace(/\\/g, '/');
+    return hasDomainColon ? filePart : `${derivedDomain}:${filePart}`;
 }
 
 /**

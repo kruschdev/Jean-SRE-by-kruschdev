@@ -95,15 +95,17 @@ test('Lean extractor handles primes, qualified names, dotted namespaces, let-bin
         '  x = n + 1 := by',
         '  rfl',
         'theorem nestedAssign : let x := have k := 1; k; x = 1 := by rfl',
+        'theorem haveUnicode (have₁ : Nat) : have₁ = have₁ := by rfl',
         'theorem hdrComment : True := by /- comment',
         '  continues',
         '  -/',
         '  trivial',
     ].join('\n');
     const letRes = extractLeanExercisesFromSource(letSrc, { relPath: 'Let.lean' });
-    assert.deepEqual(letRes.parents.map((p) => p.targetName), ['letThm', 'nestedAssign', 'hdrComment']);
+    assert.deepEqual(letRes.parents.map((p) => p.targetName), ['letThm', 'nestedAssign', 'haveUnicode', 'hdrComment']);
     assert.match(letRes.exercises.find((e) => e.targetName === 'letThm' && e.format === 'whole').referenceSolution, /^by\n  rfl$/);
     assert.equal(letRes.exercises.find((e) => e.targetName === 'nestedAssign' && e.format === 'whole').referenceSolution, 'by rfl');
+    assert.equal(letRes.exercises.find((e) => e.targetName === 'haveUnicode' && e.format === 'whole').referenceSolution, 'by rfl');
     assert.equal(letRes.exercises.find((e) => e.targetName === 'hdrComment' && e.format === 'resume'), undefined);
 
     const structSrc = fs.readFileSync(STRUCTURAL_LEAN_PATH, 'utf8');
@@ -199,6 +201,14 @@ test('verifyLeanCandidate verifies Units.lean via isolated elan run without muta
         );
         assert.equal(warnRes.ok, true);
         assert.deepEqual(warnRes.axioms, ['propext']);
+
+        // Legitimate Lean array literal `#[1, 2]` must NOT be rejected by command guard
+        const arrRes = verifyLeanCandidate(
+            { ...wholeEx, targetName: 'A.t', localName: 't' },
+            'by\n  let a : Array Nat :=\n    #[1, 2]\n  trivial',
+            { projectRoot: PASCAL_FORMAL_ROOT, leanBin: warnBin }
+        );
+        assert.equal(arrRes.ok, true);
     } finally {
         fs.rmSync(stubDir, { recursive: true, force: true });
     }
@@ -309,6 +319,31 @@ test('JS/TS lexer, TypeScript return-type extractor, stripTypeScriptTypes check,
     const asyncResume = asyncTsRes.exercises.find((e) => e.format === 'resume');
     assert.equal(verifyJsTsCandidate(asyncWhole, asyncWhole.referenceSolution, { relPath: 'async.ts' }).ok, true);
     assert.equal(verifyJsTsCandidate(asyncResume, '{"completion":"type T = number;\\n"}', { relPath: 'async.ts' }).reason, 'empty_body');
+
+    // 2b3. TS with leading UTF-8 BOM still validates executable span, and ambient `declare class` stops body scan
+    const bomTsSrc = [
+        '\uFEFF// header',
+        'export function bomFn(x: number): number {',
+        '  const y = x + 1;',
+        '  const z = y + 2;',
+        '  const w = z + 3;',
+        '  return w;',
+        '}',
+    ].join('\n');
+    const bomRes = extractJsTsExercisesFromSource(bomTsSrc, { relPath: 'bom.ts' });
+    const bomWhole = bomRes.exercises.find((e) => e.format === 'whole');
+    const bomResume = bomRes.exercises.find((e) => e.format === 'resume');
+    assert.equal(verifyJsTsCandidate(bomWhole, '\n  type T = number;\n', { relPath: 'bom.ts' }).reason, 'empty_body');
+    assert.equal(verifyJsTsCandidate(bomResume, '{"completion":""}', { relPath: 'bom.ts' }).reason, 'empty_body');
+
+    const ambientSrc = [
+        'export function read(): string',
+        'declare class Config {',
+        '  host: string',
+        '  port: number',
+        '}',
+    ].join('\n');
+    assert.equal(extractJsTsExercisesFromSource(ambientSrc, { relPath: 'api.d.ts' }).parents.length, 0);
 
     // 2c. Method call named `if` followed by division (with and without space), empty blocks, and fenced resume fallback
     const memberIfSrc = [
@@ -473,6 +508,14 @@ test('splitByParentGroup defaults to file grouping to prevent sibling-prompt lea
     ];
     assert.throws(
         () => assertZeroParentLeakage({ train: [mixed[0]], val: [mixed[1]], test: [] }),
+        /File-context leakage detected/i
+    );
+    const domainless = [
+        { parentId: 'src/f1.js::a', relPath: 'src/f1.js' },
+        { parent_id: 'src\\f1.js::b' },
+    ];
+    assert.throws(
+        () => assertZeroParentLeakage({ train: [domainless[0]], val: [domainless[1]], test: [] }),
         /File-context leakage detected/i
     );
 });
