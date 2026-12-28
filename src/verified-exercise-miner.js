@@ -1326,7 +1326,8 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
     let braceDepth = 0;
     let bracketDepth = 0;
     const paramNames = new Set();
-    const paramInTypeStack = [];
+    let paramState = 'name'; // 'name' | 'type' | 'default'
+    let paramAngleDepth = 0;
     let sawCloseParen = false;
     let inReturnType = false;
     let expectTypeObjAfterKeyword = false;
@@ -1362,11 +1363,12 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
     const flushWord = () => {
         if (curWord) {
             if (
-                parenDepth > 0 &&
-                !paramInTypeStack[paramInTypeStack.length - 1] &&
-                angleDepth === 0 &&
+                !sawCloseParen &&
+                parenDepth === 1 &&
+                paramState === 'name' &&
                 braceDepth === 0 &&
-                bracketDepth === 0
+                bracketDepth === 0 &&
+                paramAngleDepth === 0
             ) {
                 paramNames.add(curWord);
             }
@@ -1432,6 +1434,7 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
         if (ch === '[') {
             flushWord();
             prevWord = '';
+            expectTypeObjAfterKeyword = false;
             bracketDepth++;
             prevPrevSig = prevSig;
             prevSig = ch;
@@ -1451,7 +1454,6 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
             flushWord();
             prevWord = '';
             expectTypeObjAfterKeyword = false;
-            paramInTypeStack.push(false);
             parenDepth++;
             prevPrevSig = prevSig;
             prevSig = ch;
@@ -1461,7 +1463,6 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
         if (ch === ')') {
             flushWord();
             prevWord = '';
-            paramInTypeStack.pop();
             parenDepth = Math.max(0, parenDepth - 1);
             if (parenDepth === 0 && angleDepth === 0 && braceDepth === 0) sawCloseParen = true;
             prevPrevSig = prevSig;
@@ -1469,30 +1470,57 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
             prevSigIdx = i;
             continue;
         }
-        if (
-            parenDepth > 0 &&
-            angleDepth === 0 &&
-            braceDepth === 0 &&
-            bracketDepth === 0 &&
-            paramInTypeStack.length > 0
-        ) {
-            if (ch === ',') {
-                flushWord();
-                paramInTypeStack[paramInTypeStack.length - 1] = false;
-                prevWord = '';
-                prevPrevSig = prevSig;
-                prevSig = ch;
-                prevSigIdx = i;
-                continue;
+        if (!sawCloseParen && parenDepth === 1 && braceDepth === 0 && bracketDepth === 0) {
+            if (paramState === 'type') {
+                if (ch === '<') {
+                    flushWord();
+                    paramAngleDepth++;
+                    prevWord = '';
+                    prevPrevSig = prevSig;
+                    prevSig = ch;
+                    prevSigIdx = i;
+                    continue;
+                }
+                if (ch === '>' && prev !== '=' && paramAngleDepth > 0) {
+                    flushWord();
+                    paramAngleDepth--;
+                    prevWord = '';
+                    prevPrevSig = prevSig;
+                    prevSig = ch;
+                    prevSigIdx = i;
+                    continue;
+                }
             }
-            if (ch === ':' || ch === '=') {
-                flushWord();
-                paramInTypeStack[paramInTypeStack.length - 1] = true;
-                prevWord = '';
-                prevPrevSig = prevSig;
-                prevSig = ch;
-                prevSigIdx = i;
-                continue;
+            if (paramAngleDepth === 0) {
+                if (ch === ':') {
+                    flushWord();
+                    paramState = 'type';
+                    prevWord = '';
+                    prevPrevSig = prevSig;
+                    prevSig = ch;
+                    prevSigIdx = i;
+                    continue;
+                }
+                if (ch === '=' && stripped[i + 1] !== '>' && prev !== '=') {
+                    flushWord();
+                    paramState = 'default';
+                    paramAngleDepth = 0;
+                    prevWord = '';
+                    prevPrevSig = prevSig;
+                    prevSig = ch;
+                    prevSigIdx = i;
+                    continue;
+                }
+                if (ch === ',') {
+                    flushWord();
+                    paramState = 'name';
+                    paramAngleDepth = 0;
+                    prevWord = '';
+                    prevPrevSig = prevSig;
+                    prevSig = ch;
+                    prevSigIdx = i;
+                    continue;
+                }
             }
         }
         if (sawCloseParen && parenDepth === 0 && braceDepth === 0) {

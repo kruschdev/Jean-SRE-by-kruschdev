@@ -473,6 +473,102 @@ test('JS/TS lexer, TypeScript return-type extractor, stripTypeScriptTypes check,
     const roParamWhole = extractJsTsExercisesFromSource(roParamPredSrc, { relPath: 'roparam.ts' }).exercises.find((e) => e.format === 'whole');
     assert.match(roParamWhole.referenceSolution, /const obj = readonly;/);
 
+    // R10 regression tests: tuple predicates after `is` and strict outer paramState / paramAngleDepth tracking
+    const isEmptySrc = [
+        'export function isEmpty(xs: unknown[]): xs is [] {',
+        '  const empty = xs.length === 0;',
+        '  return empty;',
+        '}',
+        'if (process.env.DEBUG) {',
+        '  console.log("trailing");',
+        '}',
+    ].join('\n');
+    const isEmptyWhole = extractJsTsExercisesFromSource(isEmptySrc, { relPath: 'isempty.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(isEmptyWhole.referenceSolution, /const empty = xs\.length === 0;/);
+    assert.doesNotMatch(isEmptyWhole.referenceSolution, /trailing/);
+
+    const isReadySrc = [
+        'export function isReady(xs: unknown[]): xs is ["ready"] {',
+        '  const ready = xs.length === 1 && xs[0] === "ready";',
+        '  return ready;',
+        '}',
+        'if (process.env.DEBUG) {',
+        '  console.log("trailing");',
+        '}',
+    ].join('\n');
+    const isReadyWhole = extractJsTsExercisesFromSource(isReadySrc, { relPath: 'isready.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(isReadyWhole.referenceSolution, /const ready = xs\.length === 1/);
+    assert.doesNotMatch(isReadyWhole.referenceSolution, /trailing/);
+
+    const getIsSrc = [
+        'const is = { ok: true };',
+        'export function getIs(checks: (typeof is)[]): typeof is {',
+        '  const picked = checks[0] ?? is;',
+        '  return picked;',
+        '}',
+        'if (process.env.DEBUG) {',
+        '  console.log("trailing");',
+        '}',
+    ].join('\n');
+    const getIsWhole = extractJsTsExercisesFromSource(getIsSrc, { relPath: 'getis.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(getIsWhole.referenceSolution, /const picked = checks\[0\]/);
+    assert.doesNotMatch(getIsWhole.referenceSolution, /trailing/);
+
+    const getDefaultSrc = [
+        'const is = { ok: true };',
+        'export function getDefault(checks: Record<string, typeof is>): typeof is {',
+        '  const fallback = checks.default ?? is;',
+        '  return fallback;',
+        '}',
+        'if (process.env.DEBUG) {',
+        '  console.log("trailing");',
+        '}',
+    ].join('\n');
+    const getDefaultWhole = extractJsTsExercisesFromSource(getDefaultSrc, { relPath: 'getdefault.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(getDefaultWhole.referenceSolution, /const fallback = checks\.default/);
+    assert.doesNotMatch(getDefaultWhole.referenceSolution, /trailing/);
+
+    const checkCbSrc = [
+        'export function check(is: unknown, cb: (asserts: string) => void): asserts is {',
+        '  cb(String(is));',
+        '  if (!is) throw new Error("nope");',
+        '}',
+    ].join('\n');
+    const checkCbWhole = extractJsTsExercisesFromSource(checkCbSrc, { relPath: 'checkcb.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(checkCbWhole.referenceSolution, /cb\(String\(is\)\);/);
+
+    const checkMapSrc = [
+        'type asserts = boolean;',
+        'export function checkMap(is: unknown, m: Map<string, asserts>): asserts is {',
+        '  const ok = Boolean(is) && m.size >= 0;',
+        '  if (!ok) throw new Error("nope");',
+        '}',
+    ].join('\n');
+    const checkMapWhole = extractJsTsExercisesFromSource(checkMapSrc, { relPath: 'checkmap.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(checkMapWhole.referenceSolution, /const ok = Boolean\(is\)/);
+
+    const checkCbMapSrc = [
+        'type asserts = boolean;',
+        'export function checkCbMap(is: unknown, cb: (a: string) => Map<string, asserts>): asserts is {',
+        '  const ok = Boolean(is) && cb("k").size >= 0;',
+        '  if (!ok) throw new Error("nope");',
+        '}',
+    ].join('\n');
+    const checkCbMapWhole = extractJsTsExercisesFromSource(checkCbMapSrc, { relPath: 'checkcbmap.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(checkCbMapWhole.referenceSolution, /const ok = Boolean\(is\)/);
+
+    const withDefaultSrc = [
+        'export function withDefault(a = 1 < 2, unique?: unknown): unique is {',
+        '  id: number;',
+        '  label: string;',
+        '} {',
+        '  const result = a && Boolean(unique);',
+        '  return result;',
+        '}',
+    ].join('\n');
+    const withDefaultWhole = extractJsTsExercisesFromSource(withDefaultSrc, { relPath: 'withdefault.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(withDefaultWhole.referenceSolution, /const result = a && Boolean\(unique\);/);
+
     // 2c. Method call named `if` followed by division (with and without space), empty blocks, and fenced resume fallback
     const memberIfSrc = [
         'export function score(x, obj) {',
