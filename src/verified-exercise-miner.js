@@ -1316,6 +1316,10 @@ function hasNonCommentLiteralBetween(rawSrc, startIdx, endIdx) {
     return false;
 }
 
+const TS_TYPE_PREFIX_OPERATORS = new Set([
+    'typeof', 'keyof', 'readonly', 'infer', 'extends', 'new', 'unique', 'asserts',
+]);
+
 function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
     let parenDepth = 0;
     let angleDepth = 0;
@@ -1326,7 +1330,10 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
     let prevSig = '';
     let prevSigIdx = -1;
     let prevPrevSig = '';
+    let prevWord = '';
+    let curWord = '';
 
+    const isIdentChar = (c) => Boolean(c && /[A-Za-z0-9_$]/.test(c));
     const isHorizWs = (c) => c !== '\n' && c !== '\r' && /\s/.test(c);
     const readWordAt = (pos) => {
         let q = pos;
@@ -1338,6 +1345,23 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
         while (q < stripped.length && /\s/.test(stripped[q])) q++;
         return q;
     };
+    const findCloseAngle = (openIdx) => {
+        let depth = 0;
+        for (let k = openIdx; k < stripped.length; k++) {
+            if (stripped[k] === '<') depth++;
+            else if (stripped[k] === '>' && stripped[k - 1] !== '=') {
+                depth--;
+                if (depth === 0) return k;
+            }
+        }
+        return -1;
+    };
+    const flushWord = () => {
+        if (curWord) {
+            prevWord = curWord;
+            curWord = '';
+        }
+    };
 
     for (let i = paramsStartOffset; i < stripped.length; i++) {
         const ch = stripped[i];
@@ -1345,7 +1369,8 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
 
         // Stop if a new top-level declaration starts before finding the body `{`.
         // Skip arbitrary horizontal whitespace (including U+00A0), and distinguish
-        // `type is <T>` return-type predicates from `type Foo = ...` / `type is = ...` aliases.
+        // valid `type is <T>` predicates (after `:`, `=>`, or `asserts`, including
+        // generic callable predicates `type is <T>(...) => T`) from `type` aliases.
         if (
             sawCloseParen &&
             parenDepth === 0 &&
@@ -1353,6 +1378,7 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
             braceDepth === 0 &&
             (i === 0 || stripped[i - 1] === '\n')
         ) {
+            flushWord();
             let p = i;
             while (p < stripped.length && isHorizWs(stripped[p])) p++;
             const { word, end } = readWordAt(p);
@@ -1364,11 +1390,27 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
                 return -1;
             }
             if (word === 'type') {
+                const validPredicateStart = inReturnType && (
+                    prevSig === ':' ||
+                    (prevPrevSig === '=' && prevSig === '>') ||
+                    prevWord === 'asserts'
+                );
                 const afterType = skipAnyWs(end);
                 const next = readWordAt(afterType);
                 const afterNext = skipAnyWs(next.end);
                 const nextCh = stripped[afterNext] || '';
-                const isPredicate = inReturnType && prevSig === ':' && next.word === 'is' && nextCh !== '=' && nextCh !== '<';
+                let isPredicate = false;
+                if (validPredicateStart && next.word === 'is' && nextCh !== '=') {
+                    if (nextCh === '<') {
+                        const closeAngle = findCloseAngle(afterNext);
+                        if (closeAngle >= 0) {
+                            const afterGeneric = skipAnyWs(closeAngle + 1);
+                            isPredicate = (stripped[afterGeneric] || '') !== '=';
+                        }
+                    } else {
+                        isPredicate = true;
+                    }
+                }
                 if (!isPredicate) {
                     return -1;
                 }
@@ -1376,6 +1418,9 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
         }
 
         if (ch === '(') {
+            flushWord();
+            prevWord = '';
+            expectTypeObjAfterKeyword = false;
             parenDepth++;
             prevPrevSig = prevSig;
             prevSig = ch;
@@ -1383,6 +1428,8 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
             continue;
         }
         if (ch === ')') {
+            flushWord();
+            prevWord = '';
             parenDepth = Math.max(0, parenDepth - 1);
             if (parenDepth === 0 && angleDepth === 0 && braceDepth === 0) sawCloseParen = true;
             prevPrevSig = prevSig;
@@ -1392,6 +1439,8 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
         }
         if (sawCloseParen && parenDepth === 0 && braceDepth === 0) {
             if (ch === ':' && angleDepth === 0) {
+                flushWord();
+                prevWord = '';
                 inReturnType = true;
                 expectTypeObjAfterKeyword = false;
                 prevPrevSig = prevSig;
@@ -1400,6 +1449,9 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
                 continue;
             }
             if (ch === '<') {
+                flushWord();
+                prevWord = '';
+                expectTypeObjAfterKeyword = false;
                 angleDepth++;
                 prevPrevSig = prevSig;
                 prevSig = ch;
@@ -1407,26 +1459,36 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
                 continue;
             }
             if (ch === '>' && prev !== '=' && angleDepth > 0) {
+                flushWord();
+                prevWord = '';
                 angleDepth--;
                 prevPrevSig = prevSig;
                 prevSig = ch;
                 prevSigIdx = i;
                 continue;
             }
-            if (inReturnType && angleDepth === 0 && ch === 'i' && stripped[i + 1] === 's' && /[A-Za-z0-9_$]/.test(prevSig)) {
-                const beforeOk = i === 0 || !/[A-Za-z0-9_$]/.test(stripped[i - 1]);
-                const afterOk = i + 2 >= stripped.length || !/[A-Za-z0-9_$]/.test(stripped[i + 2]);
-                if (beforeOk && afterOk) {
+            if (
+                inReturnType &&
+                angleDepth === 0 &&
+                ch === 'i' &&
+                stripped[i + 1] === 's' &&
+                !isIdentChar(prev) &&
+                !isIdentChar(stripped[i + 2])
+            ) {
+                flushWord();
+                if (prevWord !== '' && !TS_TYPE_PREFIX_OPERATORS.has(prevWord)) {
                     expectTypeObjAfterKeyword = true;
-                    prevPrevSig = prevSig;
-                    prevSig = 's';
-                    prevSigIdx = i + 1;
-                    i++;
-                    continue;
                 }
+                prevWord = 'is';
+                prevPrevSig = prevSig;
+                prevSig = 's';
+                prevSigIdx = i + 1;
+                i++;
+                continue;
             }
         }
         if (ch === '{') {
+            flushWord();
             if (sawCloseParen && parenDepth === 0 && angleDepth === 0 && braceDepth === 0) {
                 if (inReturnType) {
                     const afterArrow = prevPrevSig === '=' && prevSig === '>';
@@ -1438,6 +1500,7 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
                         if (closeType < 0) return -1;
                         i = closeType;
                         expectTypeObjAfterKeyword = false;
+                        prevWord = '';
                         prevPrevSig = prevSig;
                         prevSig = '}';
                         prevSigIdx = closeType;
@@ -1446,6 +1509,7 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
                 }
                 return i;
             }
+            prevWord = '';
             braceDepth++;
             prevPrevSig = prevSig;
             prevSig = ch;
@@ -1453,6 +1517,8 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
             continue;
         }
         if (ch === '}') {
+            flushWord();
+            prevWord = '';
             braceDepth = Math.max(0, braceDepth - 1);
             prevPrevSig = prevSig;
             prevSig = ch;
@@ -1462,12 +1528,20 @@ function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
         if (ch === ';' && sawCloseParen && parenDepth === 0 && braceDepth === 0 && angleDepth === 0) {
             return -1; // declaration/overload without body
         }
-        if (!/\s/.test(ch)) {
-            if (expectTypeObjAfterKeyword) expectTypeObjAfterKeyword = false;
-            prevPrevSig = prevSig;
-            prevSig = ch;
-            prevSigIdx = i;
+        if (/\s/.test(ch)) {
+            flushWord();
+            continue;
         }
+        if (expectTypeObjAfterKeyword) expectTypeObjAfterKeyword = false;
+        if (isIdentChar(ch)) {
+            curWord += ch;
+        } else {
+            flushWord();
+            prevWord = '';
+        }
+        prevPrevSig = prevSig;
+        prevSig = ch;
+        prevSigIdx = i;
     }
     return -1;
 }
@@ -2112,14 +2186,31 @@ function hashToUnitFloat(input) {
 function extractSplitGroupKey(row, groupBy) {
     const pid = String(row?.parentId || row?.parent_id || '');
     if (groupBy === 'parent') return pid;
-    if (row?.splitGroup || row?.split_group) return String(row.splitGroup || row.split_group).replace(/\\/g, '/');
+
+    const stripKnownDomainPrefix = (value) => {
+        const norm = String(value).replace(/\\/g, '/');
+        const m = norm.match(/^([A-Za-z][A-Za-z0-9_-]+):(.*)$/);
+        if (!m) return norm;
+        const prefix = m[1];
+        const pidPrefixMatch = pid.match(/^([A-Za-z][A-Za-z0-9_-]+):/);
+        const isKnownDomain =
+            prefix === 'lean' ||
+            prefix === 'jsts' ||
+            prefix === 'any' ||
+            (row?.domain && prefix === row.domain) ||
+            (pidPrefixMatch && prefix === pidPrefixMatch[1]);
+        return isKnownDomain ? m[2] : norm;
+    };
+
+    if (row?.splitGroup || row?.split_group) {
+        return stripKnownDomainPrefix(row.splitGroup || row.split_group);
+    }
     if (row?.relPath || row?.rel_path) {
         return String(row.relPath || row.rel_path).replace(/\\/g, '/');
     }
     const sepIdx = pid.indexOf('::');
-    let filePart = (sepIdx > 0 ? pid.slice(0, sepIdx) : pid).replace(/\\/g, '/');
-    filePart = filePart.replace(/^[A-Za-z][A-Za-z0-9_-]+:/, '');
-    return filePart;
+    const filePart = (sepIdx > 0 ? pid.slice(0, sepIdx) : pid).replace(/\\/g, '/');
+    return filePart.replace(/^[A-Za-z][A-Za-z0-9_-]+:/, '');
 }
 
 /**

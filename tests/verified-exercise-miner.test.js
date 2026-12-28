@@ -394,6 +394,62 @@ test('JS/TS lexer, TypeScript return-type extractor, stripTypeScriptTypes check,
         ['getIs']
     );
 
+    const typeofIsSrc = [
+        'const is = Object.is;',
+        'export function getIs(): typeof is {',
+        '  const compare = is;',
+        '  return compare;',
+        '}',
+        'if (process.env.DEBUG) {',
+        '  console.log("debug");',
+        '  console.log(is);',
+        '}',
+    ].join('\n');
+    const typeofIsWhole = extractJsTsExercisesFromSource(typeofIsSrc, { relPath: 'typeofis.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(typeofIsWhole.referenceSolution, /const compare = is;/);
+
+    const fnPredSrc = [
+        'export function makeGuard(): (type: unknown) =>',
+        '  type is string {',
+        '  const check = (type: unknown): type is string => typeof type === "string";',
+        '  return check;',
+        '}',
+    ].join('\n');
+    assert.deepEqual(
+        extractJsTsExercisesFromSource(fnPredSrc, { relPath: 'fnpred.ts' }).parents.map((p) => p.localName),
+        ['makeGuard']
+    );
+
+    const genPredSrc = [
+        'export function isId(type: unknown):',
+        '  type is <T>(x: T) => T {',
+        '  const ok = typeof type === "function";',
+        '  return ok;',
+        '}',
+    ].join('\n');
+    assert.deepEqual(
+        extractJsTsExercisesFromSource(genPredSrc, { relPath: 'genpred.ts' }).parents.map((p) => p.localName),
+        ['isId']
+    );
+
+    const assertsPredSrc = [
+        'export function assertText(type: unknown):',
+        '  asserts',
+        '  type is string {',
+        '  const bad = typeof type !== "string";',
+        '  if (bad) throw new Error("nope");',
+        '}',
+    ].join('\n');
+    assert.deepEqual(
+        extractJsTsExercisesFromSource(assertsPredSrc, { relPath: 'asserts.ts' }).parents.map((p) => p.localName),
+        ['assertText']
+    );
+
+    assert.equal(
+        extractJsTsExercisesFromSource('export function read(): string\ntype is<T> = {\n  val: T;\n}', { relPath: 'genalias.ts' }).parents.length,
+        0
+    );
+
     // 2c. Method call named `if` followed by division (with and without space), empty blocks, and fenced resume fallback
     const memberIfSrc = [
         'export function score(x, obj) {',
@@ -583,6 +639,20 @@ test('splitByParentGroup defaults to file grouping to prevent sibling-prompt lea
         () => assertZeroParentLeakage({ train: [mixedPrefixed[0]], val: [mixedPrefixed[1]], test: [] }),
         /File-context leakage detected/i
     );
+    const mixedSplitGroup = [
+        { parentId: 'jsts:src/f0.js::a', relPath: 'src/f0.js', splitGroup: 'jsts:src/f0.js' },
+        { parentId: 'jsts:src/f0.js::b', relPath: 'src/f0.js' },
+    ];
+    assert.throws(
+        () => assertZeroParentLeakage({ train: [mixedSplitGroup[0]], val: [mixedSplitGroup[1]], test: [] }),
+        /File-context leakage detected/i
+    );
+    const customGroupOk = assertZeroParentLeakage({
+        train: [{ parentId: 'jsts:a.js::f1', splitGroup: 'cohort:alpha' }],
+        val: [{ parentId: 'jsts:b.js::f2', splitGroup: 'cohort:beta' }],
+        test: [],
+    });
+    assert.equal(customGroupOk.ok, true);
 });
 
 test('privacy guards enforce row metadata scope, symlink safety, portable mutation downgrade, atomic write, and recursive public checks', (t) => {
