@@ -405,6 +405,10 @@ function countJsonlLines(filePath) {
 }
 
 function main() {
+    // Pre-write root symlink guard before writing any public release files.
+    if (fs.existsSync(PUBLIC_DIR) && fs.lstatSync(PUBLIC_DIR).isSymbolicLink()) {
+        throw new Error(`Private/local dataset guard: public release directory cannot be a symlink: ${PUBLIC_DIR}`);
+    }
     fs.mkdirSync(PUBLIC_DIR, { recursive: true });
 
     // 0. Harvest live Lego-First + Calibrated CLEAN_PASS + Wave-6 Agentic Tool-Calling + Antigravity Traces splits
@@ -532,17 +536,31 @@ const LOCAL_PRIVACY_SCOPE_RE = /"privacy_scope"\s*:\s*"local"/;
 function fileContainsLocalPrivacyScope(filePath) {
     const fd = fs.openSync(filePath, 'r');
     const chunkSize = 1024 * 1024;
-    const overlap = 64;
     const buf = Buffer.allocUnsafe(chunkSize);
-    let tail = '';
+    let carry = '';
+    const checkLine = (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return false;
+        try {
+            const obj = JSON.parse(trimmed);
+            return Boolean(obj && obj.privacy_scope === 'local');
+        } catch {
+            // Fall back to regex on malformed JSON lines
+            return LOCAL_PRIVACY_SCOPE_RE.test(trimmed);
+        }
+    };
     try {
         while (true) {
             const bytesRead = fs.readSync(fd, buf, 0, chunkSize, null);
             if (bytesRead <= 0) break;
-            const text = tail + buf.subarray(0, bytesRead).toString('utf8');
-            if (LOCAL_PRIVACY_SCOPE_RE.test(text)) return true;
-            tail = text.length > overlap ? text.slice(-overlap) : text;
+            const text = carry + buf.subarray(0, bytesRead).toString('utf8');
+            const lines = text.split(/\r?\n/);
+            carry = lines.pop() ?? '';
+            for (const line of lines) {
+                if (checkLine(line)) return true;
+            }
         }
+        if (carry && checkLine(carry)) return true;
     } finally {
         fs.closeSync(fd);
     }
@@ -552,14 +570,17 @@ function fileContainsLocalPrivacyScope(filePath) {
 /**
  * Guard against accidentally bundling strictly local/private training splits
  * (such as `pr_review_*_local.jsonl`, `*_local.jsonl`, `pascal[-_]formal*`,
- * symlinks, or JSONL rows marked `"privacy_scope":"local"`) into `publicDir`,
- * scanning recursively across all nested subdirectories.
+ * symlinks, nested excluded directories, or JSONL rows decoded to
+ * `privacy_scope === 'local'`) into `publicDir`, scanning recursively.
  *
  * @param {string} publicDir
  * @returns {string[]}
  */
 export function assertNoPrivateLocalFilesInPublicDir(publicDir) {
     if (!fs.existsSync(publicDir)) return [];
+    if (fs.lstatSync(publicDir).isSymbolicLink()) {
+        throw new Error(`Private/local dataset(s) forbidden in public release directory: ${path.basename(publicDir)} (root symlink)`);
+    }
     const allowedEntries = [];
     const blocked = [];
 
@@ -572,15 +593,15 @@ export function assertNoPrivateLocalFilesInPublicDir(publicDir) {
                 blocked.push(`${rel} (symlink)`);
                 continue;
             }
-            if (entry.isDirectory()) {
-                walk(fullPath);
-                continue;
-            }
             if (PUBLIC_EXCLUDED_FILE_RE.test(entry.name) || PUBLIC_EXCLUDED_FILE_RE.test(rel)) {
                 blocked.push(rel);
                 continue;
             }
-            if (entry.name.endsWith('.jsonl') && fileContainsLocalPrivacyScope(fullPath)) {
+            if (entry.isDirectory()) {
+                walk(fullPath);
+                continue;
+            }
+            if (entry.name.toLowerCase().endsWith('.jsonl') && fileContainsLocalPrivacyScope(fullPath)) {
                 blocked.push(`${rel} (privacy_scope:local)`);
                 continue;
             }

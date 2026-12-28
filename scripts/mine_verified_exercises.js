@@ -178,13 +178,20 @@ function main() {
         multiSolutionExerciseCount: dedup.multiSolutionExerciseCount,
     };
 
+    let downgradedCount = 0;
     for (const rec of dedup.unique) {
-        allVerifiedRows.push(
-            formatDemonstrationToChatMl(rec.ex, rec.ver, {
-                teacherModel: 'reference',
-                project: rec.ex.domain === 'lean' ? 'pascal-formal-kernel' : 'toolkit',
-            })
-        );
+        const row = formatDemonstrationToChatMl(rec.ex, rec.ver, {
+            teacherModel: 'reference',
+            project: rec.ex.domain === 'lean' ? 'pascal-formal-kernel' : 'toolkit',
+        });
+        if (opts.out && row.verification_status !== 'VERIFIED') {
+            downgradedCount++;
+            continue;
+        }
+        allVerifiedRows.push(row);
+    }
+    if (downgradedCount > 0) {
+        report.downgradedSkipped = downgradedCount;
     }
 
     if (opts.splitSummary || opts.out) {

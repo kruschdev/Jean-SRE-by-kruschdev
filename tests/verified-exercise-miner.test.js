@@ -88,6 +88,22 @@ test('Lean extractor handles primes, qualified names, dotted namespaces, let-bin
     assert.ok(unitsRes.parents.length >= 10);
     assert.ok(unitsRes.exercises.some((e) => e.targetName === 'PascalCode.Units.ceilDivNat_ge' && e.format === 'whole'));
 
+    // Multiline layout-delimited `let` theorem type & header block comment resume split
+    const letSrc = [
+        'theorem letThm (n : Nat) :',
+        '  let x := n + 1',
+        '  x = n + 1 := by',
+        '  rfl',
+        'theorem hdrComment : True := by /- comment',
+        '  continues',
+        '  -/',
+        '  trivial',
+    ].join('\n');
+    const letRes = extractLeanExercisesFromSource(letSrc, { relPath: 'Let.lean' });
+    assert.deepEqual(letRes.parents.map((p) => p.targetName), ['letThm', 'hdrComment']);
+    assert.match(letRes.exercises.find((e) => e.targetName === 'letThm' && e.format === 'whole').referenceSolution, /^by\n  rfl$/);
+    assert.equal(letRes.exercises.find((e) => e.targetName === 'hdrComment' && e.format === 'resume'), undefined);
+
     const structSrc = fs.readFileSync(STRUCTURAL_LEAN_PATH, 'utf8');
     const structRes = extractLeanExercisesFromSource(structSrc, { relPath: 'PascalCode/IRC/StructuralSizing.lean' });
     assert.ok(structRes.parents.length >= 5);
@@ -114,11 +130,23 @@ test('verifyLeanCandidate verifies Units.lean via isolated elan run without muta
     const resumeOk = verifyLeanCandidate(resumeEx, resumeEx.referenceAnswer, { projectRoot: PASCAL_FORMAL_ROOT });
     assert.equal(resumeOk.ok, true, resumeOk.diagnostic || resumeOk.reason);
 
-    // 3. Reject sorry, decide +native, and injected commands (#print axioms / def)
+    // 3. Reject sorry, decide +native, builtin_initialize, macro_rules, @[inline] def, and injected commands
     assert.equal(verifyLeanCandidate(wholeEx, 'by\n  sorry', { projectRoot: PASCAL_FORMAL_ROOT }).reason, 'banned_token');
     assert.equal(
         verifyLeanCandidate(wholeEx, 'by\n  decide +native\n#print axioms True.intro', { projectRoot: PASCAL_FORMAL_ROOT }).ok,
         false
+    );
+    assert.equal(
+        verifyLeanCandidate(wholeEx, 'by trivial\nbuiltin_initialize do pure ()', { projectRoot: PASCAL_FORMAL_ROOT }).ok,
+        false
+    );
+    assert.equal(
+        verifyLeanCandidate(wholeEx, 'by trivial\nmacro_rules | `(tactic| trivial) => `(tactic| trivial)', { projectRoot: PASCAL_FORMAL_ROOT }).reason,
+        'extra_declaration'
+    );
+    assert.equal(
+        verifyLeanCandidate(wholeEx, 'by trivial\n@[inline] def two : Nat := 2', { projectRoot: PASCAL_FORMAL_ROOT }).reason,
+        'extra_declaration'
     );
     assert.equal(
         verifyLeanCandidate(wholeEx, 'by omega\ndef evil := 3', { projectRoot: PASCAL_FORMAL_ROOT }).reason,
@@ -128,6 +156,33 @@ test('verifyLeanCandidate verifies Units.lean via isolated elan run without muta
         verifyLeanCandidate(wholeEx, 'by omega\n#print axioms True.intro', { projectRoot: PASCAL_FORMAL_ROOT }).reason,
         'extra_declaration'
     );
+
+    // 3b. Stub Lean binary check: wrong namespace report must fail, primed target report must pass
+    const stubDir = fs.mkdtempSync(path.join(os.tmpdir(), 'riemann-lean-stub-'));
+    try {
+        const wrongNsBin = path.join(stubDir, 'wrong-ns.sh');
+        fs.writeFileSync(wrongNsBin, "#!/bin/sh\necho \"'B.t' does not depend on any axioms\"\n", { mode: 0o755 });
+        assert.equal(
+            verifyLeanCandidate(
+                { ...wholeEx, targetName: 'A.t', localName: 't' },
+                'by trivial',
+                { projectRoot: PASCAL_FORMAL_ROOT, leanBin: wrongNsBin }
+            ).ok,
+            false
+        );
+        const primedBin = path.join(stubDir, 'primed.sh');
+        fs.writeFileSync(primedBin, "#!/bin/sh\necho \"'A.t'' does not depend on any axioms\"\n", { mode: 0o755 });
+        assert.equal(
+            verifyLeanCandidate(
+                { ...wholeEx, targetName: "A.t'", localName: "t'" },
+                'by trivial',
+                { projectRoot: PASCAL_FORMAL_ROOT, leanBin: primedBin }
+            ).ok,
+            true
+        );
+    } finally {
+        fs.rmSync(stubDir, { recursive: true, force: true });
+    }
 
     // 4. Char literal '"' before banned token must not mask sorry/decide +native
     assert.equal(
@@ -192,6 +247,49 @@ test('JS/TS lexer, TypeScript return-type extractor, stripTypeScriptTypes check,
     const fnWhole = tsRes.exercises.find((e) => e.localName === 'makeFn' && e.format === 'whole');
     assert.match(fnWhole.referenceSolution, /Promise\.resolve/);
     assert.equal(verifyJsTsCandidate(fnWhole, fnWhole.referenceSolution, { relPath: 'sample.ts' }).ok, true);
+
+    // 2b. Union object return type & TS type-only empty body rejection
+    const unionSrc = [
+        'export function unionPair(x: number): { a: number } | {',
+        '  b: number;',
+        '  c: number;',
+        '} {',
+        '  const b = x;',
+        '  return { b, c: x };',
+        '}',
+    ].join('\n');
+    const unionWhole = extractJsTsExercisesFromSource(unionSrc, { relPath: 'u.ts' }).exercises.find((e) => e.format === 'whole');
+    assert.match(unionWhole.referenceSolution, /return \{ b, c: x \};/);
+    assert.equal(verifyJsTsCandidate(unionWhole, '\n  type OnlyType = number;\n', { relPath: 'u.ts' }).reason, 'empty_body');
+
+    // 2c. Method call named `if` followed by division & stale currentWord after string literal
+    const memberIfSrc = [
+        'export function score(x, obj) {',
+        '  if (x) { return obj.if(x) / 2; }',
+        '  return 0;',
+        '}',
+    ].join('\n');
+    const scoreWhole = extractJsTsExercisesFromSource(memberIfSrc, { relPath: 'score.js' }).exercises.find((e) => e.format === 'whole');
+    assert.ok(scoreWhole);
+    assert.equal(verifyJsTsCandidate(scoreWhole, scoreWhole.referenceSolution, { relPath: 'score.js' }).ok, true);
+    assert.equal(
+        verifyJsTsCandidate(
+            scoreWhole,
+            '  return"10"/2; } export function evil() { return 1; } function h() { const r = 1/2; return r;',
+            { relPath: 'score.js' }
+        ).reason,
+        'brace_escape'
+    );
+    assert.equal(verifyJsTsCandidate(scoreWhole, '\n  ;\n', { relPath: 'score.js' }).reason, 'empty_body');
+    assert.equal(verifyJsTsCandidate(scoreWhole, '```js\n  return x; // done\n```\n', { relPath: 'score.js' }).ok, true);
+    assert.equal(
+        verifyJsTsCandidate(scoreWhole, scoreWhole.referenceSolution, { relPath: 'score.ts' }).reason,
+        'relpath_mismatch'
+    );
+    assert.equal(
+        verifyJsTsCandidate(scoreWhole, scoreWhole.referenceSolution, { relPath: 'sub\\score.js' }).reason,
+        'relpath_mismatch'
+    );
 
     // 3. Sandbox fixture with unit tests + node_modules symlink write-through protection
     fs.writeFileSync(path.join(tmpDir, 'package.json'), JSON.stringify({ name: 'fixture', type: 'module' }));
@@ -297,6 +395,15 @@ test('splitByParentGroup defaults to file grouping to prevent sibling-prompt lea
         () => assertZeroParentLeakage({ train: splits.train, val: [...splits.val, siblingFake], test: splits.test }),
         /File-context leakage detected/i
     );
+    // Mixed row representations with missing domain still group to same file
+    const mixed = [
+        { parentId: 'jsts:f2.js::a', relPath: 'f2.js' },
+        { parent_id: 'jsts:f2.js::b' },
+    ];
+    assert.throws(
+        () => assertZeroParentLeakage({ train: [mixed[0]], val: [mixed[1]], test: [] }),
+        /File-context leakage detected/i
+    );
 });
 
 test('privacy guards enforce row metadata scope, symlink safety, portable mutation downgrade, atomic write, and recursive public checks', (t) => {
@@ -386,8 +493,19 @@ test('privacy guards enforce row metadata scope, symlink safety, portable mutati
     assert.throws(() => assertNoPrivateLocalFilesInPublicDir(path.join(tmpDir, 'pubcheck')), /forbidden in public release/i);
 
     fs.rmSync(path.join(nestedDir, 'pascal_formal_sft.jsonl'));
-    fs.writeFileSync(path.join(nestedDir, 'innocent.jsonl'), JSON.stringify({ privacy_scope: 'local' }) + '\n');
+    fs.writeFileSync(path.join(nestedDir, 'innocent.JSONL'), '{"privacy_scope":"lo\\u0063al"}\n');
     assert.throws(() => assertNoPrivateLocalFilesInPublicDir(path.join(tmpDir, 'pubcheck')), /privacy_scope:local/i);
+
+    fs.rmSync(path.join(nestedDir, 'innocent.JSONL'));
+    const badNestedDir = path.join(tmpDir, 'pubcheck', 'nested', 'pr_review_data');
+    fs.mkdirSync(badNestedDir, { recursive: true });
+    fs.writeFileSync(path.join(badNestedDir, 'part.jsonl'), '{}\n');
+    assert.throws(() => assertNoPrivateLocalFilesInPublicDir(path.join(tmpDir, 'pubcheck')), /pr_review_data/i);
+
+    // Root symlink rejected
+    const rootLink = path.join(tmpDir, 'publink');
+    fs.symlinkSync(path.join(tmpDir, 'pubcheck'), rootLink, 'dir');
+    assert.throws(() => assertNoPrivateLocalFilesInPublicDir(rootLink), /root symlink/i);
 });
 
 test('CLI rejects malformed flags, --out without --verify-reference, and empty outputs', () => {
@@ -430,7 +548,14 @@ test('Riemann-8K Section 5.4 eval metrics validate bounds, k-ordered pass@k, and
     assert.equal(cmpUnpaired.newlySolvedGainShare, 1);
     assert.equal(cmpUnpaired.tokenDeltaPct, 0);
 
-    // Duplicate (problemId, drawIndex) keys throw
+    // Duplicate (problemId, drawIndex) keys throw in BOTH paired and standalone evaluation
+    assert.throws(
+        () => evaluateProverAttempts([
+            { problemId: 'p1', drawIndex: 0, submitted: true, accepted: false, outputTokens: 100 },
+            { problemId: 'p1', drawIndex: 0, submitted: true, accepted: false, outputTokens: 100 },
+        ]),
+        /Duplicate attempt key/i
+    );
     assert.throws(
         () => compareCheckpointsPaired(
             [{ problemId: 'p1', drawIndex: 0, submitted: true, accepted: false, outputTokens: 100 }],

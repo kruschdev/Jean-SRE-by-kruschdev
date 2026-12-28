@@ -141,6 +141,7 @@ function summarizeBucket(attempts, k, tokenBudget) {
  */
 export function evaluateProverAttempts(attempts = [], { k = 4, tokenBudget = 32_768 } = {}) {
     const list = Array.isArray(attempts) ? attempts : [];
+    indexUniqueAttempts(list, 'attempts');
     const summary = summarizeBucket(list, k, tokenBudget);
 
     const byCategory = new Map();
