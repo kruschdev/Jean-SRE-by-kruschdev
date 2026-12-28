@@ -29,7 +29,7 @@ export const ALLOWED_LEAN_AXIOMS = new Set(['propext', 'Classical.choice', 'Quot
 export const BANNED_LEAN_AXIOMS = new Set(['sorryAx', 'Lean.ofReduceBool', 'Lean.trustCompiler']);
 
 const BANNED_LEAN_TOKENS_RE = /\b(?:sorry|admit|axiom|native_decide|implemented_by|extern|run_cmd|initialize|builtin_initialize)\b|\+\s*native\b/;
-const FORBIDDEN_LEAN_CMD_LINE_RE = /^[ \t]*(?:#|@\[|import|export|axiom|theorem|lemma|def|abbrev|noncomputable|private|protected|instance|example|inductive|structure|class|coinductive|opaque|unsafe|partial|mutual|open|section|end|namespace|variable|attribute|set_option|syntax|macro|macro_rules|elab|elab_rules|binder_predicate|local|scoped|run_cmd|initialize|builtin_initialize)\b/m;
+const FORBIDDEN_LEAN_CMD_LINE_RE = /^[ \t]*(?:#|@\[|(?:import|export|axiom|theorem|lemma|def|abbrev|noncomputable|private|protected|instance|example|inductive|structure|class|coinductive|opaque|unsafe|partial|mutual|open|section|end|namespace|variable|attribute|set_option|syntax|macro|macro_rules|elab|elab_rules|binder_predicate|local|scoped|run_cmd|initialize|builtin_initialize)\b)/m;
 const LEAN_TOP_LEVEL_DECL_RE = /^(?:(?:private|protected)\s+)?(?:theorem|lemma)\s+([A-Za-z_][A-Za-z0-9_'.]*)(?=\s|$|:|\(|\[|\{)/;
 const LEAN_NAMESPACE_RE = /^namespace\s+([A-Za-z_][A-Za-z0-9_'.]*)\s*$/;
 const LEAN_SECTION_RE = /^section(?:\s+([A-Za-z_][A-Za-z0-9_'.]*))?\s*$/;
@@ -250,6 +250,7 @@ export function stripJsCommentsAndStrings(source) {
     let inTemplate = false;
     let prevSigChar = '';
     let prevWord = '';
+    let prevWordAfterDot = false;
     let currentWord = '';
     let currentWordAfterDot = false;
     let justClosedControlParen = false;
@@ -261,12 +262,15 @@ export function stripJsCommentsAndStrings(source) {
     const flushWord = () => {
         if (currentWord) {
             prevWord = currentWord;
+            prevWordAfterDot = currentWordAfterDot;
             currentWord = '';
+            currentWordAfterDot = false;
         }
     };
 
     const resetWords = () => {
         prevWord = '';
+        prevWordAfterDot = false;
         currentWord = '';
         currentWordAfterDot = false;
     };
@@ -285,17 +289,16 @@ export function stripJsCommentsAndStrings(source) {
             prevSigChar = ch;
             return;
         }
-        const wasAfterDot = currentWord ? currentWordAfterDot : false;
         flushWord();
         if (ch === '(') {
-            parenIsControlStack.push(!wasAfterDot && CONTROL_PAREN_KEYWORDS.has(prevWord));
+            parenIsControlStack.push(!prevWordAfterDot && CONTROL_PAREN_KEYWORDS.has(prevWord));
         } else if (ch === ')') {
             const wasControl = parenIsControlStack.length > 0 ? parenIsControlStack.pop() : false;
             justClosedControlParen = wasControl;
         }
         prevSigChar = ch;
         prevWord = '';
-        currentWordAfterDot = false;
+        prevWordAfterDot = false;
     };
 
     while (i < src.length) {
@@ -513,10 +516,15 @@ function findLeanProofSeparator(stripped, startOffset, maxOffset) {
     let parenDepth = 0;
     let bracketDepth = 0;
     let braceDepth = 0;
-    const letStack = []; // { indent: number, seenAssign: boolean }
+    const assignStack = []; // { indent: number, seenAssign: boolean }
     let lineStartOffset = stripped.lastIndexOf('\n', Math.max(0, startOffset - 1)) + 1;
     let afterNewline = false;
     const limit = Math.min(stripped.length - 1, maxOffset);
+
+    const matchWordAt = (pos, word) =>
+        stripped.slice(pos, pos + word.length) === word &&
+        (pos === 0 || !isLeanIdentChar(stripped[pos - 1])) &&
+        !isLeanIdentChar(stripped[pos + word.length]);
 
     for (let i = startOffset; i < limit; i++) {
         const ch = stripped[i];
@@ -532,12 +540,12 @@ function findLeanProofSeparator(stripped, startOffset, maxOffset) {
             const col = i - lineStartOffset;
             afterNewline = false;
             while (
-                letStack.length > 0 &&
-                letStack[letStack.length - 1].seenAssign &&
-                col <= letStack[letStack.length - 1].indent &&
+                assignStack.length > 0 &&
+                assignStack[assignStack.length - 1].seenAssign &&
+                col <= assignStack[assignStack.length - 1].indent &&
                 ch !== '|' && ch !== '+' && ch !== '-' && ch !== '*' && ch !== '/' && ch !== '='
             ) {
-                letStack.pop();
+                assignStack.pop();
             }
         }
 
@@ -548,23 +556,23 @@ function findLeanProofSeparator(stripped, startOffset, maxOffset) {
         else if (ch === '{') braceDepth++;
         else if (ch === '}') braceDepth = Math.max(0, braceDepth - 1);
         else if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
-            if (
-                ch === 'l' &&
-                stripped.slice(i, i + 3) === 'let' &&
-                (i === 0 || !isLeanIdentChar(stripped[i - 1])) &&
-                !isLeanIdentChar(stripped[i + 3])
-            ) {
-                letStack.push({ indent: i - lineStartOffset, seenAssign: false });
+            if (ch === 'l' && matchWordAt(i, 'let')) {
+                assignStack.push({ indent: i - lineStartOffset, seenAssign: false });
                 i += 2;
                 continue;
             }
-            if (ch === ';' && letStack.length > 0 && letStack[letStack.length - 1].seenAssign) {
-                letStack.pop();
+            if (ch === 'h' && matchWordAt(i, 'have')) {
+                assignStack.push({ indent: i - lineStartOffset, seenAssign: false });
+                i += 3;
+                continue;
+            }
+            if (ch === ';' && assignStack.length > 0 && assignStack[assignStack.length - 1].seenAssign) {
+                assignStack.pop();
                 continue;
             }
             if (ch === ':' && next === '=') {
-                if (letStack.length > 0 && !letStack[letStack.length - 1].seenAssign) {
-                    letStack[letStack.length - 1].seenAssign = true;
+                if (assignStack.length > 0 && !assignStack[assignStack.length - 1].seenAssign) {
+                    assignStack[assignStack.length - 1].seenAssign = true;
                     i++;
                     continue;
                 }
@@ -975,7 +983,7 @@ function unwrapCandidatePayload(exercise, rawCandidate, allowRawFallback = false
             }
             return { ok: false, reason: 'missing_completion_field' };
         } catch {
-            if (allowRawFallback) return { ok: true, value: rawStr };
+            if (allowRawFallback) return { ok: true, value: text };
             return { ok: false, reason: 'invalid_json_completion' };
         }
     }
@@ -1014,8 +1022,8 @@ function isMatchingLeanAxiomTarget(reportedName, targetName, localName) {
 
 function parseLeanAxiomsOutput(output, targetName, localName) {
     const reports = [];
-    const noAxiomsRe = /'((?:[^']|'(?!\s+does not depend on any axioms))+)'\s+does not depend on any axioms/g;
-    const depAxiomsRe = /'((?:[^']|'(?!\s+depends on axioms:))+)'\s+depends on axioms:\s*\[([^\]]*)\]/g;
+    const noAxiomsRe = /^'((?:[^'\r\n]|'(?!\s+does not depend on any axioms))+)'\s+does not depend on any axioms/gm;
+    const depAxiomsRe = /^'((?:[^'\r\n]|'(?!\s+depends on axioms:))+)'\s+depends on axioms:\s*\[([^\]]*)\]/gm;
     let m;
     while ((m = noAxiomsRe.exec(output)) !== null) {
         reports.push({ name: m[1], axioms: [] });
@@ -1266,23 +1274,61 @@ function findMatchingBrace(stripped, openBraceOffset) {
     return -1;
 }
 
-function findFunctionOpenBrace(stripped, paramsStartOffset) {
+function hasNonCommentLiteralBetween(rawSrc, startIdx, endIdx) {
+    let i = startIdx;
+    while (i < endIdx) {
+        const ch = rawSrc[i];
+        const next = i + 1 < endIdx ? rawSrc[i + 1] : '';
+        if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+            i++;
+            continue;
+        }
+        if (ch === '/' && next === '/') {
+            const nl = rawSrc.indexOf('\n', i + 2);
+            i = nl < 0 ? endIdx : nl + 1;
+            continue;
+        }
+        if (ch === '/' && next === '*') {
+            const end = rawSrc.indexOf('*/', i + 2);
+            i = end < 0 ? endIdx : end + 2;
+            continue;
+        }
+        return true; // string/template/regex literal token present
+    }
+    return false;
+}
+
+function findFunctionOpenBrace(stripped, paramsStartOffset, rawSrc = stripped) {
     let parenDepth = 0;
     let angleDepth = 0;
     let braceDepth = 0;
     let sawCloseParen = false;
     let inReturnType = false;
     let prevSig = '';
+    let prevSigIdx = -1;
     let prevPrevSig = '';
 
     for (let i = paramsStartOffset; i < stripped.length; i++) {
         const ch = stripped[i];
         const prev = i > 0 ? stripped[i - 1] : '';
 
+        // Stop if a new top-level declaration starts before finding the body `{`.
+        if (
+            sawCloseParen &&
+            parenDepth === 0 &&
+            angleDepth === 0 &&
+            braceDepth === 0 &&
+            (i === 0 || stripped[i - 1] === '\n') &&
+            /^(?:export|function|class|const|let|var|type|interface)\b/.test(stripped.slice(i, i + 16))
+        ) {
+            return -1;
+        }
+
         if (ch === '(') {
             parenDepth++;
             prevPrevSig = prevSig;
             prevSig = ch;
+            prevSigIdx = i;
             continue;
         }
         if (ch === ')') {
@@ -1290,6 +1336,7 @@ function findFunctionOpenBrace(stripped, paramsStartOffset) {
             if (parenDepth === 0 && angleDepth === 0 && braceDepth === 0) sawCloseParen = true;
             prevPrevSig = prevSig;
             prevSig = ch;
+            prevSigIdx = i;
             continue;
         }
         if (sawCloseParen && parenDepth === 0 && braceDepth === 0) {
@@ -1297,18 +1344,21 @@ function findFunctionOpenBrace(stripped, paramsStartOffset) {
                 inReturnType = true;
                 prevPrevSig = prevSig;
                 prevSig = ch;
+                prevSigIdx = i;
                 continue;
             }
             if (ch === '<') {
                 angleDepth++;
                 prevPrevSig = prevSig;
                 prevSig = ch;
+                prevSigIdx = i;
                 continue;
             }
             if (ch === '>' && prev !== '=' && angleDepth > 0) {
                 angleDepth--;
                 prevPrevSig = prevSig;
                 prevSig = ch;
+                prevSigIdx = i;
                 continue;
             }
         }
@@ -1316,14 +1366,16 @@ function findFunctionOpenBrace(stripped, paramsStartOffset) {
             if (sawCloseParen && parenDepth === 0 && angleDepth === 0 && braceDepth === 0) {
                 if (inReturnType) {
                     const afterArrow = prevPrevSig === '=' && prevSig === '>';
-                    // Skip object return-type literal `{ ... }` when preceded by `:`, `|`, `&`, or `=>` (not generic closing `>`).
-                    // Keep `inReturnType` true so chained union/intersection members (`{ a } | { b }`) are also skipped.
-                    if (prevSig === ':' || prevSig === '|' || prevSig === '&' || afterArrow) {
+                    const gapHasLiteral = prevSigIdx >= 0 && hasNonCommentLiteralBetween(rawSrc, prevSigIdx + 1, i);
+                    // Skip object return-type literal `{ ... }` when immediately preceded by `:`, `|`, `&`, or `=>`.
+                    // If a stripped literal token (e.g. `"none"`) lies between `|` and `{`, this `{` is the body.
+                    if (!gapHasLiteral && (prevSig === ':' || prevSig === '|' || prevSig === '&' || afterArrow)) {
                         const closeType = findMatchingBrace(stripped, i);
                         if (closeType < 0) return -1;
                         i = closeType;
                         prevPrevSig = prevSig;
                         prevSig = '}';
+                        prevSigIdx = closeType;
                         continue;
                     }
                 }
@@ -1332,12 +1384,14 @@ function findFunctionOpenBrace(stripped, paramsStartOffset) {
             braceDepth++;
             prevPrevSig = prevSig;
             prevSig = ch;
+            prevSigIdx = i;
             continue;
         }
         if (ch === '}') {
             braceDepth = Math.max(0, braceDepth - 1);
             prevPrevSig = prevSig;
             prevSig = ch;
+            prevSigIdx = i;
             continue;
         }
         if (ch === ';' && sawCloseParen && parenDepth === 0 && braceDepth === 0 && angleDepth === 0) {
@@ -1346,6 +1400,7 @@ function findFunctionOpenBrace(stripped, paramsStartOffset) {
         if (!/\s/.test(ch)) {
             prevPrevSig = prevSig;
             prevSig = ch;
+            prevSigIdx = i;
         }
     }
     return -1;
@@ -1415,7 +1470,7 @@ export function extractJsTsExercisesFromSource(source, {
     while ((m = fnRe.exec(stripped)) !== null) {
         const fnName = m[1];
         const paramsStart = m.index + m[0].length - 1;
-        const openBraceOffset = findFunctionOpenBrace(stripped, paramsStart);
+        const openBraceOffset = findFunctionOpenBrace(stripped, paramsStart, src);
         if (openBraceOffset < 0) continue;
         const closeBraceOffset = findMatchingBrace(stripped, openBraceOffset);
         if (closeBraceOffset < 0) continue;
@@ -1688,23 +1743,13 @@ export function verifyJsTsCandidate(exercise, candidate, {
         : unwrapped.value;
 
     const strippedBody = stripJsCommentsAndStrings(candidateBody);
-    const hasExecutableToken = (s) => s.replace(/[\s;]+/g, '').length > 0;
+    // Reject bodies/completions containing only whitespace, semicolons, or empty nested blocks `{ ; }`.
+    const hasExecutableToken = (s) => /[^\s;{}]/.test(s);
     if (!hasExecutableToken(strippedBody)) {
         return {
             ok: false,
             reason: 'empty_body',
-            diagnostic: 'Candidate function body is empty, comment-only, or semicolon-only.',
-            reconstructedFile: '',
-            durationMs: Date.now() - start,
-            verifier,
-        };
-    }
-
-    if (exercise.format === 'resume' && !hasExecutableToken(stripJsCommentsAndStrings(unwrapped.value))) {
-        return {
-            ok: false,
-            reason: 'empty_body',
-            diagnostic: 'Resume completion supplies no executable code.',
+            diagnostic: 'Candidate function body is empty, comment-only, semicolon-only, or contains only empty blocks.',
             reconstructedFile: '',
             durationMs: Date.now() - start,
             verifier,
@@ -1827,23 +1872,11 @@ export function verifyJsTsCandidate(exercise, candidate, {
 
         let syntaxCheckTarget = targetFile;
         let tempStrippedFile = '';
+        let typeErasedOrRawFile = reconstructedFile;
         if (ext === '.ts' || ext === '.mts' || ext === '.cts') {
             let strippedJs;
             try {
                 strippedJs = stripTypeScriptTypes(reconstructedFile, { mode: 'strip' });
-                // Verify the candidate body itself retains executable code after TypeScript type erasure.
-                const strippedBodyTs = stripTypeScriptTypes(`function __chk() {${candidateBody}}`, { mode: 'strip' });
-                const bodyOnly = strippedBodyTs.slice(strippedBodyTs.indexOf('{') + 1, strippedBodyTs.lastIndexOf('}'));
-                if (!hasExecutableToken(stripJsCommentsAndStrings(bodyOnly))) {
-                    return {
-                        ok: false,
-                        reason: 'empty_body',
-                        diagnostic: 'TypeScript candidate body contains no executable statements after type erasure.',
-                        reconstructedFile,
-                        durationMs: Date.now() - start,
-                        verifier,
-                    };
-                }
             } catch (err) {
                 return {
                     ok: false,
@@ -1854,10 +1887,32 @@ export function verifyJsTsCandidate(exercise, candidate, {
                     verifier,
                 };
             }
+            typeErasedOrRawFile = strippedJs;
             const jsExt = ext === '.cts' ? '.cjs' : '.mjs';
             tempStrippedFile = path.join(sandboxDir, `__riemann_syntax_check${jsExt}`);
             fs.writeFileSync(tempStrippedFile, strippedJs, 'utf8');
             syntaxCheckTarget = tempStrippedFile;
+        }
+
+        // Verify the submitted span itself retains executable code in the full reconstructed
+        // (and, for TS, type-erased offset-preserving) file context.
+        const strippedFull = stripJsCommentsAndStrings(typeErasedOrRawFile);
+        const bodyStart = exercise.prefixBeforeBody.length;
+        const spanStart = exercise.format === 'resume'
+            ? bodyStart + String(exercise.bodyPrefix ?? '').length
+            : bodyStart;
+        const spanEnd = bodyStart + candidateBody.length;
+        if (typeErasedOrRawFile.length === reconstructedFile.length) {
+            if (!hasExecutableToken(strippedFull.slice(spanStart, spanEnd))) {
+                return {
+                    ok: false,
+                    reason: 'empty_body',
+                    diagnostic: 'Submitted code span contains no executable statements.',
+                    reconstructedFile,
+                    durationMs: Date.now() - start,
+                    verifier,
+                };
+            }
         }
 
         try {
@@ -1980,16 +2035,16 @@ function hashToUnitFloat(input) {
 }
 
 function extractSplitGroupKey(row, groupBy) {
-    const pid = row?.parentId || row?.parent_id || '';
+    const pid = String(row?.parentId || row?.parent_id || '');
     if (groupBy === 'parent') return pid;
-    if (row?.splitGroup || row?.split_group) return row.splitGroup || row.split_group;
+    if (row?.splitGroup || row?.split_group) return String(row.splitGroup || row.split_group).replace(/\\/g, '/');
     const colonIdx = pid.indexOf(':');
     const sepIdx = pid.indexOf('::');
-    const derivedDomain = row?.domain || (colonIdx > 0 ? pid.slice(0, colonIdx) : 'any');
+    const derivedDomain = row?.domain || (colonIdx > 0 && (sepIdx < 0 || colonIdx < sepIdx) ? pid.slice(0, colonIdx) : 'any');
     if (row?.relPath || row?.rel_path) {
         return `${derivedDomain}:${String(row.relPath || row.rel_path).replace(/\\/g, '/')}`;
     }
-    return sepIdx > 0 ? pid.slice(0, sepIdx) : pid;
+    return (sepIdx > 0 ? pid.slice(0, sepIdx) : pid).replace(/\\/g, '/');
 }
 
 /**

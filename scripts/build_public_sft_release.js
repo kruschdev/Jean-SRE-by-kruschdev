@@ -116,6 +116,9 @@ function normalizeUniformSchema(row, idx = 0) {
     if (Array.isArray(row.tools) && row.tools.length > 0) {
         normalized.tools = row.tools;
     }
+    if (row.privacy_scope !== undefined) {
+        normalized.privacy_scope = wellFormed(row.privacy_scope, '');
+    }
     normalized.messages = messages;
     return normalized;
 }
@@ -405,8 +408,16 @@ function countJsonlLines(filePath) {
 }
 
 function main() {
-    // Pre-write root symlink guard before writing any public release files.
-    if (fs.existsSync(PUBLIC_DIR) && fs.lstatSync(PUBLIC_DIR).isSymbolicLink()) {
+    const isPathSymlink = (targetPath) => {
+        try {
+            return fs.lstatSync(targetPath).isSymbolicLink();
+        } catch (err) {
+            if (err && err.code === 'ENOENT') return false;
+            throw err;
+        }
+    };
+    // Pre-write root symlink guard before writing any public release files (handles dangling symlinks too).
+    if (isPathSymlink(PUBLIC_DIR)) {
         throw new Error(`Private/local dataset guard: public release directory cannot be a symlink: ${PUBLIC_DIR}`);
     }
     fs.mkdirSync(PUBLIC_DIR, { recursive: true });
@@ -471,6 +482,7 @@ function main() {
 
     const portableCodeAuditRows = sftRes.rows.filter(
         (r) =>
+            r.privacy_scope !== 'local' &&
             r.project !== 'fleet' &&
             !/^INFRA/i.test(r.phase || '') &&
             !/Xeon 40T|RTX 2080 Ti|Fleet Hardware/i.test(JSON.stringify(r))
@@ -577,8 +589,14 @@ function fileContainsLocalPrivacyScope(filePath) {
  * @returns {string[]}
  */
 export function assertNoPrivateLocalFilesInPublicDir(publicDir) {
-    if (!fs.existsSync(publicDir)) return [];
-    if (fs.lstatSync(publicDir).isSymbolicLink()) {
+    let rootStat;
+    try {
+        rootStat = fs.lstatSync(publicDir);
+    } catch (err) {
+        if (err && err.code === 'ENOENT') return [];
+        throw err;
+    }
+    if (rootStat.isSymbolicLink()) {
         throw new Error(`Private/local dataset(s) forbidden in public release directory: ${path.basename(publicDir)} (root symlink)`);
     }
     const allowedEntries = [];
