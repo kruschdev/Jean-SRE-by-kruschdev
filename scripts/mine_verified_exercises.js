@@ -399,8 +399,15 @@ function main() {
             throw new Error(`Refusing to write --out colliding with --split-dir path: ${opts.out}`);
         }
         for (const r of reservedSplitPaths) {
-            if (outLex === path.resolve(r) || outCanon === resolveCanonicalPath(r)) {
-                throw new Error(`Refusing to write --out to the same path as a --split-dir output: ${opts.out}`);
+            const rLex = path.resolve(r);
+            const rCanon = resolveCanonicalPath(rLex);
+            if (
+                outLex === rLex ||
+                outCanon === rCanon ||
+                outLex.startsWith(`${rLex}${path.sep}`) ||
+                outCanon.startsWith(`${rCanon}${path.sep}`)
+            ) {
+                throw new Error(`Refusing to write --out colliding with a --split-dir output path: ${opts.out}`);
             }
         }
     }

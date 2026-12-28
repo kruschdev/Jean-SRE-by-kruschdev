@@ -1453,8 +1453,35 @@ test('R02 Lens 2 regressions: collisions, stale splits, dangling symlinks, stric
     assert.ok(openBraceInPrompt >= 0 && stripJsCommentsAndStrings(jsTmplRes.promptSource)[openBraceInPrompt] === '{');
 
     const jsTickCommentSrc = `${jsPad}/*\n\`hello */\nexport function f(){\nconst x=1;\nreturn x;\n}${jsPad}`;
-    const jsTickRes = extractJsTsExercisesFromSource(jsTickCommentSrc, { relPath: 'tick.js', maxContextChars: 124 }).exercises[0];
+    const jsTickRes = extractJsTsExercisesFromSource(jsTickCommentSrc, { relPath: 'tick.js', maxContextChars: 132 }).exercises[0];
     assert.match(stripJsCommentsAndStrings(jsTickRes.promptSource), /export function f\(\)/);
+
+    // R05 lock regressions: lineStartSafe on header commits + nested --out beneath reserved manifest
+    const leanHdrStr = `/-\n-/ def s := "a\\\n${'x'.repeat(40)}\\\nz"\ntheorem x : True := by trivial`;
+    const leanHdrStrRes = extractLeanExercisesFromSource(leanHdrStr, { relPath: 'HdrStr.lean', maxContextChars: 80 }).exercises[0];
+    assert.match(stripLeanCommentsAndStrings(leanHdrStrRes.promptSource), /theorem x : True := \?PROOF/);
+
+    const leanVarStr = `variable (s : String := "a\nb")\n--${'p'.repeat(200)}\ntheorem x : True := by trivial`;
+    const leanVarStrRes = extractLeanExercisesFromSource(leanVarStr, { relPath: 'VarStr.lean', maxContextChars: 140 }).exercises[0];
+    assert.match(stripLeanCommentsAndStrings(leanVarStrRes.promptSource), /theorem x : True := \?PROOF/);
+
+    const jsHdrTmpl = `\`a\n${'x'.repeat(40)}\nz\`;\nexport function f(){\nconst x=1;\nreturn x;\n}`;
+    const jsHdrTmplRes = extractJsTsExercisesFromSource(jsHdrTmpl, { relPath: 'hdrtmpl.js', maxContextChars: 60 }).exercises[0];
+    assert.match(stripJsCommentsAndStrings(jsHdrTmplRes.promptSource), /export function f\(\)/);
+
+    const jsReqTmpl = `const s = require(\`a\nb\`);\n//${'p'.repeat(200)}\nexport function f() {\n  const y = 1;\n  return y;\n}`;
+    const jsReqTmplRes = extractJsTsExercisesFromSource(jsReqTmpl, { relPath: 'reqtmpl.js', maxContextChars: 140 }).exercises[0];
+    assert.match(stripJsCommentsAndStrings(jsReqTmplRes.promptSource), /export function f\(\)/);
+
+    const nestedOutDir = path.join(tmpDir, 'nested_manifest_dir');
+    fs.mkdirSync(nestedOutDir, { recursive: true });
+    const nestedManifest = path.join(nestedOutDir, 'verified_exercises_jsts_manifest.json');
+    const nestedOut = path.join(nestedManifest, 'all.jsonl');
+    assert.throws(() => execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', jsOne, '--limit', '1',
+        '--verify-reference', '--split-dir', nestedOutDir, '--out', nestedOut,
+    ], { stdio: 'pipe' }));
+    assert.equal(fs.existsSync(nestedManifest), false);
 
     // Preflight rejects existing directory at reserved manifest path without modifying --out or existing splits
     const dirCol = path.join(tmpDir, 'dir_collision');

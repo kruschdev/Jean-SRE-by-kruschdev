@@ -713,7 +713,7 @@ export function buildCompactLeanPromptContext(src, declStartOffset, eqOffset, ma
 
     const headerCap = Math.min(4000, Math.floor(maxContextChars * 0.25));
     const prefixBeforeDecl = src.slice(0, declStartOffset);
-    const { stripped: strippedPrefix, lineStartBlockDepth, lineStartSafe } = stripLeanInternal(`${prefixBeforeDecl}\n`);
+    const { stripped: strippedPrefix, lineStartSafe } = stripLeanInternal(`${prefixBeforeDecl}\n`);
     const strippedLines = strippedPrefix.split('\n');
     let committedHeaderEnd = 0;
     let cursor = 0;
@@ -722,15 +722,13 @@ export function buildCompactLeanPromptContext(src, declStartOffset, eqOffset, ma
         const nl = src.indexOf('\n', cursor);
         const lineEnd = nl >= 0 && nl < declStartOffset ? nl + 1 : declStartOffset;
         if (lineEnd > headerCap) break;
-        const depthStart = lineStartBlockDepth[lineIdx] ?? 0;
-        const depthEnd = lineStartBlockDepth[lineIdx + 1] ?? depthStart;
         const sTrim = (strippedLines[lineIdx] ?? '').trim();
         const isHeaderLine =
-            depthStart > 0 ||
+            lineStartSafe[lineIdx] === false ||
             sTrim === '' ||
             /^(?:import|open|namespace|section|variable)\b/.test(sTrim);
         if (!isHeaderLine) break;
-        if (depthEnd === 0) {
+        if (lineStartSafe[lineIdx + 1] === true) {
             committedHeaderEnd = lineEnd;
         }
         cursor = lineEnd;
@@ -788,47 +786,6 @@ export function buildCompactLeanPromptContext(src, declStartOffset, eqOffset, ma
     };
 }
 
-function advanceJsBlockCommentState(rawLine, inBlockComment) {
-    let i = 0;
-    let inComment = inBlockComment;
-    let quote = '';
-    while (i < rawLine.length) {
-        const ch = rawLine[i];
-        const next = rawLine[i + 1] || '';
-        if (inComment) {
-            if (ch === '*' && next === '/') {
-                inComment = false;
-                i += 2;
-                continue;
-            }
-            i++;
-            continue;
-        }
-        if (quote) {
-            if (ch === '\\') {
-                i += 2;
-                continue;
-            }
-            if (ch === quote) quote = '';
-            i++;
-            continue;
-        }
-        if (ch === '"' || ch === "'" || ch === '`') {
-            quote = ch;
-            i++;
-            continue;
-        }
-        if (ch === '/' && next === '/') break;
-        if (ch === '/' && next === '*') {
-            inComment = true;
-            i += 2;
-            continue;
-        }
-        i++;
-    }
-    return inComment;
-}
-
 /**
  * Build a compact, deterministic prompt context for JS/TS functions while leaving
  * full-file `prefixBeforeBody`/`suffixAfterBody` untouched for `verifyJsTsCandidate`.
@@ -854,10 +811,10 @@ export function buildCompactJsPromptContext(src, fnStartOffset, openBraceOffset,
 
     const headerCap = Math.min(4000, Math.floor(maxContextChars * 0.25));
     const prefixBeforeFn = src.slice(0, fnStartOffset);
-    const { stripped: strippedPrefix, lineStartSafe } = stripJsInternal(prefixBeforeFn);
+    const { stripped: strippedPrefix, lineStartSafe } = stripJsInternal(`${prefixBeforeFn}\n`);
     let committedHeaderEnd = 0;
     let cursor = 0;
-    let inBlockComment = false;
+    let lineIdx = 0;
     let inImportStmt = false;
     let importBraceDepth = 0;
     let importSawFrom = false;
@@ -868,17 +825,15 @@ export function buildCompactJsPromptContext(src, fnStartOffset, openBraceOffset,
         const rawLine = src.slice(cursor, lineEnd);
         const sLine = strippedPrefix.slice(cursor, lineEnd);
         const sTrim = sLine.trim();
-        const startedInComment = inBlockComment;
-        const startsImportLike = !startedInComment && !inImportStmt &&
+        const startedInUnsafe = lineStartSafe[lineIdx] === false;
+        const startsImportLike = !startedInUnsafe && !inImportStmt &&
             /^(?:import\b|export\s+(?:type\s+)?\{|export\s+\*\s+from\b)/.test(sTrim);
-        const startsRequire = !startedInComment && !inImportStmt &&
+        const startsRequire = !startedInUnsafe && !inImportStmt &&
             /^(?:const|let|var)\s+.*=\s*require\s*\(/.test(sTrim);
 
-        if (!startedInComment && !inImportStmt && !startsImportLike && !startsRequire && sTrim !== '') {
+        if (!startedInUnsafe && !inImportStmt && !startsImportLike && !startsRequire && sTrim !== '') {
             break;
         }
-
-        inBlockComment = advanceJsBlockCommentState(rawLine, inBlockComment);
 
         if (startsImportLike || inImportStmt) {
             inImportStmt = true;
@@ -896,10 +851,11 @@ export function buildCompactJsPromptContext(src, fnStartOffset, openBraceOffset,
             }
         }
 
-        if (!inBlockComment && !inImportStmt) {
+        if (!inImportStmt && lineStartSafe[lineIdx + 1] === true) {
             committedHeaderEnd = lineEnd;
         }
         cursor = lineEnd;
+        lineIdx++;
     }
 
     let header = src.slice(0, committedHeaderEnd);
