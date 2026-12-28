@@ -64,13 +64,21 @@ function parseCliArgs(argv) {
             if (!/^[1-9]\d*$/.test(raw)) {
                 throw new Error(`Flag --limit requires a positive integer, got "${raw}".`);
             }
-            opts.limit = Number.parseInt(raw, 10);
+            const num = Number(raw);
+            if (!Number.isSafeInteger(num)) {
+                throw new Error(`Flag --limit exceeds safe integer bounds, got "${raw}".`);
+            }
+            opts.limit = num;
         } else if (arg === '--max-context-chars') {
             const raw = requireFlagValue(argv, i++, arg);
             if (!/^\d+$/.test(raw)) {
                 throw new Error(`Flag --max-context-chars requires a non-negative integer, got "${raw}".`);
             }
-            opts.maxContextChars = Number.parseInt(raw, 10);
+            const num = Number(raw);
+            if (!Number.isSafeInteger(num)) {
+                throw new Error(`Flag --max-context-chars exceeds safe integer bounds, got "${raw}".`);
+            }
+            opts.maxContextChars = num;
         } else if (arg === '--verify-reference') opts.verifyReference = true;
         else if (arg === '--out') opts.out = path.resolve(requireFlagValue(argv, i++, arg));
         else if (arg === '--split-dir') opts.splitDir = path.resolve(requireFlagValue(argv, i++, arg));
@@ -104,6 +112,13 @@ function findNearestExistingAncestor(targetPath) {
     return cur;
 }
 
+function resolveCanonicalPath(targetPath) {
+    const resolved = path.resolve(targetPath);
+    const nearest = findNearestExistingAncestor(resolved);
+    const realAncestor = fs.realpathSync(nearest);
+    return path.resolve(realAncestor, path.relative(nearest, resolved));
+}
+
 function limitExtracted(res, limitParents) {
     const parents = limitParents ? res.parents.slice(0, limitParents) : res.parents;
     const allowed = new Set(parents.map((p) => p.parentId));
@@ -113,7 +128,7 @@ function limitExtracted(res, limitParents) {
 
 function writeAtomicJsonFile(filePath, data, mode) {
     const resolved = path.resolve(filePath);
-    if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink()) {
+    if (fs.lstatSync(resolved, { throwIfNoEntry: false })?.isSymbolicLink()) {
         throw new Error(`Refusing to overwrite symlink destination: ${resolved}`);
     }
     const parentDir = path.dirname(resolved);
@@ -158,21 +173,32 @@ function main() {
     const allDemoRecords = [];
 
     if (opts.domain === 'lean' || opts.domain === 'all') {
-        const extracted = fs.statSync(opts.leanDir).isFile()
-            ? limitExtracted(
+        const leanIsFile = fs.statSync(opts.leanDir).isFile();
+        let extracted;
+        if (leanIsFile) {
+            if (!/\.lean$/i.test(opts.leanDir)) {
+                throw new Error(`Single-file --lean-dir must end with .lean, got "${opts.leanDir}".`);
+            }
+            const relPath = path.relative(opts.leanProject, opts.leanDir).replace(/\\/g, '/');
+            if (relPath === '' || relPath.startsWith('..') || path.isAbsolute(relPath)) {
+                throw new Error(`Single-file --lean-dir "${opts.leanDir}" must reside inside --lean-project "${opts.leanProject}".`);
+            }
+            extracted = limitExtracted(
                 extractLeanExercisesFromSource(fs.readFileSync(opts.leanDir, 'utf8'), {
-                    relPath: path.relative(opts.leanProject, opts.leanDir).replace(/\\/g, '/'),
+                    relPath,
                     privacyScope: 'local',
                     maxContextChars: opts.maxContextChars,
                 }),
                 opts.limit
-            )
-            : extractLeanExercisesFromDir(opts.leanDir, {
+            );
+        } else {
+            extracted = extractLeanExercisesFromDir(opts.leanDir, {
                 baseDir: opts.leanProject,
                 privacyScope: 'local',
                 limitParents: opts.limit,
                 maxContextChars: opts.maxContextChars,
             });
+        }
         report.compactedExercises += extracted.exercises.filter((e) => e.contextCompacted).length;
         const stats = {
             filesScanned: extracted.filesScanned,
@@ -206,21 +232,28 @@ function main() {
     }
 
     if (opts.domain === 'jsts' || opts.domain === 'all') {
-        const extracted = fs.statSync(opts.jstsDir).isFile()
-            ? limitExtracted(
+        const jstsIsFile = fs.statSync(opts.jstsDir).isFile();
+        let extracted;
+        if (jstsIsFile) {
+            if (!/\.(?:js|mjs|cjs|ts|mts|cts)$/i.test(opts.jstsDir) || /\.d\.(?:ts|mts|cts)$/i.test(opts.jstsDir)) {
+                throw new Error(`Single-file --jsts-dir must be a non-declaration JS/TS file, got "${opts.jstsDir}".`);
+            }
+            extracted = limitExtracted(
                 extractJsTsExercisesFromSource(fs.readFileSync(opts.jstsDir, 'utf8'), {
                     relPath: path.basename(opts.jstsDir),
                     privacyScope: 'portable',
                     maxContextChars: opts.maxContextChars,
                 }),
                 opts.limit
-            )
-            : extractJsTsExercisesFromDir(opts.jstsDir, {
+            );
+        } else {
+            extracted = extractJsTsExercisesFromDir(opts.jstsDir, {
                 baseDir: opts.jstsDir,
                 privacyScope: 'portable',
                 limitParents: opts.limit,
                 maxContextChars: opts.maxContextChars,
             });
+        }
         report.compactedExercises += extracted.exercises.filter((e) => e.contextCompacted).length;
         const stats = {
             filesScanned: extracted.filesScanned,
@@ -304,6 +337,30 @@ function main() {
     const hasLocal = includesLean || allVerifiedRows.some((r) => r.privacy_scope === 'local' || r.domain === 'lean');
     const privacyScope = hasLocal ? 'local' : 'portable';
 
+    const splitFileName = (splitName) => (privacyScope === 'local'
+        ? `verified_exercises_${splitName}_local.jsonl`
+        : `verified_exercises_jsts_${splitName}.jsonl`);
+    const manifestFileName = privacyScope === 'local'
+        ? 'verified_exercises_manifest_local.json'
+        : 'verified_exercises_jsts_manifest.json';
+
+    if (opts.out && opts.splitDir) {
+        const resolvedSplitDir = path.resolve(opts.splitDir);
+        const outLex = path.resolve(opts.out);
+        const outCanon = resolveCanonicalPath(outLex);
+        const reserved = [
+            path.join(resolvedSplitDir, splitFileName('train')),
+            path.join(resolvedSplitDir, splitFileName('val')),
+            path.join(resolvedSplitDir, splitFileName('test')),
+            path.join(resolvedSplitDir, manifestFileName),
+        ];
+        for (const r of reserved) {
+            if (outLex === path.resolve(r) || outCanon === resolveCanonicalPath(r)) {
+                throw new Error(`Refusing to write --out to the same path as a --split-dir output: ${opts.out}`);
+            }
+        }
+    }
+
     if (opts.out) {
         const written = writeVerifiedDatasetJsonl(opts.out, allVerifiedRows, { privacyScope });
         report.output = written;
@@ -311,12 +368,10 @@ function main() {
 
     if (opts.splitDir) {
         const resolvedSplitDir = path.resolve(opts.splitDir);
-        if (fs.existsSync(resolvedSplitDir) && fs.lstatSync(resolvedSplitDir).isSymbolicLink()) {
+        if (fs.lstatSync(resolvedSplitDir, { throwIfNoEntry: false })?.isSymbolicLink()) {
             throw new Error(`Refusing to write splits into symlink directory: ${resolvedSplitDir}`);
         }
-        const nearestAncestor = findNearestExistingAncestor(resolvedSplitDir);
-        const realAncestor = fs.realpathSync(nearestAncestor);
-        const realSplitDir = path.resolve(realAncestor, path.relative(nearestAncestor, resolvedSplitDir));
+        const realSplitDir = resolveCanonicalPath(resolvedSplitDir);
         const normLex = `${resolvedSplitDir.replace(/\\/g, '/')}/`;
         const normReal = `${realSplitDir.replace(/\\/g, '/')}/`;
         if (privacyScope === 'local' && (/\/public\//i.test(normLex) || /\/public\//i.test(normReal))) {
@@ -326,22 +381,27 @@ function main() {
         report.splitOutputs = {};
         for (const splitName of ['train', 'val', 'test']) {
             const rows = computedSplits[splitName] || [];
+            const fileName = splitFileName(splitName);
+            const targetPath = path.join(resolvedSplitDir, fileName);
             if (rows.length === 0) {
-                report.splitOutputs[splitName] = { written: 0, skipped: true };
+                const st = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+                if (st?.isSymbolicLink()) {
+                    throw new Error(`Refusing to remove symlink split file: ${targetPath}`);
+                }
+                const removedStale = Boolean(st?.isFile());
+                if (removedStale) {
+                    fs.unlinkSync(targetPath);
+                }
+                report.splitOutputs[splitName] = { written: 0, skipped: true, removedStale };
                 continue;
             }
-            const fileName = privacyScope === 'local'
-                ? `verified_exercises_${splitName}_local.jsonl`
-                : `verified_exercises_jsts_${splitName}.jsonl`;
-            const targetPath = path.join(resolvedSplitDir, fileName);
             const written = writeVerifiedDatasetJsonl(targetPath, rows, { privacyScope });
             const sha256 = crypto.createHash('sha256').update(fs.readFileSync(written.outPath)).digest('hex');
-            report.splitOutputs[splitName] = { ...written, sha256 };
+            report.splitOutputs[splitName] = privacyScope === 'portable'
+                ? { fileName, written: written.written, mode: written.mode, privacyScope: written.privacyScope, sha256 }
+                : { ...written, sha256 };
         }
 
-        const manifestName = privacyScope === 'local'
-            ? 'verified_exercises_manifest_local.json'
-            : 'verified_exercises_jsts_manifest.json';
         const manifestMode = privacyScope === 'local' ? 0o600 : 0o644;
         const manifestData = {
             generatedAt: new Date().toISOString(),
@@ -352,10 +412,11 @@ function main() {
             compactedExercises: report.compactedExercises,
             domains: report.domains,
             dedup: report.dedup,
+            ...(downgradedCount > 0 ? { downgradedSkipped: downgradedCount } : {}),
             splits: report.splits,
             files: report.splitOutputs,
         };
-        report.manifest = writeAtomicJsonFile(path.join(resolvedSplitDir, manifestName), manifestData, manifestMode);
+        report.manifest = writeAtomicJsonFile(path.join(resolvedSplitDir, manifestFileName), manifestData, manifestMode);
     }
 
     if (opts.json) {

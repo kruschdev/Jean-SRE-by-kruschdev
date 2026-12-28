@@ -2,7 +2,7 @@
 /**
  * @file eval_checkpoint_riemann.js
  * @description CLI driver for Riemann-8K Section 5.4 & Section 4.2 checkpoint evaluation
- * and paired base-vs-tuned attribution with optional regression exit gating.
+ * and paired base-vs-tuned attribution with strict validation and regression exit gating.
  */
 
 import crypto from 'node:crypto';
@@ -28,7 +28,39 @@ function parsePositiveInt(raw, flag) {
     if (!/^[1-9]\d*$/.test(raw)) {
         throw new Error(`Flag ${flag} requires a positive integer, got "${raw}".`);
     }
-    return Number.parseInt(raw, 10);
+    const num = Number(raw);
+    if (!Number.isSafeInteger(num)) {
+        throw new Error(`Flag ${flag} exceeds safe integer bounds, got "${raw}".`);
+    }
+    return num;
+}
+
+function resolveCanonicalPath(targetPath) {
+    const resolved = path.resolve(targetPath);
+    let cur = resolved;
+    while (!fs.existsSync(cur)) {
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+    }
+    const realAncestor = fs.realpathSync(cur);
+    return path.resolve(realAncestor, path.relative(cur, resolved));
+}
+
+function resolveAlias(raw, camel, snake, lineNum, validateFn, normalizeCompare = (v) => v) {
+    const hasCamel = Object.hasOwn(raw, camel);
+    const hasSnake = Object.hasOwn(raw, snake);
+    if (hasCamel) validateFn(raw[camel], camel, lineNum);
+    if (hasSnake) validateFn(raw[snake], snake, lineNum);
+    if (hasCamel && hasSnake) {
+        if (normalizeCompare(raw[camel]) !== normalizeCompare(raw[snake])) {
+            throw new Error(`Line ${lineNum}: conflicting values for "${camel}" and "${snake}".`);
+        }
+    }
+    return {
+        present: hasCamel || hasSnake,
+        value: hasCamel ? raw[camel] : raw[snake],
+    };
 }
 
 /**
@@ -42,40 +74,93 @@ export function normalizeAttemptRecord(raw, lineNum = 1) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
         throw new Error(`Line ${lineNum}: expected JSON object for attempt record.`);
     }
-    const problemId = raw.problemId ?? raw.problem_id;
-    if (typeof problemId !== 'string' || problemId.trim().length === 0) {
+
+    const problemIdField = resolveAlias(
+        raw,
+        'problemId',
+        'problem_id',
+        lineNum,
+        (v, name, ln) => {
+            if (typeof v !== 'string' || v.trim().length === 0) {
+                throw new Error(`Line ${ln}: ${name} must be a non-empty string.`);
+            }
+        },
+        (v) => v.trim()
+    );
+    if (!problemIdField.present) {
         throw new Error(`Line ${lineNum}: problemId/problem_id must be a non-empty string.`);
     }
-    const rawDraw = raw.drawIndex ?? raw.draw_index;
-    const drawIndex = Number(rawDraw);
-    if (!Number.isInteger(drawIndex) || drawIndex < 0) {
-        throw new Error(`Line ${lineNum}: drawIndex/draw_index must be a non-negative integer, got "${rawDraw}".`);
+
+    const drawField = resolveAlias(
+        raw,
+        'drawIndex',
+        'draw_index',
+        lineNum,
+        (v, name, ln) => {
+            if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
+                throw new Error(`Line ${ln}: ${name} must be a non-negative safe integer.`);
+            }
+        }
+    );
+    if (!drawField.present) {
+        throw new Error(`Line ${lineNum}: drawIndex/draw_index must be a non-negative safe integer.`);
     }
+
     if (typeof raw.submitted !== 'boolean') {
         throw new Error(`Line ${lineNum}: submitted must be a boolean.`);
     }
     if (typeof raw.accepted !== 'boolean') {
         throw new Error(`Line ${lineNum}: accepted must be a boolean.`);
     }
-    const rawTokens = raw.outputTokens ?? raw.output_tokens;
-    const outputTokens = Number(rawTokens);
-    if (!Number.isFinite(outputTokens) || outputTokens < 0) {
-        throw new Error(`Line ${lineNum}: outputTokens/output_tokens must be a finite number >= 0, got "${rawTokens}".`);
+    if (raw.accepted && !raw.submitted) {
+        throw new Error(`Line ${lineNum}: accepted cannot be true when submitted is false.`);
     }
+
+    const tokensField = resolveAlias(
+        raw,
+        'outputTokens',
+        'output_tokens',
+        lineNum,
+        (v, name, ln) => {
+            if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+                throw new Error(`Line ${ln}: ${name} must be a finite number >= 0.`);
+            }
+        }
+    );
+    if (!tokensField.present) {
+        throw new Error(`Line ${lineNum}: outputTokens/output_tokens must be a finite number >= 0.`);
+    }
+
     const out = {
-        problemId: problemId.trim(),
-        drawIndex,
+        problemId: problemIdField.value.trim(),
+        drawIndex: drawField.value,
         submitted: raw.submitted,
         accepted: raw.accepted,
-        outputTokens,
+        outputTokens: tokensField.value,
     };
-    if (typeof raw.category === 'string' && raw.category.trim().length > 0) {
+
+    if (Object.hasOwn(raw, 'category') && raw.category !== undefined) {
+        if (typeof raw.category !== 'string' || raw.category.trim().length === 0) {
+            throw new Error(`Line ${lineNum}: category must be a non-empty string.`);
+        }
         out.category = raw.category.trim();
     }
-    const hitLimit = raw.hitTokenLimit ?? raw.hit_token_limit;
-    if (typeof hitLimit === 'boolean') {
-        out.hitTokenLimit = hitLimit;
+
+    const hitField = resolveAlias(
+        raw,
+        'hitTokenLimit',
+        'hit_token_limit',
+        lineNum,
+        (v, name, ln) => {
+            if (v !== undefined && typeof v !== 'boolean') {
+                throw new Error(`Line ${ln}: ${name} must be a boolean.`);
+            }
+        }
+    );
+    if (hitField.present && hitField.value !== undefined) {
+        out.hitTokenLimit = hitField.value;
     }
+
     return out;
 }
 
@@ -106,7 +191,7 @@ export function parseAttemptJsonl(filePath) {
 
 function writeJsonAtomic(outPath, payload) {
     const resolved = path.resolve(outPath);
-    if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink()) {
+    if (fs.lstatSync(resolved, { throwIfNoEntry: false })?.isSymbolicLink()) {
         throw new Error(`Refusing to overwrite symlink destination: ${resolved}`);
     }
     const parentDir = path.dirname(resolved);
@@ -196,6 +281,22 @@ export function runEvalCli(argv = []) {
     if (!hasSingle && !(opts.base && opts.tuned)) {
         throw new Error('Specify either --attempts <file> or both --base <file> and --tuned <file>.');
     }
+    if (hasSingle && opts.failOnRegression) {
+        throw new Error('--fail-on-regression requires paired --base and --tuned inputs.');
+    }
+
+    if (opts.out) {
+        const outLex = path.resolve(opts.out);
+        const outCanon = resolveCanonicalPath(outLex);
+        const inputs = hasSingle ? [opts.attempts] : [opts.base, opts.tuned];
+        for (const inp of inputs) {
+            const inLex = path.resolve(inp);
+            const inCanon = resolveCanonicalPath(inLex);
+            if (outLex === inLex || outCanon === inCanon) {
+                throw new Error(`Refusing to overwrite input file with --out: ${opts.out}`);
+            }
+        }
+    }
 
     let mode;
     let result;
@@ -212,7 +313,7 @@ export function runEvalCli(argv = []) {
         const baseAttempts = parseAttemptJsonl(opts.base);
         const tunedAttempts = parseAttemptJsonl(opts.tuned);
         result = compareCheckpointsPaired(baseAttempts, tunedAttempts, { k: opts.k, tokenBudget: opts.tokenBudget });
-        if (opts.failOnRegression && (result.diagnosis === 'REGRESSION' || result.netAcceptedDelta < 0)) {
+        if (opts.failOnRegression && (result.pairedCount === 0 || result.diagnosis === 'REGRESSION' || result.netAcceptedDelta < 0)) {
             exitCode = 2;
         }
         formatted = opts.json ? JSON.stringify(result, null, 2) : formatPairedReport(result);

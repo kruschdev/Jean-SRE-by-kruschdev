@@ -1236,3 +1236,156 @@ test('compact prompt context windowing shrinks large JS/TS and Lean prompts whil
     assert.throws(() => execFileSync(NODE22_BIN, [cliPath, '--max-context-chars', '-1'], { stdio: 'pipe' }));
     assert.throws(() => execFileSync(NODE22_BIN, [cliPath, '--max-context-chars', 'abc'], { stdio: 'pipe' }));
 });
+
+test('R02 Lens 2 regressions: collisions, stale splits, dangling symlinks, strict eval validation, and comment-safe compaction', (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'riemann-r02-l2-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const mineCli = path.join(PROJECT_ROOT, 'scripts/mine_verified_exercises.js');
+    const evalCli = path.join(PROJECT_ROOT, 'scripts/eval_checkpoint_riemann.js');
+
+    // 1. eval_checkpoint_riemann: --out colliding with input refused (P0-01)
+    const inp = path.join(tmpDir, 'att.jsonl');
+    const originalBody = JSON.stringify({ problem_id: 'p1', draw_index: 0, submitted: true, accepted: true, output_tokens: 100 }) + '\n';
+    fs.writeFileSync(inp, originalBody);
+    assert.throws(() => runEvalCli(['--attempts', inp, '--out', inp]), /overwrite input/i);
+    assert.equal(fs.readFileSync(inp, 'utf8'), originalBody);
+
+    // Symlink pointing to input also refused
+    const symInp = path.join(tmpDir, 'sym_att.jsonl');
+    fs.symlinkSync(inp, symInp);
+    assert.throws(() => runEvalCli(['--attempts', symInp, '--out', inp]), /overwrite input/i);
+
+    // 2. Empty/disjoint paired inputs fail --fail-on-regression with exit 2 (P1-03), single mode rejects flag (P2-06)
+    const emptyFile = path.join(tmpDir, 'empty.jsonl');
+    const disjointFile = path.join(tmpDir, 'disjoint.jsonl');
+    fs.writeFileSync(emptyFile, '');
+    fs.writeFileSync(disjointFile, JSON.stringify({ problem_id: 'p2', draw_index: 0, submitted: true, accepted: false, output_tokens: 50 }) + '\n');
+    assert.equal(runEvalCli(['--base', emptyFile, '--tuned', emptyFile, '--fail-on-regression']).exitCode, 2);
+    assert.equal(runEvalCli(['--base', inp, '--tuned', disjointFile, '--fail-on-regression']).exitCode, 2);
+    assert.throws(() => runEvalCli(['--attempts', inp, '--fail-on-regression']), /paired/i);
+
+    // 3. Strict numeric types, accepted=>submitted, alias conflicts, optional fields (P1-04, P1-05, P1-06)
+    const badRecords = [
+        { problem_id: 'p1', draw_index: 0, submitted: false, accepted: true, output_tokens: 10 },
+        { problem_id: 'p1', draw_index: false, submitted: true, accepted: true, output_tokens: 10 },
+        { problem_id: 'p1', draw_index: 0, submitted: true, accepted: true, output_tokens: [] },
+        { problem_id: 'p1', draw_index: 0, submitted: true, accepted: true, output_tokens: '' },
+        { problemId: 'q', problem_id: 'p', drawIndex: 0, submitted: true, accepted: true, outputTokens: 10 },
+        { problem_id: 'p', draw_index: 0, submitted: true, accepted: true, output_tokens: 10, hit_token_limit: 'true' },
+        { problem_id: 'p', draw_index: 0, submitted: true, accepted: true, output_tokens: 10, category: '   ' },
+    ];
+    for (const rec of badRecords) {
+        const f = path.join(tmpDir, 'bad_rec.jsonl');
+        fs.writeFileSync(f, JSON.stringify(rec) + '\n');
+        assert.throws(() => runEvalCli(['--attempts', f]));
+    }
+
+    // 4. Integer overflow rejected (P2-04) and dangling symlink --out rejected (P2-03)
+    const huge = '9'.repeat(310);
+    assert.throws(() => runEvalCli(['--attempts', inp, '--k', huge]), /safe integer/i);
+    assert.throws(() => runEvalCli(['--attempts', inp, '--token-budget', huge]), /safe integer/i);
+    assert.throws(() => execFileSync(NODE22_BIN, [mineCli, '--max-context-chars', huge], { stdio: 'pipe' }));
+
+    const danglingOut = path.join(tmpDir, 'dangling_eval.json');
+    fs.symlinkSync(path.join(tmpDir, 'nonexistent_target.json'), danglingOut);
+    assert.throws(() => runEvalCli(['--attempts', inp, '--out', danglingOut]), /symlink/i);
+    assert.equal(fs.lstatSync(danglingOut).isSymbolicLink(), true);
+
+    // 5. Dangling symlink --split-dir and manifest refused (Carbon P1-3)
+    const jsOne = path.join(tmpDir, 'a.js');
+    fs.writeFileSync(jsOne, 'export function alpha(x) {\n  const y = x + 1;\n  return y;\n}\n');
+    const danglingSplitDir = path.join(tmpDir, 'dangling_splits');
+    fs.symlinkSync(path.join(tmpDir, 'missing_splits_target'), danglingSplitDir);
+    assert.throws(() => execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', jsOne, '--verify-reference', '--split-dir', danglingSplitDir,
+    ], { stdio: 'pipe' }));
+
+    // 6. Single-file containment & extension check (P2-05)
+    assert.throws(() => execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'lean', '--lean-dir', UNITS_LEAN_PATH, '--lean-project', tmpDir,
+    ], { stdio: 'pipe' }));
+    const badExt = path.join(tmpDir, 'notes.txt');
+    fs.writeFileSync(badExt, 'hello');
+    assert.throws(() => execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', badExt,
+    ], { stdio: 'pipe' }));
+
+    // 7. --out colliding with --split-dir output refused (P1-02)
+    const splitDir = path.join(tmpDir, 'splits_reuse');
+    assert.throws(() => execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', jsOne, '--verify-reference',
+        '--seed', '1', '--split-dir', splitDir, '--out', path.join(splitDir, 'verified_exercises_jsts_train.jsonl'),
+    ], { stdio: 'pipe' }));
+
+    // 8. Stale split file removed when re-run into same --split-dir shrinks a split to 0 rows (P1-01)
+    const multiDir = path.join(tmpDir, 'multi_js');
+    fs.mkdirSync(multiDir, { recursive: true });
+    for (let i = 0; i < 20; i++) {
+        fs.writeFileSync(
+            path.join(multiDir, `mod_${i}.js`),
+            `export function fn${i}(x) {\n  const y = x + ${i};\n  return y;\n}\n`
+        );
+    }
+    execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', multiDir, '--limit', '100',
+        '--verify-reference', '--seed', 'seed-multi', '--split-dir', splitDir,
+    ], { stdio: 'pipe' });
+    const valFile = path.join(splitDir, 'verified_exercises_jsts_val.jsonl');
+    const testFile = path.join(splitDir, 'verified_exercises_jsts_test.jsonl');
+    assert.ok(fs.existsSync(valFile) || fs.existsSync(testFile));
+
+    const singleReport = JSON.parse(execFileSync(NODE22_BIN, [
+        mineCli, '--domain', 'jsts', '--jsts-dir', jsOne, '--limit', '1',
+        '--verify-reference', '--seed', 'seed-multi', '--split-dir', splitDir, '--json',
+    ], { encoding: 'utf8' }));
+    for (const name of ['train', 'val', 'test']) {
+        const info = singleReport.splitOutputs[name];
+        const fPath = path.join(splitDir, `verified_exercises_jsts_${name}.jsonl`);
+        if (info.skipped) {
+            assert.equal(fs.existsSync(fPath), false, `stale ${name} split must be removed`);
+        } else {
+            assert.equal(fs.existsSync(fPath), true);
+            assert.equal(info.outPath, undefined, 'portable manifest omits host outPath');
+        }
+    }
+
+    // 9. Exact-fit budget never expands or sets compacted:true (P1-07)
+    const fitLean = 'def a := 1\ntheorem x : True := by trivial';
+    const fitLeanRes = extractLeanExercisesFromSource(fitLean, { relPath: 'A.lean', maxContextChars: 37 }).exercises[0];
+    assert.equal(fitLeanRes.contextCompacted, false);
+    assert.equal(fitLeanRes.promptSource.length, 37);
+
+    const fitJs = 'const a=1;\nexport function f(){\nconst x=1;\nreturn x;\n}';
+    const fitJsRes = extractJsTsExercisesFromSource(fitJs, { relPath: 'a.js', maxContextChars: 47 }).exercises[0];
+    assert.equal(fitJsRes.contextCompacted, false);
+    assert.equal(fitJsRes.promptSource.length, 47);
+
+    // 10. Nested Lean comment & oversized docstring never comment out target theorem (P1-08)
+    const nestedLean = `/-\n/- inner -/\nwords\n-/\ndef a := 1 --${'z'.repeat(400)}\ntheorem x : True := by trivial`;
+    const nestedRes = extractLeanExercisesFromSource(nestedLean, { relPath: 'Nested.lean', maxContextChars: 200 }).exercises[0];
+    assert.match(nestedRes.promptSource, /theorem x : True := \?PROOF/);
+    const promptStripped = stripLeanCommentsAndStrings(nestedRes.promptSource);
+    assert.match(promptStripped, /theorem x : True := \?PROOF/);
+
+    // 11. JS header scanner handles `// /*`, `/* */ /*`, and incomplete multiline import (P2-01, Carbon P2-03)
+    const trickyJs = [
+        'import {',
+        '  alpha,',
+        `} from "./a.js"; // ${'x'.repeat(220)}`,
+        'export function target(v) {',
+        '  const y = v + 1;',
+        '  return y;',
+        '}',
+    ].join('\n');
+    const trickyRes = extractJsTsExercisesFromSource(trickyJs, { relPath: 't.js', maxContextChars: 200 }).exercises[0];
+    assert.doesNotMatch(trickyRes.promptSource, /^import \{\s*\n\/\* \.\.\. omitted/m);
+
+    // 12. Exact line boundary snapping keeps fitting line (P2-02)
+    const padLine = `def pad := 1 -- ${'p'.repeat(200)}\n`;
+    const keepLine = 'def y := 1\n';
+    const thmLine = 'theorem x : True := by trivial';
+    const boundarySrc = `${padLine}${keepLine}${thmLine}`;
+    const boundaryBudget = '-- ... omitted earlier context ...\n'.length + 1 + keepLine.length + 'theorem x : True := ?PROOF'.length;
+    const boundaryRes = extractLeanExercisesFromSource(boundarySrc, { relPath: 'B.lean', maxContextChars: boundaryBudget }).exercises[0];
+    assert.match(boundaryRes.promptSource, /def y := 1/);
+});

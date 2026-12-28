@@ -679,54 +679,109 @@ function isLeanBoundaryLine(rawLine, strippedLine, startBlockDepth) {
  */
 export function buildCompactLeanPromptContext(src, declStartOffset, eqOffset, maxContextChars = 0) {
     const fullPrefix = src.slice(0, eqOffset + 2);
-    if (!maxContextChars || maxContextChars <= 0 || (fullPrefix.length + 8) <= maxContextChars) {
+    const fullPrompt = `${fullPrefix} ?PROOF`;
+    if (!maxContextChars || maxContextChars <= 0 || fullPrompt.length <= maxContextChars) {
         return {
-            promptSource: `${fullPrefix} ?PROOF`,
+            promptSource: fullPrompt,
             resumeContext: fullPrefix,
             compacted: false,
         };
     }
 
     const headerCap = Math.min(4000, Math.floor(maxContextChars * 0.25));
-    let headerEnd = 0;
+    const prefixBeforeDecl = src.slice(0, declStartOffset);
+    const { stripped: strippedPrefix, lineStartBlockDepth } = stripLeanInternal(`${prefixBeforeDecl}\n`);
+    const strippedLines = strippedPrefix.split('\n');
+    let committedHeaderEnd = 0;
     let cursor = 0;
-    let inHeaderBlockComment = false;
+    let lineIdx = 0;
     while (cursor < declStartOffset) {
         const nl = src.indexOf('\n', cursor);
         const lineEnd = nl >= 0 && nl < declStartOffset ? nl + 1 : declStartOffset;
-        const line = src.slice(cursor, lineEnd);
-        const trimmed = line.trim();
+        if (lineEnd > headerCap) break;
+        const depthStart = lineStartBlockDepth[lineIdx] ?? 0;
+        const depthEnd = lineStartBlockDepth[lineIdx + 1] ?? depthStart;
+        const sTrim = (strippedLines[lineIdx] ?? '').trim();
         const isHeaderLine =
-            inHeaderBlockComment ||
-            trimmed === '' ||
-            trimmed.startsWith('--') ||
-            trimmed.startsWith('/-') ||
-            /^(?:import|open|namespace|section|variable)\b/.test(trimmed);
-        if (!isHeaderLine || headerEnd + line.length > headerCap) break;
-        if (trimmed.includes('/-') && !trimmed.includes('-/')) inHeaderBlockComment = true;
-        else if (inHeaderBlockComment && trimmed.includes('-/')) inHeaderBlockComment = false;
-        headerEnd = lineEnd;
+            depthStart > 0 ||
+            sTrim === '' ||
+            /^(?:import|open|namespace|section|variable)\b/.test(sTrim);
+        if (!isHeaderLine) break;
+        if (depthEnd === 0) {
+            committedHeaderEnd = lineEnd;
+        }
         cursor = lineEnd;
+        lineIdx++;
     }
 
-    const header = src.slice(0, headerEnd);
+    const header = src.slice(0, committedHeaderEnd);
     const sigText = src.slice(declStartOffset, eqOffset + 2);
-    const markerBudget = 80;
+    const gapMarkerText = '\n-- ... omitted earlier context ...\n';
+    const markerBudget = gapMarkerText.length + ' ?PROOF'.length;
     const remaining = Math.max(0, maxContextChars - header.length - sigText.length - markerBudget);
-    const rawBeforeStart = Math.max(headerEnd, declStartOffset - remaining);
+    const rawBeforeStart = Math.max(committedHeaderEnd, declStartOffset - remaining);
     let localBeforeStart = rawBeforeStart;
-    if (rawBeforeStart > headerEnd) {
+    if (rawBeforeStart > committedHeaderEnd && src[rawBeforeStart - 1] !== '\n') {
         const nl = src.indexOf('\n', rawBeforeStart);
         localBeforeStart = (nl >= 0 && nl < declStartOffset) ? nl + 1 : declStartOffset;
     }
     const localBefore = src.slice(localBeforeStart, declStartOffset);
-    const gapMarker = localBeforeStart > headerEnd ? '\n-- ... omitted earlier context ...\n' : '';
+    const gapMarker = localBeforeStart > committedHeaderEnd ? gapMarkerText : '';
     const resumeContext = `${header}${gapMarker}${localBefore}${sigText}`;
+    const compactPrompt = `${resumeContext} ?PROOF`;
+    if (compactPrompt.length >= fullPrompt.length) {
+        return {
+            promptSource: fullPrompt,
+            resumeContext: fullPrefix,
+            compacted: false,
+        };
+    }
     return {
-        promptSource: `${resumeContext} ?PROOF`,
+        promptSource: compactPrompt,
         resumeContext,
         compacted: true,
     };
+}
+
+function advanceJsBlockCommentState(rawLine, inBlockComment) {
+    let i = 0;
+    let inComment = inBlockComment;
+    let quote = '';
+    while (i < rawLine.length) {
+        const ch = rawLine[i];
+        const next = rawLine[i + 1] || '';
+        if (inComment) {
+            if (ch === '*' && next === '/') {
+                inComment = false;
+                i += 2;
+                continue;
+            }
+            i++;
+            continue;
+        }
+        if (quote) {
+            if (ch === '\\') {
+                i += 2;
+                continue;
+            }
+            if (ch === quote) quote = '';
+            i++;
+            continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') {
+            quote = ch;
+            i++;
+            continue;
+        }
+        if (ch === '/' && next === '/') break;
+        if (ch === '/' && next === '*') {
+            inComment = true;
+            i += 2;
+            continue;
+        }
+        i++;
+    }
+    return inComment;
 }
 
 /**
@@ -743,70 +798,104 @@ export function buildCompactLeanPromptContext(src, declStartOffset, eqOffset, ma
 export function buildCompactJsPromptContext(src, fnStartOffset, openBraceOffset, closeBraceOffset, maxContextChars = 0) {
     const fullPrefix = src.slice(0, openBraceOffset + 1);
     const fullSuffix = src.slice(closeBraceOffset);
-    if (!maxContextChars || maxContextChars <= 0 || (fullPrefix.length + fullSuffix.length + 16) <= maxContextChars) {
+    const fullPrompt = `${fullPrefix}\n  /* ?IMPL */\n${fullSuffix}`;
+    if (!maxContextChars || maxContextChars <= 0 || fullPrompt.length <= maxContextChars) {
         return {
-            promptSource: `${fullPrefix}\n  /* ?IMPL */\n${fullSuffix}`,
+            promptSource: fullPrompt,
             resumeContext: fullPrefix,
             compacted: false,
         };
     }
 
     const headerCap = Math.min(4000, Math.floor(maxContextChars * 0.25));
-    let headerEnd = 0;
+    const prefixBeforeFn = src.slice(0, fnStartOffset);
+    const strippedPrefix = stripJsCommentsAndStrings(prefixBeforeFn);
+    let committedHeaderEnd = 0;
     let cursor = 0;
-    let inHeaderBlockComment = false;
+    let inBlockComment = false;
+    let inImportStmt = false;
+    let importBraceDepth = 0;
+    let importSawFrom = false;
     while (cursor < fnStartOffset) {
         const nl = src.indexOf('\n', cursor);
         const lineEnd = nl >= 0 && nl < fnStartOffset ? nl + 1 : fnStartOffset;
-        const line = src.slice(cursor, lineEnd);
-        const trimmed = line.trim();
-        const isHeaderLine =
-            inHeaderBlockComment ||
-            trimmed === '' ||
-            trimmed.startsWith('//') ||
-            trimmed.startsWith('/*') ||
-            trimmed.startsWith('*') ||
-            trimmed.startsWith('import ') ||
-            trimmed.startsWith('import{') ||
-            trimmed.startsWith('import*') ||
-            /^export\s+(?:type\s+)?\{[^}]*\}\s+from\b/.test(trimmed) ||
-            /^(?:const|let|var)\s+.*=\s*require\s*\(/.test(trimmed);
-        if (!isHeaderLine || headerEnd + line.length > headerCap) break;
-        if (trimmed.includes('/*') && !trimmed.includes('*/')) inHeaderBlockComment = true;
-        else if (inHeaderBlockComment && trimmed.includes('*/')) inHeaderBlockComment = false;
-        headerEnd = lineEnd;
+        if (lineEnd > headerCap) break;
+        const rawLine = src.slice(cursor, lineEnd);
+        const sLine = strippedPrefix.slice(cursor, lineEnd);
+        const sTrim = sLine.trim();
+        const startedInComment = inBlockComment;
+        const startsImportLike = !startedInComment && !inImportStmt &&
+            /^(?:import\b|export\s+(?:type\s+)?\{|export\s+\*\s+from\b)/.test(sTrim);
+        const startsRequire = !startedInComment && !inImportStmt &&
+            /^(?:const|let|var)\s+.*=\s*require\s*\(/.test(sTrim);
+
+        if (!startedInComment && !inImportStmt && !startsImportLike && !startsRequire && sTrim !== '') {
+            break;
+        }
+
+        inBlockComment = advanceJsBlockCommentState(rawLine, inBlockComment);
+
+        if (startsImportLike || inImportStmt) {
+            inImportStmt = true;
+            for (const ch of sLine) {
+                if (ch === '{') importBraceDepth++;
+                else if (ch === '}') importBraceDepth = Math.max(0, importBraceDepth - 1);
+            }
+            if (/\bfrom\b/.test(sLine)) importSawFrom = true;
+            const rawNoLineComment = rawLine.replace(/\/\/.*$/, '');
+            const closesWithString = importSawFrom && /\bfrom\s*["'`][^"'`]+["'`]\s*;?\s*$/.test(rawNoLineComment);
+            const closesSideEffect = !importSawFrom && /\bimport\s+["'`][^"'`]+["'`]\s*;?\s*$/.test(rawNoLineComment);
+            if (importBraceDepth === 0 && (sLine.includes(';') || closesWithString || closesSideEffect)) {
+                inImportStmt = false;
+                importSawFrom = false;
+            }
+        }
+
+        if (!inBlockComment && !inImportStmt) {
+            committedHeaderEnd = lineEnd;
+        }
         cursor = lineEnd;
     }
 
-    const header = src.slice(0, headerEnd);
+    const header = src.slice(0, committedHeaderEnd);
     const sigText = src.slice(fnStartOffset, openBraceOffset + 1);
-    const markerBudget = 120;
+    const gapMarkerText = '\n/* ... omitted earlier context ... */\n';
+    const trailingMarkerText = '\n/* ... omitted trailing context ... */';
+    const implMarker = '\n  /* ?IMPL */\n';
+    const markerBudget = gapMarkerText.length + trailingMarkerText.length + implMarker.length;
     const remaining = Math.max(0, maxContextChars - header.length - sigText.length - markerBudget);
     const beforeBudget = Math.floor(remaining * 0.7);
     const afterBudget = remaining - beforeBudget;
 
-    const rawBeforeStart = Math.max(headerEnd, fnStartOffset - beforeBudget);
+    const rawBeforeStart = Math.max(committedHeaderEnd, fnStartOffset - beforeBudget);
     let localBeforeStart = rawBeforeStart;
-    if (rawBeforeStart > headerEnd) {
+    if (rawBeforeStart > committedHeaderEnd && src[rawBeforeStart - 1] !== '\n') {
         const nl = src.indexOf('\n', rawBeforeStart);
         localBeforeStart = (nl >= 0 && nl < fnStartOffset) ? nl + 1 : fnStartOffset;
     }
     const localBefore = src.slice(localBeforeStart, fnStartOffset);
-    const gapMarker = localBeforeStart > headerEnd ? '\n/* ... omitted earlier context ... */\n' : '';
+    const gapMarker = localBeforeStart > committedHeaderEnd ? gapMarkerText : '';
 
     const rawAfterEnd = Math.min(src.length, closeBraceOffset + 1 + afterBudget);
     let localAfterEnd = rawAfterEnd;
-    if (rawAfterEnd < src.length) {
+    if (rawAfterEnd < src.length && src[rawAfterEnd] !== '\n') {
         const nl = src.lastIndexOf('\n', rawAfterEnd);
         localAfterEnd = (nl > closeBraceOffset) ? nl : closeBraceOffset + 1;
     }
     const localAfter = src.slice(closeBraceOffset, localAfterEnd);
-    const trailingMarker = localAfterEnd < src.length ? '\n/* ... omitted trailing context ... */' : '';
+    const trailingMarker = localAfterEnd < src.length ? trailingMarkerText : '';
 
     const resumeContext = `${header}${gapMarker}${localBefore}${sigText}`;
-    const promptSource = `${resumeContext}\n  /* ?IMPL */\n${localAfter}${trailingMarker}`;
+    const compactPrompt = `${resumeContext}${implMarker}${localAfter}${trailingMarker}`;
+    if (compactPrompt.length >= fullPrompt.length) {
+        return {
+            promptSource: fullPrompt,
+            resumeContext: fullPrefix,
+            compacted: false,
+        };
+    }
     return {
-        promptSource,
+        promptSource: compactPrompt,
         resumeContext,
         compacted: true,
     };
@@ -2406,8 +2495,8 @@ export function writeVerifiedDatasetJsonl(outPath, rows, {
     const parentDir = path.dirname(resolved);
     const base = path.basename(resolved);
 
-    // Reject existing symlink destinations.
-    if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink()) {
+    // Reject existing (including dangling) symlink destinations.
+    if (fs.lstatSync(resolved, { throwIfNoEntry: false })?.isSymbolicLink()) {
         throw new Error(`Refusing to overwrite symlink destination: ${resolved}`);
     }
 
