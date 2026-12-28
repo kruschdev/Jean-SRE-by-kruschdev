@@ -526,7 +526,7 @@ function main() {
     console.log(`✅ All ${checks.length} training & public release JSONL splits passed with ZERO leaks!`);
 }
 
-const PUBLIC_EXCLUDED_FILE_RE = /(?:_local\.jsonl$|^pr_review_)/i;
+const PUBLIC_EXCLUDED_FILE_RE = /(?:_local\.jsonl$|^pr_review_|pascal[-_]formal)/i;
 
 /**
  * Guard against accidentally bundling strictly local/private training splits
