@@ -75,7 +75,7 @@ const _inMemoryTransitions = [];
 const MAX_LOCAL_TRANSITIONS = 64;
 const SELFGRAPH_QUERY_TIMEOUT_MS = 8_000;
 const SELFGRAPH_TIMEOUT_COOLDOWN_MS = 30_000;
-const BOLT_TIMEOUT_ERROR_RE = /timeout|timed out|exceeded query timeout/i;
+const BOLT_TIMEOUT_ERROR_RE = /timeout|timed out|exceeded query timeout|ETIMEDOUT/i;
 
 function loadHydraEnvFallback() {
     const envPath = path.join(MONOREPO_HYDRASCOPE_DIR, '.env');
@@ -582,7 +582,7 @@ export async function getJeanSelfGraphAdapter() {
     return _activeAdapterPromise;
 }
 
-const BOLT_TRANSIENT_ERROR_RE = /offset.*out of range|socket|closed|ECONN|reset|broken pipe|timeout/i;
+const BOLT_TRANSIENT_ERROR_RE = /offset.*out of range|socket|closed|ECONN|reset|broken pipe|timeout|timed out|exceeded query timeout|ETIMEDOUT/i;
 
 /**
  * Reset the cached Bolt SelfGraph adapter (and best-effort close its underlying socket/pool)
@@ -655,14 +655,25 @@ async function writePgStateRecord(key, record) {
     }
 }
 
-async function withSelfGraphTimeout(promise, timeoutMs = SELFGRAPH_QUERY_TIMEOUT_MS) {
+function swallowNonTransportError(err) {
+    const msg = String(err?.message || err || '');
+    if (BOLT_TIMEOUT_ERROR_RE.test(msg) || BOLT_TRANSIENT_ERROR_RE.test(msg)) {
+        throw err;
+    }
+    return null;
+}
+
+async function withSelfGraphTimeout(promise, timeoutMs = SELFGRAPH_QUERY_TIMEOUT_MS, controller = null) {
     let timer = null;
     try {
         return await Promise.race([
             promise,
             new Promise((_, reject) => {
                 timer = setTimeout(
-                    () => reject(new Error(`SelfGraph query timed out after ${timeoutMs} ms`)),
+                    () => {
+                        controller?.abort();
+                        reject(new Error(`SelfGraph query timed out after ${timeoutMs} ms`));
+                    },
                     timeoutMs
                 );
                 timer.unref?.();
@@ -679,12 +690,12 @@ async function withSelfGraphTimeout(promise, timeoutMs = SELFGRAPH_QUERY_TIMEOUT
  * the high-fanout `jeanmind:core` hub edges or running full-graph PPR scans.
  *
  * @param {object} adapter
- * @param {{ targetProject?: string, projSlug?: string }} [options={}]
- * @returns {Promise<{ entities: Array<object>, relations: Array<object> }>}
+ * @param {{ targetProject?: string, projSlug?: string, signal?: AbortSignal|null }} [options={}]
+ * @returns {Promise<{ entities: Array<object>, relations: Array<object>, resolvedProjectSlug: string|null }>}
  */
 export async function hydrateAnchoredProjectSubgraph(
     adapter,
-    { targetProject = 'fleet', projSlug = 'fleet' } = {}
+    { targetProject = 'fleet', projSlug = 'fleet', signal = null } = {}
 ) {
     const toPlain = (v) => (typeof adapter?.toJsonable === 'function' ? adapter.toJsonable(v) : v);
     const entityMap = new Map();
@@ -701,22 +712,33 @@ export async function hydrateAnchoredProjectSubgraph(
             relMap.set(key, r);
         }
     };
+    const makeResult = (resolvedProjectSlug = null) => ({
+        entities: [...entityMap.values()],
+        relations: [...relMap.values()],
+        resolvedProjectSlug,
+    });
 
-    const coreEnt = toPlain(await adapter.graph.entities.get('jeanmind:core').catch(() => null));
+    if (signal?.aborted) return makeResult(null);
+    const coreEnt = toPlain(await adapter.graph.entities.get('jeanmind:core').catch(swallowNonTransportError));
     if (coreEnt) addEntity(coreEnt);
+    if (signal?.aborted) return makeResult(null);
 
     const normalizedSlug = projSlug && projSlug !== 'fleet'
         ? projSlug
         : (targetProject && targetProject !== 'fleet' ? slugifyId(targetProject, 'fleet') : 'fleet');
     const resolvedSlug = normalizedSlug !== 'fleet'
         ? normalizedSlug
-        : (coreEnt?.properties?.active_project ? slugifyId(coreEnt.properties.active_project, 'fleet') : null);
+        : (coreEnt?.properties?.active_project
+            ? slugifyId(coreEnt.properties.active_project, 'fleet')
+            : (coreEnt ? 'fleet' : null));
 
-    if (resolvedSlug && resolvedSlug !== 'fleet') {
+    if (resolvedSlug) {
         const projId = `projecttarget:${resolvedSlug}`;
-        const projEnt = toPlain(await adapter.graph.entities.get(projId).catch(() => null));
+        if (signal?.aborted) return makeResult(resolvedSlug);
+        const projEnt = toPlain(await adapter.graph.entities.get(projId).catch(swallowNonTransportError));
         if (projEnt) addEntity(projEnt);
 
+        if (signal?.aborted) return makeResult(resolvedSlug);
         const activeRelsPage = toPlain(
             await adapter.graph.relations.list({
                 from_entity: projId,
@@ -726,10 +748,11 @@ export async function hydrateAnchoredProjectSubgraph(
         );
         const conclusionIds = [];
         for (const rel of (activeRelsPage?.items || []).slice(0, 3)) {
-            addRel(rel);
+            if (signal?.aborted) return makeResult(resolvedSlug);
             if (rel?.to_entity) {
-                const concEnt = toPlain(await adapter.graph.entities.get(rel.to_entity).catch(() => null));
+                const concEnt = toPlain(await adapter.graph.entities.get(rel.to_entity).catch(swallowNonTransportError));
                 if (concEnt) {
+                    addRel(rel);
                     addEntity(concEnt);
                     if (!conclusionIds.includes(concEnt.id)) {
                         conclusionIds.push(concEnt.id);
@@ -739,25 +762,26 @@ export async function hydrateAnchoredProjectSubgraph(
         }
 
         for (const cid of conclusionIds.slice(0, 3)) {
+            if (signal?.aborted) return makeResult(resolvedSlug);
             const brickPage = toPlain(
                 await adapter.graph.relations
                     .list({ from_entity: cid, type: 'USES_GOLDEN_BRICK', limit: 5 })
-                    .catch(() => null)
+                    .catch(swallowNonTransportError)
             );
             for (const brel of (brickPage?.items || []).slice(0, 3)) {
-                addRel(brel);
+                if (signal?.aborted) return makeResult(resolvedSlug);
                 if (brel?.to_entity) {
-                    const brickEnt = toPlain(await adapter.graph.entities.get(brel.to_entity).catch(() => null));
-                    if (brickEnt) addEntity(brickEnt);
+                    const brickEnt = toPlain(await adapter.graph.entities.get(brel.to_entity).catch(swallowNonTransportError));
+                    if (brickEnt) {
+                        addRel(brel);
+                        addEntity(brickEnt);
+                    }
                 }
             }
         }
     }
 
-    return {
-        entities: [...entityMap.values()],
-        relations: [...relMap.values()],
-    };
+    return makeResult(resolvedSlug);
 }
 
 /**
@@ -774,6 +798,7 @@ export async function hydrateJeanPersistentState(options = {}) {
 
     let pprEntities = [];
     let pprRelations = [];
+    let resolvedStateSlug = projSlug;
     let activeAdapter = Date.now() < _selfGraphTimeoutCooldownUntil
         ? null
         : await getJeanSelfGraphAdapter();
@@ -783,12 +808,17 @@ export async function hydrateJeanPersistentState(options = {}) {
                 typeof activeAdapter.graph?.entities?.get === 'function' &&
                 typeof activeAdapter.graph?.relations?.list === 'function'
             ) {
+                const ac = new AbortController();
                 const subgraph = await withSelfGraphTimeout(
-                    hydrateAnchoredProjectSubgraph(activeAdapter, { targetProject, projSlug }),
-                    SELFGRAPH_QUERY_TIMEOUT_MS
+                    hydrateAnchoredProjectSubgraph(activeAdapter, { targetProject, projSlug, signal: ac.signal }),
+                    SELFGRAPH_QUERY_TIMEOUT_MS,
+                    ac
                 );
                 pprEntities = Array.isArray(subgraph?.entities) ? subgraph.entities : [];
                 pprRelations = Array.isArray(subgraph?.relations) ? subgraph.relations : [];
+                if (subgraph?.resolvedProjectSlug) {
+                    resolvedStateSlug = subgraph.resolvedProjectSlug;
+                }
             } else {
                 const retrieved = activeAdapter.toJsonable(
                     await withSelfGraphTimeout(
@@ -831,7 +861,8 @@ export async function hydrateJeanPersistentState(options = {}) {
     }
 
     const latestState =
-        (await readPgStateRecord(`project:${projSlug}`)) ||
+        (await readPgStateRecord(`project:${resolvedStateSlug}`)) ||
+        (resolvedStateSlug !== projSlug ? await readPgStateRecord(`project:${projSlug}`) : null) ||
         (await readPgStateRecord('global')) ||
         null;
 

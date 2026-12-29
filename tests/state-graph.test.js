@@ -11,6 +11,7 @@ import {
     commitJeanStateTransition,
     hydrateJeanPersistentState,
     hydrateAnchoredProjectSubgraph,
+    resetStaleSelfGraphAdapter,
     getJeanGraphStatus,
     isCompleteBoltHandshakeResponse,
     wrapSplitSafeBoltHandshake,
@@ -618,13 +619,96 @@ test('hydrateAnchoredProjectSubgraph uses bounded point lookups without expandin
     relationCalls.length = 0;
     const fleetRes = await hydrateAnchoredProjectSubgraph(mockAdapter, { targetProject: 'fleet', projSlug: 'fleet' });
     assert.equal(fleetRes.entities.length, 4);
+    assert.equal(fleetRes.resolvedProjectSlug, 'jean-sre');
     assert.equal(relationCalls.some((c) => c.from_entity === 'jeanmind:core'), false);
+
+    // R01 regression: fleet active conclusion is hydrated when fleet itself is active
+    const fleetOnlyAdapter = {
+        toJsonable: (v) => v,
+        graph: {
+            entities: {
+                get: async (id) => ({
+                    'jeanmind:core': { id: 'jeanmind:core', type: 'JeanMind', name: 'Jean Core', properties: {} },
+                    'projecttarget:fleet': { id: 'projecttarget:fleet', type: 'ProjectTarget', name: 'fleet' },
+                    'stateconclusion:fleet-1': { id: 'stateconclusion:fleet-1', type: 'StateConclusion', name: 'fleet [OPEN]' },
+                }[id] || null),
+            },
+            relations: {
+                list: async (opts) => {
+                    if (opts.from_entity === 'projecttarget:fleet' && opts.type === 'ACTIVE_CONCLUSION_FOR') {
+                        return { items: [{ id: 'rel-f1', from_entity: 'projecttarget:fleet', type: 'ACTIVE_CONCLUSION_FOR', to_entity: 'stateconclusion:fleet-1' }] };
+                    }
+                    return { items: [] };
+                },
+            },
+        },
+    };
+    const fleetOnlyRes = await hydrateAnchoredProjectSubgraph(fleetOnlyAdapter, { targetProject: 'fleet', projSlug: 'fleet' });
+    assert.equal(fleetOnlyRes.resolvedProjectSlug, 'fleet');
+    assert.deepEqual(
+        fleetOnlyRes.entities.map((e) => e.id).sort(),
+        ['jeanmind:core', 'projecttarget:fleet', 'stateconclusion:fleet-1']
+    );
+    assert.equal(fleetOnlyRes.relations.length, 1);
+
+    // R01 regression: timeout and transient Bolt errors propagate instead of being swallowed
+    const timeoutAdapter = {
+        toJsonable: (v) => v,
+        graph: {
+            entities: {
+                get: async () => {
+                    throw new Error('HydraDB server exceeded query timeout');
+                },
+            },
+            relations: { list: async () => ({ items: [] }) },
+        },
+    };
+    await assert.rejects(
+        () => hydrateAnchoredProjectSubgraph(timeoutAdapter, { targetProject: 'fleet', projSlug: 'fleet' }),
+        /exceeded query timeout/i
+    );
+
+    // R01 regression: aborted signal halts sequential lookups immediately
+    const ac = new AbortController();
+    let abortedCalls = 0;
+    const abortAdapter = {
+        toJsonable: (v) => v,
+        graph: {
+            entities: {
+                get: async () => {
+                    abortedCalls += 1;
+                    ac.abort();
+                    return { id: 'jeanmind:core', properties: { active_project: 'jean-sre' } };
+                },
+            },
+            relations: {
+                list: async () => {
+                    abortedCalls += 1;
+                    return { items: [] };
+                },
+            },
+        },
+    };
+    const abortedRes = await hydrateAnchoredProjectSubgraph(abortAdapter, { targetProject: 'fleet', projSlug: 'fleet', signal: ac.signal });
+    assert.equal(abortedCalls, 1, 'aborted signal must stop further graph lookups immediately');
+    assert.equal(abortedRes.relations.length, 0);
+
+    // R01 regression: resetStaleSelfGraphAdapter resets on withSelfGraphTimeout message and ETIMEDOUT
+    for (const errMsg of ['SelfGraph query timed out after 8000 ms', 'connect ETIMEDOUT 127.0.0.1:17688', 'HydraDB server exceeded query timeout']) {
+        let closed = 0;
+        const staleMock = {
+            graph: { close: async () => { closed += 1; } },
+            store: { disconnect: async () => { closed += 1; } },
+        };
+        assert.equal(await resetStaleSelfGraphAdapter(staleMock, new Error(errMsg)), true, `must reset adapter for: ${errMsg}`);
+        assert.equal(closed, 2);
+    }
 
     // Pool configuration and zero-leak guard on added helper slice
     const stateGraphSrc = fs.readFileSync(path.resolve(__dirname, '../src/state-graph.js'), 'utf8');
     assert.ok(stateGraphSrc.includes('maxConnectionPoolSize: 4'), 'must use maxConnectionPoolSize: 4');
     assert.ok(stateGraphSrc.includes('connectionAcquisitionTimeout: 8_000'), 'must use connectionAcquisitionTimeout: 8_000');
-    const sliceStart = stateGraphSrc.indexOf('async function withSelfGraphTimeout');
+    const sliceStart = stateGraphSrc.indexOf('function swallowNonTransportError');
     const sliceEnd = stateGraphSrc.indexOf("/**\n * Hydrate Jean's persistent memory state");
     assert.ok(sliceStart > 0 && sliceEnd > sliceStart, 'must locate added hydration slice');
     assert.deepEqual(scanTextForLeaks(stateGraphSrc.slice(sliceStart, sliceEnd), 'src/state-graph.js#hydration'), []);

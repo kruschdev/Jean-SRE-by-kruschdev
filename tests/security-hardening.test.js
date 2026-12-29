@@ -636,6 +636,73 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
             isNonActionableSweepCard({ id: 'BUG-01', title: 'Uncaught rejection in server/index.js' }),
             false
         );
+        // R01 regressions: clean summary verdict cannot resurrect earlier heading; real defects mentioning clean/false positive stay actionable;
+        // quoted status evidence cannot refute confirmed defects; markdown bold/code verdict formatting is recognized.
+        const resurrectBacklog = [
+            '#### BUG-01: Real stream cancellation bug',
+            '- **Evidence:** `src/cascade.ts:1743`',
+            '',
+            '### 1. SUMMARY TABLE',
+            '| ID | Title | Severity | Effort |',
+            '|---|---|---|---|',
+            '| BUG-01 | Verified clean | P1 | S |',
+        ].join('\n');
+        assert.deepStrictEqual(parseMasterBacklogCards(resurrectBacklog), []);
+
+        const realCleanTitlesBacklog = [
+            '### 1. SUMMARY TABLE',
+            '| ID | Title | Severity | Effort |',
+            '|---|---|---|---|',
+            '| BUG-02 | Certified clean spans survive source edits | P1 | S |',
+            '| BUG-03 | Verified clean shutdown fails under SIGTERM | P1 | S |',
+            '| BUG-04 | False positive on ignored paths | P2 | S |',
+        ].join('\n');
+        assert.deepStrictEqual(
+            parseMasterBacklogCards(realCleanTitlesBacklog).map((c) => c.id).sort(),
+            ['BUG-02', 'BUG-03', 'BUG-04']
+        );
+        assert.strictEqual(
+            isNonActionableSweepCard({ id: 'BUG-02', title: 'Certified clean spans survive source edits' }),
+            false
+        );
+        assert.strictEqual(
+            isNonActionableSweepCard({ id: 'BUG-04', title: 'False positive on ignored paths' }),
+            false
+        );
+
+        const quotedEvidenceBacklog = [
+            '### 1. SUMMARY TABLE',
+            '| ID | Title | Severity | Effort |',
+            '|---|---|---|---|',
+            '| BUG-05 | Scan reports success on failure | P1 | S |',
+            '',
+            '#### BUG-05: Scan reports success on failure',
+            '- **Status:** Confirmed',
+            '- **Evidence:** UI displays `Status: Verified clean` when the scan fails.',
+        ].join('\n');
+        assert.deepStrictEqual(parseMasterBacklogCards(quotedEvidenceBacklog).map((c) => c.id), ['BUG-05']);
+
+        for (const fieldLine of [
+            '- **Verdict**: Verified clean',
+            '- **Status:** **Certified clean**',
+            '- **Verdict:** `Verified clean`',
+            '- **Status:** **REFUTED**',
+        ]) {
+            const mdVerdictBacklog = [
+                '#### ARCH-09: Check timeout path',
+                fieldLine,
+                '- **Evidence:** `src/index.js:1-10`',
+            ].join('\n');
+            assert.deepStrictEqual(
+                parseMasterBacklogCards(mdVerdictBacklog),
+                [],
+                `expected markdown verdict line to refute card: ${fieldLine}`
+            );
+            assert.strictEqual(
+                isNonActionableSweepCard({ id: 'ARCH-09', title: 'Check timeout path', body: fieldLine }),
+                true
+            );
+        }
 
         const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-orient-trim-'));
         try {

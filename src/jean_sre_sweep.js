@@ -3349,13 +3349,13 @@ function isSelfRefutedCard({ title = '', fixSummary = '', body = '' } = {}) {
     const cleanTitle = String(title || '').trim();
     const cleanFix = String(fixSummary || '').trim();
     const cleanBody = String(body || '');
-    if (/^(?:none|clean[_\s-]*pass|(?:certified|verified)\s+clean\b|no\s+(?:verified|actionable|confirmed)\s+(?:bugs?|defects?|issues?|findings?)\b)/i.test(cleanTitle)) {
+    if (/^(?:none|clean[_\s-]*pass|refuted(?:\s+(?:by|on|in|as|after|via|under)\b|\s*[.,;:)!—-]|$)|false[\s_-]*positive(?:\s*(?:[.,;:)!—-]|$)|\s+(?:confirmed|refuted|verified|in|from|by)\b)|(?:certified|verified)\s+clean(?:\s+(?:by|on|in|for|via|under|with|after|sweep|pass|cycle)\b|\s*[.,;:)!—-]|$)|no\s+(?:verified|actionable|confirmed)\s+(?:bugs?|defects?|issues?|findings?)\b)/i.test(cleanTitle)) {
         return true;
     }
-    if (/\b(?:status|verdict)\s*:\s*\*{0,2}\s*(?:refuted|false[\s_-]*positive|not\s+a\s+(?:bug|defect|flaw|vulnerability)|clean[_\s-]*pass|(?:certified|verified)\s+clean|working\s+as\s+(?:intended|designed))\b/i.test(cleanBody)) {
+    if (/^[ \t]*(?:[-*+][ \t]+)?\*{0,2}(?:status|verdict)\*{0,2}[ \t]*:\*{0,2}[ \t]*\*{0,2}[ \t]*`?[ \t]*(?:refuted|false[\s_-]*positive|not\s+a\s+(?:bug|defect|flaw|vulnerability)|clean[_\s-]*pass|(?:certified|verified)\s+clean|working\s+as\s+(?:intended|designed))\b/im.test(cleanBody)) {
         return true;
     }
-    if (/\bstatus\s*:\s*\*{0,2}\s*confirmed\b[^\n]*(?:\bintentional\b|\bworking\s+as\s+(?:intended|designed)\b)/i.test(cleanBody)) {
+    if (/^[ \t]*(?:[-*+][ \t]+)?\*{0,2}status\*{0,2}[ \t]*:\*{0,2}[ \t]*\*{0,2}[ \t]*`?[ \t]*confirmed\b[^\n]*(?:\bintentional\b|\bworking\s+as\s+(?:intended|designed)\b)/im.test(cleanBody)) {
         return true;
     }
     if (/^(?:status\s*:[^;.\n]+[;.\s]+)?(?:none(?:\s+(?:needed|required))?|n\/a|no\s+(?:code\s+)?(?:action|fix|changes?|remediation|modifications?)\s+(?:is\s+)?(?:needed|required|necessary)|not\s+a\s+(?:security\s+)?(?:flaw|bug|defect|vulnerability)|keep\s+(?:as[\s-]*is|current\s+(?:behavior|implementation)))\b/i.test(cleanFix)) {
@@ -3379,6 +3379,7 @@ function parseMasterBacklogCards(backlogText) {
     const scanText = stripNonDefectBacklogSections(rawText);
     const rowRegex = /\|\s*[*`[]*([A-Z]{2,8}-\d{1,3})[\]*`]*\s*\|\s*([^|]+)\|\s*[*`]*?(P[0-3])[*`]*\s*\|\s*[*`]*([SMLX]{1,2})[*`]*\s*\|/gi;
     let allowedIds = null;
+    const refutedSummaryIds = new Set();
     let m;
 
     // 1. Seed from Referee `### 1. SUMMARY TABLE` when present; otherwise seed from any summary table rows
@@ -3389,7 +3390,10 @@ function parseMasterBacklogCards(backlogText) {
             if (id.startsWith('STALE-')) continue;
             const title = m[2].replace(/^\*\*|\*\*$/g, '').trim();
             summaryIds.add(id);
-            if (isSelfRefutedCard({ title })) continue;
+            if (isSelfRefutedCard({ title })) {
+                refutedSummaryIds.add(id);
+                continue;
+            }
             cards.set(id, {
                 id,
                 title,
@@ -3428,6 +3432,7 @@ function parseMasterBacklogCards(backlogText) {
         const id = m[1].trim().toUpperCase();
         if (id.startsWith('STALE-')) continue;
         if (allowedIds && !allowedIds.has(id)) continue;
+        if (refutedSummaryIds.has(id)) continue;
         const existing = cards.get(id) || {};
         const headingTitle = (m[2] || '').trim();
         const body = m[3] || '';
