@@ -3349,13 +3349,18 @@ function isSelfRefutedCard({ title = '', fixSummary = '', body = '' } = {}) {
     const cleanTitle = String(title || '').trim();
     const cleanFix = String(fixSummary || '').trim();
     const cleanBody = String(body || '');
-    if (/^(?:none|clean[_\s-]*pass|refuted(?:\s+(?:by|on|in|as|after|via|under)\b|\s*[.,;:)!—-]|$)|false[\s_-]*positive(?:\s*(?:[.,;:)!—-]|$)|\s+(?:confirmed|refuted|verified|in|from|by)\b)|(?:certified|verified)\s+clean(?:\s+(?:by|on|in|for|via|under|with|after|sweep|pass|cycle)\b|\s*[.,;:)!—-]|$)|no\s+(?:verified|actionable|confirmed)\s+(?:bugs?|defects?|issues?|findings?)\b)/i.test(cleanTitle)) {
+    if (/^(?:none\b|clean[_\s-]*pass\b|refuted(?:\s+(?:by|on|as|after|via|under)\b|\s*[.,;:)!—]|\s+-(?:\s|$)|$)|false[\s_-]*positive(?:\s*(?:[.,;:)!—]|$)|\s+-(?:\s|$)|\s+(?:confirmed|refuted|verified)\b)|(?:certified|verified)\s+clean(?:\s+(?:by|on|in|for|via|under|with|after|sweep|pass|cycle)\b|\s*[.,;:()!—]|\s+-(?:\s|$)|$)|no\s+(?:verified|actionable|confirmed)\s+(?:bugs?|defects?|issues?|findings?)\b)/i.test(cleanTitle)) {
         return true;
     }
     if (/^[ \t]*(?:[-*+][ \t]+)?\*{0,2}(?:status|verdict)\*{0,2}[ \t]*:\*{0,2}[ \t]*\*{0,2}[ \t]*`?[ \t]*(?:refuted|false[\s_-]*positive|not\s+a\s+(?:bug|defect|flaw|vulnerability)|clean[_\s-]*pass|(?:certified|verified)\s+clean|working\s+as\s+(?:intended|designed))\b/im.test(cleanBody)) {
         return true;
     }
-    if (/^[ \t]*(?:[-*+][ \t]+)?\*{0,2}status\*{0,2}[ \t]*:\*{0,2}[ \t]*\*{0,2}[ \t]*`?[ \t]*confirmed\b[^\n]*(?:\bintentional\b|\bworking\s+as\s+(?:intended|designed)\b)/im.test(cleanBody)) {
+    const confirmedDispositionLine = cleanBody.match(/^[ \t]*(?:[-*+][ \t]+)?\*{0,2}status\*{0,2}[ \t]*:\*{0,2}[ \t]*\*{0,2}[ \t]*`?[ \t]*confirmed\b[^\n]*/im);
+    if (
+        confirmedDispositionLine
+        && /\b(?:intentional|working\s+as\s+(?:intended|designed))\b/i.test(confirmedDispositionLine[0])
+        && !/\b(?:not|never|isn't|wasn't|no\s+longer)\b[^\n.,;)]{0,24}\b(?:intentional|working\s+as\s+(?:intended|designed))\b/i.test(confirmedDispositionLine[0])
+    ) {
         return true;
     }
     if (/^(?:status\s*:[^;.\n]+[;.\s]+)?(?:none(?:\s+(?:needed|required))?|n\/a|no\s+(?:code\s+)?(?:action|fix|changes?|remediation|modifications?)\s+(?:is\s+)?(?:needed|required|necessary)|not\s+a\s+(?:security\s+)?(?:flaw|bug|defect|vulnerability)|keep\s+(?:as[\s-]*is|current\s+(?:behavior|implementation)))\b/i.test(cleanFix)) {

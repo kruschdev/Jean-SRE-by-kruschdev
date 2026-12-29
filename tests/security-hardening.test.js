@@ -682,6 +682,62 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
         ].join('\n');
         assert.deepStrictEqual(parseMasterBacklogCards(quotedEvidenceBacklog).map((c) => c.id), ['BUG-05']);
 
+        // R02 regressions: ambiguous 'False positive in/from ...' and negated Confirmed status lines remain actionable.
+        const falsePosBugBacklog = [
+            '### 1. SUMMARY TABLE',
+            '| ID | Title | Severity | Effort |',
+            '|---|---|---|---|',
+            '| BUG-10 | False positive in path matcher blocks valid builds | P1 | S |',
+            '',
+            '#### BUG-10: False positive in path matcher blocks valid builds',
+            '- **Status:** Confirmed',
+        ].join('\n');
+        assert.deepStrictEqual(parseMasterBacklogCards(falsePosBugBacklog).map((c) => c.id), ['BUG-10']);
+        assert.strictEqual(
+            isNonActionableSweepCard({ id: 'BUG-10', title: 'False positive in path matcher blocks valid builds', body: '- **Status:** Confirmed' }),
+            false
+        );
+
+        for (const negatedStatus of [
+            '- **Status**: Confirmed, not working as designed',
+            '- **Status:** **Confirmed** (not intentional)',
+        ]) {
+            const negBacklog = [
+                '#### BUG-11: Wrong fallback branch',
+                negatedStatus,
+                '- **Evidence:** `src/index.js:1-10`',
+            ].join('\n');
+            assert.deepStrictEqual(
+                parseMasterBacklogCards(negBacklog).map((c) => c.id),
+                ['BUG-11'],
+                `negated status line must stay actionable: ${negatedStatus}`
+            );
+        }
+
+        // R02 regression: punctuation-terminated clean fixSummary verdicts match on isNonActionableSweepCard
+        for (const cleanFix of [
+            'Verified clean.',
+            'Certified clean.',
+            'Verified clean!',
+            'Verified clean — no defect',
+            'Certified clean: already fixed',
+            'Verified clean (no defect)',
+        ]) {
+            assert.strictEqual(
+                isNonActionableSweepCard({ id: 'ARCH-10', title: 'Check timeout path', fixSummary: cleanFix }),
+                true,
+                `expected fixSummary verdict to filter card: ${cleanFix}`
+            );
+        }
+        assert.strictEqual(
+            isNonActionableSweepCard({ id: 'BUG-12', title: 'Check timeout path', fixSummary: 'Verified clean shutdown fails under SIGTERM' }),
+            false
+        );
+        assert.strictEqual(
+            isNonActionableSweepCard({ id: 'BUG-13', title: 'Scan reports success on failure', body: '- **Status:** Confirmed\n- **Evidence:** UI displays `Status: Verified clean`' }),
+            false
+        );
+
         for (const fieldLine of [
             '- **Verdict**: Verified clean',
             '- **Status:** **Certified clean**',
