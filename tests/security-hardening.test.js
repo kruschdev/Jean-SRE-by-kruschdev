@@ -609,5 +609,114 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
             fs.rmSync(tmpRoot, { recursive: true, force: true });
         }
     });
+
+    test('parseMasterBacklogCards and local-sweep-extension drop certified-clean cards and keep 0_ORIENTATION under 1400 chars', async () => {
+        const { parseMasterBacklogCards } = await import('../src/jean_sre_sweep.js');
+        const backlog = [
+            '### 1. SUMMARY TABLE',
+            '| ID | Title | Severity | Effort |',
+            '|---|---|---|---|',
+            '| ARCH-01 | Certified clean by live source verification. | P2 | S |',
+        ].join('\n');
+        assert.deepStrictEqual(parseMasterBacklogCards(backlog), []);
+
+        const extUrl = new URL('../.agent/local-sweep-extension.mjs', import.meta.url);
+        if (!fs.existsSync(extUrl)) {
+            return;
+        }
+        const os = await import('node:os');
+        const path = await import('node:path');
+        const { beforeThinker, afterImplementer, isNonActionableSweepCard, clearSweepExtensionCaches } = await import(extUrl.href);
+
+        assert.strictEqual(
+            isNonActionableSweepCard({ id: 'ARCH-01', title: 'Certified clean by live source verification.' }),
+            true
+        );
+        assert.strictEqual(
+            isNonActionableSweepCard({ id: 'BUG-01', title: 'Uncaught rejection in server/index.js' }),
+            false
+        );
+
+        const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'jean-orient-trim-'));
+        try {
+            fs.mkdirSync(path.join(tmpRoot, 'src'), { recursive: true });
+            const srcLines = Array.from({ length: 30 }, (_, i) => `export const item_${i} = 'value_${i}_padding_text';`).join('\n');
+            fs.writeFileSync(path.join(tmpRoot, 'src', 'index.js'), srcLines, 'utf8');
+            const telemetryPath = path.join(tmpRoot, 'telemetry.jsonl');
+            const avoidDupRule = 'Never emit the same tool call twice inside one plan (especially krusch_context_retrieve); issue distinct read, symbol, or semantic search calls per slot.';
+            const unindexedRule = 'If search_symbols or dependency_graph returns MCP -32602 Repository not found, stop dispatching krusch-git for that repo and use local read_file spans or grep instead.';
+            const longPeek = srcLines.slice(0, 600);
+
+            clearSweepExtensionCaches();
+            const block = await beforeThinker({
+                cycle: 201,
+                targetProject: 'demo-orient',
+                projectPath: tmpRoot,
+                phase: '0_ORIENTATION',
+                inflightBlock: 'Review `src/index.js:1-25`',
+                telemetryLogPath: telemetryPath,
+                callTool: async (toolName) => {
+                    if (toolName === 'symwal_bundle') {
+                        return JSON.stringify({
+                            ok: true,
+                            data: {
+                                indexed_symbols: 120,
+                                indexed_call_edges: 480,
+                                query_ms: 12.1,
+                                persistent_model_guardrails: [
+                                    { pattern_key: 'unindexed_git_repo_fallback', scope: '*', rule: unindexedRule },
+                                    { pattern_key: 'avoid_duplicate_plan_commands', scope: '*', rule: avoidDupRule },
+                                ],
+                                matched_skill_playbooks: ['Use bounded reads across src/ entrypoints before auditing deeper modules and verify every referenced symbol.'],
+                                active_ticket: { ticket_id: 58, spec: 'BUG-01 (P1): Fix timeout handling and retry logic in src/index.js:1-25 across concurrent HTTP calls with bounded backoff.' },
+                                superseded_tombstones: [
+                                    {
+                                        ticket_id: 42,
+                                        prior_spec: 'ARCH-02@src/index.js:10-30 | work_items: ARCH-02@src/index.js:10-30',
+                                        why_superseded_DO_NOT_REPEAT: 'Refuted by live source verification and full test suite pass on Node 22 runtime.',
+                                    },
+                                ],
+                                certified_spans: ['src/index.js:1-20 (CLEAN_PASS sweep cycle 200)'],
+                                ppr_bridge_symbols: [
+                                    'src/index.js:1-20 | bootstrapServer -> function bootstrapServer()',
+                                    'src/config.js:1-15 | loadConfig -> function loadConfig()',
+                                ],
+                                source_matches: ['src/index.js:1-20 | item_0 -> export const item_0'],
+                                already_shown_in_prior_init: ['src/old.js:1-15', 'src/legacy.js:5-30'],
+                                auto_peek: { 'src/index.js:1-25': longPeek },
+                            },
+                        });
+                    }
+                    return JSON.stringify({ ok: true, data: {} });
+                },
+            });
+
+            assert.ok(block.length <= 1400, `Expected 0_ORIENTATION <= 1400 chars, got ${block.length}:\n${block}`);
+            assert.ok(block.includes(avoidDupRule), '0_ORIENTATION must keep full 153-char avoid_duplicate_plan_commands rule intact');
+            assert.ok(block.includes('- **PPR:** '), '0_ORIENTATION must retain PPR line');
+            assert.ok(block.includes('- **Certified Clean:** '), '0_ORIENTATION must retain Certified Clean line');
+
+            const ticketCalls = [];
+            await afterImplementer({
+                cycle: 202,
+                targetProject: 'demo-orient',
+                projectPath: tmpRoot,
+                phase: '2_MASTER_BACKLOG',
+                isSynthesisPhase: true,
+                isCleanPass: false,
+                cards: [{ id: 'ARCH-01', title: 'Certified clean by live source verification.', severity: 'P2', evidence: 'src/index.js:1-20' }],
+                telemetryLogPath: telemetryPath,
+                callTool: async (toolName, args) => {
+                    if (toolName === 'symwal_ticket') ticketCalls.push(args);
+                    return JSON.stringify({ ok: true, data: { certified: 'src/index.js:1-20', active_ticket: null } });
+                },
+            });
+            assert.strictEqual(ticketCalls.length, 1);
+            assert.strictEqual(ticketCalls[0].action, 'certify', 'afterImplementer must certify instead of writing a defect ticket for certified-clean cards');
+        } finally {
+            clearSweepExtensionCaches();
+            fs.rmSync(tmpRoot, { recursive: true, force: true });
+        }
+    });
 });
 

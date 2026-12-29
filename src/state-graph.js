@@ -70,8 +70,12 @@ let _selfGraphSdk = undefined;
 let _boltHandshakePatched = false;
 let _activeAdapterPromise = null;
 let _activeAdapterInstance = null;
+let _selfGraphTimeoutCooldownUntil = 0;
 const _inMemoryTransitions = [];
 const MAX_LOCAL_TRANSITIONS = 64;
+const SELFGRAPH_QUERY_TIMEOUT_MS = 8_000;
+const SELFGRAPH_TIMEOUT_COOLDOWN_MS = 30_000;
+const BOLT_TIMEOUT_ERROR_RE = /timeout|timed out|exceeded query timeout/i;
 
 function loadHydraEnvFallback() {
     const envPath = path.join(MONOREPO_HYDRASCOPE_DIR, '.env');
@@ -530,9 +534,9 @@ export async function getJeanSelfGraphAdapter() {
             const initOnce = async () => {
                 const store = new HydraDBStore(boltUrl, {
                     auth: ['neo4j', boltToken],
-                    maxConnectionPoolSize: 1,
+                    maxConnectionPoolSize: 4,
                     maxConnectionLifetime: 60 * 60 * 1000,
-                    connectionAcquisitionTimeout: 30_000,
+                    connectionAcquisitionTimeout: 8_000,
                 });
                 const graph = new SelfGraph(store, {
                     namespace,
@@ -651,6 +655,111 @@ async function writePgStateRecord(key, record) {
     }
 }
 
+async function withSelfGraphTimeout(promise, timeoutMs = SELFGRAPH_QUERY_TIMEOUT_MS) {
+    let timer = null;
+    try {
+        return await Promise.race([
+            promise,
+            new Promise((_, reject) => {
+                timer = setTimeout(
+                    () => reject(new Error(`SelfGraph query timed out after ${timeoutMs} ms`)),
+                    timeoutMs
+                );
+                timer.unref?.();
+            }),
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
+    }
+}
+
+/**
+ * Hydrate anchored project context from SelfGraph via bounded point lookups
+ * (`entities.get` + `relations.list` on `projecttarget:<slug>`) without expanding
+ * the high-fanout `jeanmind:core` hub edges or running full-graph PPR scans.
+ *
+ * @param {object} adapter
+ * @param {{ targetProject?: string, projSlug?: string }} [options={}]
+ * @returns {Promise<{ entities: Array<object>, relations: Array<object> }>}
+ */
+export async function hydrateAnchoredProjectSubgraph(
+    adapter,
+    { targetProject = 'fleet', projSlug = 'fleet' } = {}
+) {
+    const toPlain = (v) => (typeof adapter?.toJsonable === 'function' ? adapter.toJsonable(v) : v);
+    const entityMap = new Map();
+    const relMap = new Map();
+    const addEntity = (e) => {
+        if (e && typeof e === 'object' && e.id && !entityMap.has(e.id)) {
+            entityMap.set(e.id, e);
+        }
+    };
+    const addRel = (r) => {
+        if (!r || typeof r !== 'object') return;
+        const key = r.id || `${r.from_entity}|${r.type}|${r.to_entity}`;
+        if (!relMap.has(key)) {
+            relMap.set(key, r);
+        }
+    };
+
+    const coreEnt = toPlain(await adapter.graph.entities.get('jeanmind:core').catch(() => null));
+    if (coreEnt) addEntity(coreEnt);
+
+    const normalizedSlug = projSlug && projSlug !== 'fleet'
+        ? projSlug
+        : (targetProject && targetProject !== 'fleet' ? slugifyId(targetProject, 'fleet') : 'fleet');
+    const resolvedSlug = normalizedSlug !== 'fleet'
+        ? normalizedSlug
+        : (coreEnt?.properties?.active_project ? slugifyId(coreEnt.properties.active_project, 'fleet') : null);
+
+    if (resolvedSlug && resolvedSlug !== 'fleet') {
+        const projId = `projecttarget:${resolvedSlug}`;
+        const projEnt = toPlain(await adapter.graph.entities.get(projId).catch(() => null));
+        if (projEnt) addEntity(projEnt);
+
+        const activeRelsPage = toPlain(
+            await adapter.graph.relations.list({
+                from_entity: projId,
+                type: 'ACTIVE_CONCLUSION_FOR',
+                limit: 5,
+            })
+        );
+        const conclusionIds = [];
+        for (const rel of (activeRelsPage?.items || []).slice(0, 3)) {
+            addRel(rel);
+            if (rel?.to_entity) {
+                const concEnt = toPlain(await adapter.graph.entities.get(rel.to_entity).catch(() => null));
+                if (concEnt) {
+                    addEntity(concEnt);
+                    if (!conclusionIds.includes(concEnt.id)) {
+                        conclusionIds.push(concEnt.id);
+                    }
+                }
+            }
+        }
+
+        for (const cid of conclusionIds.slice(0, 3)) {
+            const brickPage = toPlain(
+                await adapter.graph.relations
+                    .list({ from_entity: cid, type: 'USES_GOLDEN_BRICK', limit: 5 })
+                    .catch(() => null)
+            );
+            for (const brel of (brickPage?.items || []).slice(0, 3)) {
+                addRel(brel);
+                if (brel?.to_entity) {
+                    const brickEnt = toPlain(await adapter.graph.entities.get(brel.to_entity).catch(() => null));
+                    if (brickEnt) addEntity(brickEnt);
+                }
+            }
+        }
+    }
+
+    return {
+        entities: [...entityMap.values()],
+        relations: [...relMap.values()],
+    };
+}
+
 /**
  * Hydrate Jean's persistent memory state and PPR conclusions from HydraDB + SelfGraph + kruschdb
  * BEFORE routing a turn to any GPU compute chair.
@@ -665,25 +774,51 @@ export async function hydrateJeanPersistentState(options = {}) {
 
     let pprEntities = [];
     let pprRelations = [];
-    let activeAdapter = await getJeanSelfGraphAdapter();
+    let activeAdapter = Date.now() < _selfGraphTimeoutCooldownUntil
+        ? null
+        : await getJeanSelfGraphAdapter();
     for (let attempt = 0; attempt < 2 && activeAdapter; attempt++) {
         try {
-            const retrieved = activeAdapter.toJsonable(
-                await activeAdapter.graph.retrieve(`${targetProject} ${query}`.slice(0, 200), {
-                    strategy: 'ppr',
-                    budget_tokens: 650,
-                    depth: 3,
-                })
-            );
-            pprEntities = Array.isArray(retrieved?.subgraph?.entities)
-                ? retrieved.subgraph.entities
-                : [];
-            pprRelations = Array.isArray(retrieved?.subgraph?.relations)
-                ? retrieved.subgraph.relations
-                : [];
+            if (
+                typeof activeAdapter.graph?.entities?.get === 'function' &&
+                typeof activeAdapter.graph?.relations?.list === 'function'
+            ) {
+                const subgraph = await withSelfGraphTimeout(
+                    hydrateAnchoredProjectSubgraph(activeAdapter, { targetProject, projSlug }),
+                    SELFGRAPH_QUERY_TIMEOUT_MS
+                );
+                pprEntities = Array.isArray(subgraph?.entities) ? subgraph.entities : [];
+                pprRelations = Array.isArray(subgraph?.relations) ? subgraph.relations : [];
+            } else {
+                const retrieved = activeAdapter.toJsonable(
+                    await withSelfGraphTimeout(
+                        activeAdapter.graph.retrieve(`${targetProject} ${query}`.slice(0, 200), {
+                            strategy: 'ppr',
+                            budget_tokens: 650,
+                            depth: 1,
+                            k: 5,
+                            max_nodes: 12,
+                            skip_hubs: true,
+                        }),
+                        SELFGRAPH_QUERY_TIMEOUT_MS
+                    )
+                );
+                pprEntities = Array.isArray(retrieved?.subgraph?.entities)
+                    ? retrieved.subgraph.entities
+                    : [];
+                pprRelations = Array.isArray(retrieved?.subgraph?.relations)
+                    ? retrieved.subgraph.relations
+                    : [];
+            }
             break;
         } catch (err) {
             const msg = String(err?.message || err || '');
+            if (BOLT_TIMEOUT_ERROR_RE.test(msg)) {
+                _selfGraphTimeoutCooldownUntil = Date.now() + SELFGRAPH_TIMEOUT_COOLDOWN_MS;
+                console.warn(`[JeanStateGraph] SelfGraph PPR retrieve warning: ${msg}`);
+                await resetStaleSelfGraphAdapter(activeAdapter, err);
+                break;
+            }
             if (attempt === 0 && BOLT_TRANSIENT_ERROR_RE.test(msg)) {
                 await resetStaleSelfGraphAdapter(activeAdapter, err);
                 activeAdapter = await getJeanSelfGraphAdapter();

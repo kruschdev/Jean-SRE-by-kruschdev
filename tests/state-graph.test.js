@@ -10,6 +10,7 @@ import {
     extractStructuredJeanConclusion,
     commitJeanStateTransition,
     hydrateJeanPersistentState,
+    hydrateAnchoredProjectSubgraph,
     getJeanGraphStatus,
     isCompleteBoltHandshakeResponse,
     wrapSplitSafeBoltHandshake,
@@ -564,4 +565,67 @@ test('patchNeo4jBoltSplitHandshake is idempotent and returns boolean without thr
     if (hasHydrascopeDriver) {
         assert.equal(first, true);
     }
+});
+
+test('hydrateAnchoredProjectSubgraph uses bounded point lookups without expanding jeanmind:core hub edges', async () => {
+    const entityCalls = [];
+    const relationCalls = [];
+    const entities = {
+        'jeanmind:core': { id: 'jeanmind:core', type: 'JeanMind', name: 'Jean Core', properties: { active_project: 'jean-sre' } },
+        'projecttarget:jean-sre': { id: 'projecttarget:jean-sre', type: 'ProjectTarget', name: 'jean-sre', properties: { last_phase: '1.6_STRUCTURAL_STRESS_TEST' } },
+        'stateconclusion:jean-sre-abc': { id: 'stateconclusion:jean-sre-abc', type: 'StateConclusion', name: 'jean-sre [1.6]: ok', properties: { summary: 'All clear' } },
+        'goldenbrick:ledger-audit-sealer': { id: 'goldenbrick:ledger-audit-sealer', type: 'GoldenBrick', name: 'ledger-audit-sealer' },
+    };
+    const mockAdapter = {
+        toJsonable: (v) => v,
+        graph: {
+            entities: {
+                get: async (id) => {
+                    entityCalls.push(id);
+                    return entities[id] || null;
+                },
+            },
+            relations: {
+                list: async (opts) => {
+                    relationCalls.push(opts);
+                    if (opts.from_entity === 'jeanmind:core') {
+                        throw new Error('Must never expand mega-hub jeanmind:core edges');
+                    }
+                    if (opts.from_entity === 'projecttarget:jean-sre' && opts.type === 'ACTIVE_CONCLUSION_FOR') {
+                        return { items: [{ id: 'rel-1', from_entity: 'projecttarget:jean-sre', type: 'ACTIVE_CONCLUSION_FOR', to_entity: 'stateconclusion:jean-sre-abc' }] };
+                    }
+                    if (opts.from_entity === 'stateconclusion:jean-sre-abc' && opts.type === 'USES_GOLDEN_BRICK') {
+                        return { items: [{ id: 'rel-2', from_entity: 'stateconclusion:jean-sre-abc', type: 'USES_GOLDEN_BRICK', to_entity: 'goldenbrick:ledger-audit-sealer' }] };
+                    }
+                    return { items: [] };
+                },
+            },
+        },
+    };
+
+    const res = await hydrateAnchoredProjectSubgraph(mockAdapter, { targetProject: 'jean-sre', projSlug: 'jean-sre' });
+    assert.deepEqual(
+        res.entities.map((e) => e.id).sort(),
+        ['goldenbrick:ledger-audit-sealer', 'jeanmind:core', 'projecttarget:jean-sre', 'stateconclusion:jean-sre-abc']
+    );
+    assert.equal(res.relations.length, 2);
+    assert.equal(relationCalls.some((c) => c.from_entity === 'jeanmind:core'), false);
+    assert.ok(entityCalls.includes('projecttarget:jean-sre'));
+    assert.ok(entityCalls.includes('stateconclusion:jean-sre-abc'));
+    assert.ok(entityCalls.includes('goldenbrick:ledger-audit-sealer'));
+
+    // targetProject: 'fleet' resolves active_project from jeanmind:core
+    relationCalls.length = 0;
+    const fleetRes = await hydrateAnchoredProjectSubgraph(mockAdapter, { targetProject: 'fleet', projSlug: 'fleet' });
+    assert.equal(fleetRes.entities.length, 4);
+    assert.equal(relationCalls.some((c) => c.from_entity === 'jeanmind:core'), false);
+
+    // Pool configuration and zero-leak guard on added helper slice
+    const stateGraphSrc = fs.readFileSync(path.resolve(__dirname, '../src/state-graph.js'), 'utf8');
+    assert.ok(stateGraphSrc.includes('maxConnectionPoolSize: 4'), 'must use maxConnectionPoolSize: 4');
+    assert.ok(stateGraphSrc.includes('connectionAcquisitionTimeout: 8_000'), 'must use connectionAcquisitionTimeout: 8_000');
+    const sliceStart = stateGraphSrc.indexOf('async function withSelfGraphTimeout');
+    const sliceEnd = stateGraphSrc.indexOf("/**\n * Hydrate Jean's persistent memory state");
+    assert.ok(sliceStart > 0 && sliceEnd > sliceStart, 'must locate added hydration slice');
+    assert.deepEqual(scanTextForLeaks(stateGraphSrc.slice(sliceStart, sliceEnd), 'src/state-graph.js#hydration'), []);
 });

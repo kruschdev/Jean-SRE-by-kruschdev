@@ -3349,10 +3349,10 @@ function isSelfRefutedCard({ title = '', fixSummary = '', body = '' } = {}) {
     const cleanTitle = String(title || '').trim();
     const cleanFix = String(fixSummary || '').trim();
     const cleanBody = String(body || '');
-    if (/^(?:none|clean[_\s-]*pass|no\s+(?:verified|actionable|confirmed)\s+(?:bugs?|defects?|issues?|findings?)\b)/i.test(cleanTitle)) {
+    if (/^(?:none|clean[_\s-]*pass|(?:certified|verified)\s+clean\b|no\s+(?:verified|actionable|confirmed)\s+(?:bugs?|defects?|issues?|findings?)\b)/i.test(cleanTitle)) {
         return true;
     }
-    if (/\b(?:status|verdict)\s*:\s*\*{0,2}\s*(?:refuted|false[\s_-]*positive|not\s+a\s+(?:bug|defect|flaw|vulnerability)|clean[_\s-]*pass|working\s+as\s+(?:intended|designed))\b/i.test(cleanBody)) {
+    if (/\b(?:status|verdict)\s*:\s*\*{0,2}\s*(?:refuted|false[\s_-]*positive|not\s+a\s+(?:bug|defect|flaw|vulnerability)|clean[_\s-]*pass|(?:certified|verified)\s+clean|working\s+as\s+(?:intended|designed))\b/i.test(cleanBody)) {
         return true;
     }
     if (/\bstatus\s*:\s*\*{0,2}\s*confirmed\b[^\n]*(?:\bintentional\b|\bworking\s+as\s+(?:intended|designed)\b)/i.test(cleanBody)) {
