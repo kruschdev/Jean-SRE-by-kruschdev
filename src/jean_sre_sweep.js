@@ -3349,7 +3349,7 @@ function isSelfRefutedCard({ title = '', fixSummary = '', body = '' } = {}) {
     const cleanTitle = String(title || '').trim();
     const cleanFix = String(fixSummary || '').trim();
     const cleanBody = String(body || '');
-    if (/^(?:none\b|clean[_\s-]*pass\b|refuted(?:\s+(?:by|on|as|after|via|under)\b|\s*[.,;:)!—]|\s+-(?:\s|$)|$)|false[\s_-]*positive(?:\s*(?:[.,;:)!—]|$)|\s+-(?:\s|$)|\s+(?:confirmed|refuted|verified)\b)|(?:certified|verified)\s+clean(?:\s+(?:by|on|in|for|via|under|with|after|sweep|pass|cycle)\b|\s*\((?:no\s+(?:bugs?|defects?|issues?|findings?)|sweep|pass|cycle|clean)[^)]*\)|\s*[.,;:)!—]|\s+-(?:\s|$)|$)|no\s+(?:verified|actionable|confirmed)\s+(?:bugs?|defects?|issues?|findings?)\b)/i.test(cleanTitle)) {
+    if (/^(?:none\b|clean[_\s-]*pass\b|refuted(?:\s+(?:by|on|as|after|via|under)\b|\s*[.,;:)!—]|\s+-(?:\s|$)|$)|false[\s_-]*positive(?:\s*(?:[.,;:)!—]|$)|\s+-(?:\s|$)|\s+(?:confirmed|refuted|verified)\b)|(?:certified|verified)\s+clean(?:\s+(?:by|on|in|for|via|under|with|after|sweep|pass|cycle)\b|\s+\((?:no\s+(?:bugs?|defects?|issues?|findings?)|sweep|pass|cycle|clean)\b[^)]*\)(?:\s*[.,;:)!—]|\s+-(?:\s|$)|$)|\s*[.,;:)!—]|\s+-(?:\s|$)|$)|no\s+(?:verified|actionable|confirmed)\s+(?:bugs?|defects?|issues?|findings?)\b)/i.test(cleanTitle)) {
         return true;
     }
     if (/^[ \t]*(?:[-*+][ \t]+)?\*{0,2}(?:status|verdict)\*{0,2}[ \t]*:\*{0,2}[ \t]*\*{0,2}[ \t]*`?[ \t]*(?:refuted|false[\s_-]*positive|not\s+a\s+(?:bug|defect|flaw|vulnerability)|clean[_\s-]*pass|(?:certified|verified)\s+clean|working\s+as\s+(?:intended|designed))\b/im.test(cleanBody)) {

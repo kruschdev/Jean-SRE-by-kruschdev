@@ -718,6 +718,11 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
         // R03 regressions: call-style clean() and hyphenated/from variants remain actionable; parenthesized clean verdict is filtered
         for (const actionableTitle of [
             'Verified clean() fails under SIGTERM',
+            'Verified clean(sweepId) fails under SIGTERM',
+            'Verified clean(password) fails under SIGTERM',
+            'Verified clean(cleanup) crashes',
+            'Verified clean (cleanup) fails',
+            'Verified clean (no defects) still fails on Windows',
             'Verified clean-shutdown fails under SIGTERM',
             'False positive from regex matches valid code',
         ]) {
@@ -729,6 +734,7 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
             ].join('\n');
             assert.deepStrictEqual(parseMasterBacklogCards(actionBacklog).map((c) => c.id), ['BUG-14'], actionableTitle);
             assert.strictEqual(isNonActionableSweepCard({ id: 'BUG-14', title: actionableTitle }), false, actionableTitle);
+            assert.strictEqual(isNonActionableSweepCard({ id: 'BUG-14', title: 'Check timeout', fixSummary: actionableTitle }), false, actionableTitle);
         }
         assert.deepStrictEqual(
             parseMasterBacklogCards('### 1. SUMMARY TABLE\n| ID | Title | Severity | Effort |\n|---|---|---|---|\n| ARCH-11 | Verified clean (no defects) | P2 | S |'),
