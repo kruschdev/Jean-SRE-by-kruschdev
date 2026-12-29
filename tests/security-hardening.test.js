@@ -701,6 +701,7 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
         for (const negatedStatus of [
             '- **Status**: Confirmed, not working as designed',
             '- **Status:** **Confirmed** (not intentional)',
+            'Status: Confirmed — this isn\u2019t intentional',
         ]) {
             const negBacklog = [
                 '#### BUG-11: Wrong fallback branch',
@@ -713,6 +714,34 @@ describe('CSO Security Hardening — Jean SRE & krusch-infra-mcp Verification', 
                 `negated status line must stay actionable: ${negatedStatus}`
             );
         }
+
+        // R03 regressions: call-style clean() and hyphenated/from variants remain actionable; parenthesized clean verdict is filtered
+        for (const actionableTitle of [
+            'Verified clean() fails under SIGTERM',
+            'Verified clean-shutdown fails under SIGTERM',
+            'False positive from regex matches valid code',
+        ]) {
+            const actionBacklog = [
+                '### 1. SUMMARY TABLE',
+                '| ID | Title | Severity | Effort |',
+                '|---|---|---|---|',
+                `| BUG-14 | ${actionableTitle} | P1 | S |`,
+            ].join('\n');
+            assert.deepStrictEqual(parseMasterBacklogCards(actionBacklog).map((c) => c.id), ['BUG-14'], actionableTitle);
+            assert.strictEqual(isNonActionableSweepCard({ id: 'BUG-14', title: actionableTitle }), false, actionableTitle);
+        }
+        assert.deepStrictEqual(
+            parseMasterBacklogCards('### 1. SUMMARY TABLE\n| ID | Title | Severity | Effort |\n|---|---|---|---|\n| ARCH-11 | Verified clean (no defects) | P2 | S |'),
+            []
+        );
+        assert.strictEqual(
+            isNonActionableSweepCard({ id: 'ARCH-11', title: 'Verified clean (no defects)' }),
+            true
+        );
+        assert.strictEqual(
+            isNonActionableSweepCard({ id: 'BUG-14', title: 'Check timeout', fixSummary: 'Verified clean() fails under SIGTERM' }),
+            false
+        );
 
         // R02 regression: punctuation-terminated clean fixSummary verdicts match on isNonActionableSweepCard
         for (const cleanFix of [
