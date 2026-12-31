@@ -333,13 +333,26 @@ const SYNONYMS = {
     memory: ["ram", "vram", "swap", "context", "remember", "retrieve", "invariant", "nudge"],
     logs: ["log", "tail", "journal"],
     telemetry: ["stat", "status", "health", "metric", "gpu", "cpu", "system"],
-    hardware: ["gpu", "cpu", "temp", "thermal", "governor", "mount"],
+    hardware: ["gpu", "cpu", "temp", "thermal", "governor", "mount", "ngan", "threshold", "runbook"],
+    runbook: ["ngan", "pack", "query", "runbook", "policy", "invariant", "rollback", "backup"],
+    runbooks: ["ngan", "pack", "query", "runbook", "policy", "invariant", "rollback", "backup"],
+    policy: ["ngan", "pack", "query", "policy", "invariant", "runbook"],
+    policies: ["ngan", "pack", "query", "policy", "invariant", "runbook"],
+    invariant: ["ngan", "pack", "query", "invariant", "policy", "context"],
+    invariants: ["ngan", "pack", "query", "invariant", "policy", "context"],
+    topology: ["ngan", "pack", "query", "topology", "chair", "runbook"],
+    rollback: ["ngan", "pack", "query", "rollback", "runbook", "policy"],
+    backup: ["ngan", "pack", "query", "backup", "runbook", "policy"],
+    threshold: ["ngan", "pack", "query", "threshold", "thermal", "runbook"],
+    thresholds: ["ngan", "pack", "query", "threshold", "thermal", "runbook"],
+    ubatch: ["ngan", "pack", "query", "ubatch", "topology", "runbook"],
+    ngan: ["ngan", "pack", "query", "runbook", "policy"],
     code: ["git", "symbol", "ast", "blob", "tree", "repo", "dependency", "semantic", "search"],
     audit: ["git", "symbol", "dependency", "semantic", "context", "retrieve", "fs", "page"],
     project: ["git", "symbol", "dependency", "context", "retrieve", "fs", "locate", "page"]
 };
 
-function filterTools(query, allTools, maxTools = 8) {
+export function filterTools(query, allTools, maxTools = 8) {
     const q = (query || "").toLowerCase();
     const qWords = q.split(/[^a-z0-9_-]+/).filter(w => w.length > 2);
     const expandedQ = new Set(qWords);
@@ -370,7 +383,7 @@ function filterTools(query, allTools, maxTools = 8) {
     const selected = scored.filter(s => s.score > 0).slice(0, maxTools).map(s => s.tool);
 
     if (selected.length === 0) {
-        const defaults = ["sentinel-get-system-stats", "sentinel-get-docker-containers", "sentinel-get-disk-usage", "krusch-infra-get-fleet-status", "krusch-context-retrieve", "krusch-git-search-symbols"];
+        const defaults = ["sentinel-get-system-stats", "sentinel-get-docker-containers", "sentinel-get-disk-usage", "krusch-infra-get-fleet-status", "krusch-context-retrieve", "krusch-git-search-symbols", "krusch-ngan-ngan-query"];
         for (const d of defaults) {
             const match = allTools.find(t => t.function.name === d);
             if (match) selected.push(match);
