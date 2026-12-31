@@ -75,6 +75,7 @@ const DEFAULT_REFEREE_MODEL = 'vllm-d3:q4_k_m';
 const DEFAULT_SYSTEM_ONE_MIN_CONFIRMED = 0.85;
 const DEFAULT_SYSTEM_ONE_MIN_FAILURE = 0.75;
 const DEFAULT_SYSTEM_ONE_MAX_GUARDS = 0.45;
+const DEFAULT_SYSTEM_ONE_LORA_SCALE = 0;
 const SYSTEM_ONE_MODEL_RE = /^(?:vllm-d3|clef|decision-2|openjev|gliclass)/i;
 const DEFAULT_PROTECTED_PATTERNS = Object.freeze(['**/SHA256SUMS']);
 const MAX_GOVERNANCE_CHARS = 10_000;
@@ -759,8 +760,10 @@ export async function adjudicateFindingWithSystemOne({
     minConfirmed,
     minFailure,
     maxGuards,
+    loraScale,
     systemOneFn = systemOne,
 }) {
+    const resolvedLoraScale = resolveSystemOneLoraScale(loraScale);
     const candidatePayload = scrubSensitiveText(JSON.stringify({
         severity: finding.severity,
         file: finding.file,
@@ -782,6 +785,7 @@ export async function adjudicateFindingWithSystemOne({
         model,
         endpoint: normalizeSystemOneBaseUrl(endpoint),
         timeoutMs,
+        ...(resolvedLoraScale !== null ? { loraScale: resolvedLoraScale } : {}),
         questions: {
             verdict: {
                 type: 'choice',
@@ -958,6 +962,22 @@ export function resolveSystemOneThresholds(overrides = {}) {
     };
 }
 
+export function resolveSystemOneLoraScale(override) {
+    if (override === null) return null;
+    if (typeof override === 'number' && Number.isFinite(override) && override >= 0) {
+        return Math.min(4, override);
+    }
+    const raw = process.env.JEAN_PR_SYSTEMONE_LORA_SCALE;
+    if (raw === undefined || raw === null || String(raw).trim() === '') {
+        return DEFAULT_SYSTEM_ONE_LORA_SCALE;
+    }
+    const trimmed = String(raw).trim().toLowerCase();
+    if (trimmed === 'none' || trimmed === 'off') return null;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_SYSTEM_ONE_LORA_SCALE;
+    return Math.min(4, parsed);
+}
+
 function reviewSettings() {
     const s1Thresholds = resolveSystemOneThresholds();
     return {
@@ -971,6 +991,7 @@ function reviewSettings() {
         systemOneMinConfirmed: s1Thresholds.minConfirmed,
         systemOneMinFailure: s1Thresholds.minFailure,
         systemOneMaxGuards: s1Thresholds.maxGuards,
+        systemOneLoraScale: resolveSystemOneLoraScale(),
     };
 }
 
@@ -1029,6 +1050,7 @@ async function runReviewChecks({
         systemOneMinConfirmed,
         systemOneMinFailure,
         systemOneMaxGuards,
+        systemOneLoraScale,
     } = {
         ...reviewSettings(), ...options,
     };
@@ -1277,6 +1299,7 @@ async function runReviewChecks({
                     minConfirmed: systemOneMinConfirmed,
                     minFailure: systemOneMinFailure,
                     maxGuards: systemOneMaxGuards,
+                    loraScale: systemOneLoraScale,
                     systemOneFn,
                 }), index);
                 if (s1.verdict === 'dismissed') {

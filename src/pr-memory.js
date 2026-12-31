@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -211,19 +212,25 @@ export async function loadContextMemoryEngine({
                 return null;
             }
             let closeAllDatabases = null;
+            let resolveProjectPath = null;
             try {
                 const sqliteMod = await import(sqliteEnginePath);
                 if (typeof sqliteMod?.closeAllDatabases === 'function') {
                     closeAllDatabases = sqliteMod.closeAllDatabases;
                 }
+                if (typeof sqliteMod?.resolveProjectPath === 'function') {
+                    resolveProjectPath = sqliteMod.resolveProjectPath;
+                }
             } catch {
                 closeAllDatabases = null;
+                resolveProjectPath = null;
             }
             return {
                 addMemory: mod.addMemory,
                 invalidateMemory: mod.invalidateMemory,
                 supersedeMemory: typeof mod.supersedeMemory === 'function' ? mod.supersedeMemory : null,
                 closeAllDatabases,
+                resolveProjectPath,
             };
         } catch {
             return null;
@@ -234,6 +241,50 @@ export async function loadContextMemoryEngine({
         cachedContextEnginePromise = loader;
     }
     return loader;
+}
+
+export function resolveAnchorableFile(fileRef, contextProject, resolveProjectPath) {
+    if (!fileRef || typeof fileRef !== 'string') return null;
+    if (typeof resolveProjectPath !== 'function') return fileRef;
+    try {
+        const projectRoot = resolveProjectPath(contextProject);
+        if (!projectRoot || typeof projectRoot !== 'string') return null;
+        const cleaned = fileRef.trim();
+        if (!cleaned || cleaned.includes('\0') || cleaned.includes('..')) return null;
+        const resolvedRoot = path.resolve(projectRoot);
+        const candidate = path.resolve(resolvedRoot, cleaned);
+        const rel = path.relative(resolvedRoot, candidate);
+        if (rel.startsWith('..') || path.isAbsolute(rel) || rel === '') return null;
+        return fs.existsSync(candidate) ? fileRef : null;
+    } catch {
+        return null;
+    }
+}
+
+export function buildBlockerProvenance({ repo, prNum, headSha, row, contextProject, resolveProjectPath }) {
+    const shortSha = String(headSha || '').slice(0, 7);
+    const commitSha = String(headSha || '').slice(0, 12);
+    const line = Number.isInteger(row?.line) && row.line > 0 ? row.line : null;
+    const symbol = row?.symbol ? String(row.symbol) : null;
+    const filePath = row?.file ? String(row.file) : '';
+    const anchorableFile = resolveAnchorableFile(filePath, contextProject, resolveProjectPath);
+    const locator = filePath
+        ? `${filePath}${line ? `:${line}` : ''}${symbol ? ` (${symbol})` : ''}`
+        : null;
+    const citation = filePath
+        ? `${repo}#${prNum}@${shortSha}:${filePath}${line ? `#L${line}` : ''}`
+        : `${repo}#${prNum}@${shortSha}`;
+    return {
+        source: `jean-pr-reviewer:${repo}#${prNum}@${shortSha}`,
+        ...(commitSha ? { commit: commitSha } : {}),
+        pr: `${repo}#${prNum}`,
+        author: 'jean-pr-reviewer',
+        ...(anchorableFile ? { file: anchorableFile } : {}),
+        ...(locator ? { locator } : {}),
+        citation,
+        ...(line ? { line, start_line: line, end_line: line } : {}),
+        ...(symbol ? { symbol } : {}),
+    };
 }
 
 function isBlockingSeverity(severity) {
@@ -572,12 +623,14 @@ export async function recordPrReviewMemory({
                             project: contextProject,
                             content,
                             tags: ['jean-pr-review', repo, `pr-${prNum}`, row.rule],
-                            provenance: {
-                                source: `jean-pr-reviewer:${repo}#${prNum}@${String(headSha).slice(0, 7)}`,
-                                file: row.file,
-                                ...(row.line ? { line: row.line } : {}),
-                                ...(row.symbol ? { symbol: row.symbol } : {}),
-                            },
+                            provenance: buildBlockerProvenance({
+                                repo,
+                                prNum,
+                                headSha,
+                                row,
+                                contextProject,
+                                resolveProjectPath: engine?.resolveProjectPath,
+                            }),
                         })
                     );
                     if (res?.id != null) {
@@ -668,6 +721,10 @@ export async function recordPrReviewMemory({
                 if (seenLessons.has(cand.lessonKey)) continue;
                 seenLessons.add(cand.lessonKey);
                 try {
+                    const anchorableLessonFile = resolveAnchorableFile(cand.file, contextProject, engine?.resolveProjectPath);
+                    const latestPr = Array.isArray(cand.prNumbers) && cand.prNumbers.length > 0
+                        ? `${repo}#${cand.prNumbers[cand.prNumbers.length - 1]}`
+                        : null;
                     const res = await withTimeout(
                         engine.addMemory({
                             category: 'lesson',
@@ -676,7 +733,10 @@ export async function recordPrReviewMemory({
                             tags: ['jean-pr-lesson', repo, cand.rule],
                             provenance: {
                                 source: `jean-pr-reviewer:${repo}`,
-                                file: cand.file,
+                                author: 'jean-pr-reviewer',
+                                ...(latestPr ? { pr: latestPr } : {}),
+                                ...(anchorableLessonFile ? { file: anchorableLessonFile } : {}),
+                                ...(cand.file ? { locator: cand.file } : {}),
                             },
                         })
                     );
