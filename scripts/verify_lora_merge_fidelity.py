@@ -1,0 +1,1054 @@
+#!/usr/bin/env python3
+"""
+Unmerged vs. Merged RL/DPO/GRPO LoRA Fidelity & Rounding-Survival Gate
+(`verify_lora_merge_fidelity.py`).
+
+Implements Ajax-9B Stage 7's verification gate so small RL/DPO/GRPO LoRA deltas are never
+silently washed out by BF16/FP16/INT4 weight merging:
+
+  1. `weight-audit` (offline CPU, pure stdlib with optional NumPy acceleration):
+     Reads a PEFT LoRA directory (`adapter_config.json` + `adapter_model.safetensors`) or
+     GGUF v3 LoRA (`adapter.gguf`), reconstructs `delta_W = (alpha / r) * B @ A`, and measures
+     exact rounding survival under:
+       - BF16 merge (`bf16(W + delta_W) - bf16(W)`)
+       - FP16 merge (`fp16(W + delta_W) - fp16(W)`)
+       - Symmetric INT4 group-128 merge (`int4_g128(W + delta_W) - int4_g128(W)`)
+     Emits per-family metrics (`self_attn`, `linear_attn`, `shared_expert`, `mlp`) and a
+     verdict (`MERGE_SAFE`, `MERGE_WARN_BF16_LOSS`, or `KEEP_UNMERGED_LORA`).
+
+  2. `live-ab` (paired behavioral + top-logprob A/B gate):
+     Compares an unmerged adapter server (`--unmerged-url`) against a merged server
+     (`--merged-url`) on a deterministic prompt panel (or built-in smoke panel), measuring
+     exact/normalized agreement, top-logprob KL/JS divergence, paired wins/losses/ties, and
+     latency speedup to decide `SHIP_MERGED` vs. `SHIP_UNMERGED_ADAPTER`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import re
+import statistics
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+try:
+    import numpy as np  # type: ignore
+
+    HAS_NUMPY = True
+except ImportError:
+    np = None
+    HAS_NUMPY = False
+
+DEFAULT_AB_PANEL: list[dict[str, Any]] = [
+    {
+        "id": "sqli_param",
+        "system": "You are a principal security engineer. Answer concisely.",
+        "prompt": "Write a 3-line Node.js pg query that fetches a user by email without SQL injection.",
+        "expected_regex": r"\$1",
+    },
+    {
+        "id": "json_strict",
+        "system": "Return valid JSON only with keys status and count.",
+        "prompt": "Count the primes under 10 and emit {\"status\":\"ok\",\"count\":<n>}.",
+        "expected_regex": r'"count"\s*:\s*4\b',
+    },
+    {
+        "id": "clamp_fn",
+        "system": "Return JavaScript code only.",
+        "prompt": "Write function clamp(v, lo, hi) returning lo if v<lo, hi if v>hi, else v.",
+        "expected_regex": r"function\s+clamp",
+    },
+]
+
+
+def classify_module_family(tensor_name: str) -> str:
+    lower = tensor_name.lower()
+    if "linear_attn" in lower or ".ssm_" in lower:
+        return "linear_attn"
+    if "shared_expert" in lower or "_shexp" in lower:
+        return "shared_expert"
+    if "self_attn" in lower or ".attn_" in lower:
+        return "self_attn"
+    if ".mlp." in lower or ".ffn_" in lower:
+        return "mlp"
+    return "other"
+
+
+# ── Bit-Exact BF16 / FP16 / INT4-g128 Rounding Helpers ──────────────────────
+
+def _f32_to_bf16_round_scalar(val: float) -> float:
+    if not math.isfinite(val):
+        return val
+    u = struct.unpack("<I", struct.pack("<f", val))[0]
+    lsb = (u >> 16) & 1
+    rounded = (u + 0x7FFF + lsb) & 0xFFFF0000
+    return struct.unpack("<f", struct.pack("<I", rounded))[0]
+
+
+def _f32_to_fp16_round_scalar(val: float) -> float:
+    if not math.isfinite(val):
+        return val
+    try:
+        return struct.unpack("<e", struct.pack("<e", val))[0]
+    except OverflowError:
+        return math.copysign(65504.0, val)
+
+
+def _quantize_int4_g128_row_scalar(row: list[float], group_size: int = 128) -> list[float]:
+    out = [0.0] * len(row)
+    for start in range(0, len(row), group_size):
+        end = min(len(row), start + group_size)
+        amax = 0.0
+        for i in range(start, end):
+            a = abs(row[i])
+            if a > amax:
+                amax = a
+        if amax == 0.0:
+            continue
+        scale = amax / 7.0
+        inv = 1.0 / scale
+        for i in range(start, end):
+            q = int(round(row[i] * inv))
+            if q > 7:
+                q = 7
+            elif q < -7:
+                q = -7
+            out[i] = q * scale
+    return out
+
+
+def _bf16_round_numpy(arr):
+    a = np.ascontiguousarray(arr, dtype=np.float32)
+    u = a.view(np.uint32)
+    finite = np.isfinite(a)
+    lsb = (u >> np.uint32(16)) & np.uint32(1)
+    rounded = (u + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
+    out_u = np.where(finite, rounded, u)
+    return out_u.view(np.float32)
+
+
+def _int4_g128_round_numpy(arr, group_size: int = 128):
+    a = np.ascontiguousarray(arr, dtype=np.float32)
+    orig_shape = a.shape
+    rows = a.reshape(-1, orig_shape[-1])
+    cols = rows.shape[1]
+    pad = (group_size - (cols % group_size)) % group_size
+    if pad:
+        padded = np.pad(rows, ((0, 0), (0, pad)), mode="constant")
+    else:
+        padded = rows
+    groups = padded.reshape(rows.shape[0], -1, group_size)
+    amax = np.max(np.abs(groups), axis=-1, keepdims=True)
+    scale = np.where(amax > 0.0, amax / 7.0, 1.0)
+    q = np.clip(np.round(groups / scale), -7.0, 7.0)
+    deq = np.where(amax > 0.0, q * scale, 0.0).reshape(rows.shape[0], -1)
+    if pad:
+        deq = deq[:, :cols]
+    return deq.reshape(orig_shape)
+
+
+# ── Pure-Stdlib Safetensors & GGUF v3 LoRA Loaders ──────────────────────────
+
+def _decode_safetensors_raw(raw: bytes, dtype: str, shape: list[int]):
+    count = 1
+    for d in shape:
+        count *= int(d)
+    if HAS_NUMPY:
+        if dtype == "F32":
+            return np.frombuffer(raw, dtype="<f4", count=count).reshape(shape).astype(np.float32, copy=False)
+        if dtype == "F16":
+            return np.frombuffer(raw, dtype="<f2", count=count).reshape(shape).astype(np.float32)
+        if dtype == "BF16":
+            u16 = np.frombuffer(raw, dtype="<u2", count=count).astype(np.uint32)
+            return (u16 << np.uint32(16)).view(np.float32).reshape(shape)
+        raise ValueError(f"Unsupported safetensors dtype: {dtype}")
+
+    # Pure-stdlib fallback -> list of floats (flat)
+    if dtype == "F32":
+        return list(struct.unpack(f"<{count}f", raw))
+    if dtype == "F16":
+        return list(struct.unpack(f"<{count}e", raw))
+    if dtype == "BF16":
+        u16s = struct.unpack(f"<{count}H", raw)
+        out = [0.0] * count
+        for i, h in enumerate(u16s):
+            out[i] = struct.unpack("<f", struct.pack("<I", h << 16))[0]
+        return out
+    raise ValueError(f"Unsupported safetensors dtype: {dtype}")
+
+
+def load_peft_lora_pairs(peft_dir: Path) -> tuple[float, int, list[dict[str, Any]]]:
+    cfg_path = peft_dir / "adapter_config.json"
+    st_path = peft_dir / "adapter_model.safetensors"
+    if not cfg_path.is_file() or not st_path.is_file():
+        raise FileNotFoundError(f"Expected adapter_config.json and adapter_model.safetensors in {peft_dir}")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    alpha = float(cfg.get("lora_alpha", 32.0))
+    rank = int(cfg.get("r", 16))
+    alpha_pattern = cfg.get("alpha_pattern") or {}
+    rank_pattern = cfg.get("rank_pattern") or {}
+
+    with st_path.open("rb") as fh:
+        hdr_len = struct.unpack("<Q", fh.read(8))[0]
+        header = json.loads(fh.read(hdr_len).decode("utf-8"))
+        data_offset = 8 + hdr_len
+
+        grouped: dict[str, dict[str, Any]] = {}
+        for k, meta in header.items():
+            if k == "__metadata__":
+                continue
+            if k.endswith(".lora_A.weight"):
+                base = k[: -len(".lora_A.weight")]
+                grouped.setdefault(base, {})["A"] = meta
+            elif k.endswith(".lora_B.weight"):
+                base = k[: -len(".lora_B.weight")]
+                grouped.setdefault(base, {})["B"] = meta
+
+        pairs: list[dict[str, Any]] = []
+        for base in sorted(grouped.keys()):
+            entry = grouped[base]
+            if "A" not in entry or "B" not in entry:
+                continue
+            a_meta, b_meta = entry["A"], entry["B"]
+            a_start, a_end = a_meta["data_offsets"]
+            b_start, b_end = b_meta["data_offsets"]
+            fh.seek(data_offset + a_start)
+            a_raw = fh.read(a_end - a_start)
+            fh.seek(data_offset + b_start)
+            b_raw = fh.read(b_end - b_start)
+
+            mod_r = int(a_meta["shape"][0])
+            mod_alpha = float(alpha)
+            for pat, val in alpha_pattern.items():
+                if pat in base:
+                    mod_alpha = float(val)
+                    break
+            for pat, val in rank_pattern.items():
+                if pat in base:
+                    mod_r = int(val)
+                    break
+            pairs.append({
+                "name": base,
+                "family": classify_module_family(base),
+                "rank": mod_r,
+                "alpha": mod_alpha,
+                "scale": mod_alpha / float(mod_r),
+                "a_shape": list(a_meta["shape"]),  # (r, in_dim)
+                "b_shape": list(b_meta["shape"]),  # (out_dim, r)
+                "A": _decode_safetensors_raw(a_raw, a_meta["dtype"], a_meta["shape"]),
+                "B": _decode_safetensors_raw(b_raw, b_meta["dtype"], b_meta["shape"]),
+            })
+
+    return alpha, rank, pairs
+
+
+def load_gguf_lora_pairs(gguf_path: Path) -> tuple[float, int, list[dict[str, Any]]]:
+    with gguf_path.open("rb") as f:
+        magic, version, n_tensors, n_kv = struct.unpack("<4sIQQ", f.read(24))
+        if magic != b"GGUF" or version not in (2, 3):
+            raise ValueError(f"Invalid GGUF v2/v3 file: {gguf_path}")
+
+        def read_str() -> str:
+            ln = struct.unpack("<Q", f.read(8))[0]
+            return f.read(ln).decode("utf-8", errors="replace")
+
+        sizes = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+
+        def read_val(vt: int):
+            if vt in sizes:
+                fmt = sizes[vt]
+                return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+            if vt == 8:
+                return read_str()
+            if vt == 9:
+                atype, alen = struct.unpack("<IQ", f.read(12))
+                if atype in sizes:
+                    f.seek(struct.calcsize(sizes[atype]) * alen, 1)
+                else:
+                    for _ in range(alen):
+                        read_val(atype)
+                return None
+            raise ValueError(f"Unknown GGUF KV type {vt}")
+
+        kvs: dict[str, Any] = {}
+        for _ in range(n_kv):
+            k = read_str()
+            vt = struct.unpack("<I", f.read(4))[0]
+            v = read_val(vt)
+            if v is not None:
+                kvs[k] = v
+
+        tensors: dict[str, dict[str, Any]] = {}
+        for _ in range(n_tensors):
+            tname = read_str()
+            ndims = struct.unpack("<I", f.read(4))[0]
+            dims = tuple(struct.unpack("<Q", f.read(8))[0] for _ in range(ndims))
+            ttype, offset = struct.unpack("<IQ", f.read(12))
+            tensors[tname] = {"dims": dims, "type": ttype, "offset": offset}
+
+        alignment = int(kvs.get("general.alignment", 32))
+        pos = f.tell()
+        data_start = pos + ((alignment - (pos % alignment)) % alignment)
+        alpha = float(kvs.get("adapter.lora.alpha", 32.0))
+
+        dtype_map = {0: ("F32", 4), 1: ("F16", 2), 30: ("BF16", 2)}
+        pairs: list[dict[str, Any]] = []
+        inferred_rank = 0
+        for tname in sorted(tensors.keys()):
+            if not tname.endswith(".lora_a"):
+                continue
+            base = tname[: -len(".lora_a")]
+            b_name = base + ".lora_b"
+            if b_name not in tensors:
+                continue
+            at, bt = tensors[tname], tensors[b_name]
+            if at["type"] not in dtype_map or bt["type"] not in dtype_map:
+                raise ValueError(f"Unsupported GGUF LoRA tensor type in {tname}")
+            a_dtype, a_bps = dtype_map[at["type"]]
+            b_dtype, b_bps = dtype_map[bt["type"]]
+            # GGUF dims are (ne0, ne1) = (cols, rows): lora_a is (in_dim, r) stored row-major as (r, in_dim)
+            in_dim, rank = int(at["dims"][0]), int(at["dims"][1])
+            _, out_dim = int(bt["dims"][0]), int(bt["dims"][1])
+            inferred_rank = inferred_rank or rank
+            f.seek(data_start + at["offset"])
+            a_raw = f.read(in_dim * rank * a_bps)
+            f.seek(data_start + bt["offset"])
+            b_raw = f.read(rank * out_dim * b_bps)
+            pairs.append({
+                "name": base,
+                "family": classify_module_family(base),
+                "rank": rank,
+                "alpha": alpha,
+                "scale": alpha / float(rank),
+                "a_shape": [rank, in_dim],
+                "b_shape": [out_dim, rank],
+                "A": _decode_safetensors_raw(a_raw, a_dtype, [rank, in_dim]),
+                "B": _decode_safetensors_raw(b_raw, b_dtype, [out_dim, rank]),
+            })
+
+    return alpha, inferred_rank, pairs
+
+
+# ── Retention Metric Engine ─────────────────────────────────────────────────
+
+def _load_base_weight_tensor(
+    base_weights_path: Path | None,
+    lora_base_name: str,
+    expected_shape: tuple[int, int],
+):
+    """Optionally load a matching 2D base weight tensor from a safetensors file or sharded directory."""
+    if base_weights_path is None:
+        return None
+    candidates: list[Path] = []
+    stripped = re.sub(r"^base_model\.model\.", "", lora_base_name)
+    key_variants = (f"{stripped}.weight", f"{lora_base_name}.weight", stripped)
+    if base_weights_path.is_file() and base_weights_path.suffix.lower() == ".safetensors":
+        candidates.append(base_weights_path)
+    elif base_weights_path.is_dir():
+        index_path = base_weights_path / "model.safetensors.index.json"
+        if index_path.is_file():
+            idx = json.loads(index_path.read_text(encoding="utf-8"))
+            wmap = idx.get("weight_map") or {}
+            for kv in key_variants:
+                if kv in wmap:
+                    candidates.append(base_weights_path / wmap[kv])
+                    break
+        if not candidates:
+            candidates.extend(sorted(base_weights_path.glob("*.safetensors"))[:8])
+    for st_file in candidates:
+        if not st_file.is_file():
+            continue
+        with st_file.open("rb") as fh:
+            hdr_len = struct.unpack("<Q", fh.read(8))[0]
+            header = json.loads(fh.read(hdr_len).decode("utf-8"))
+            data_offset = 8 + hdr_len
+            for kv in key_variants:
+                meta = header.get(kv)
+                if meta and tuple(int(x) for x in meta.get("shape", [])) == expected_shape:
+                    s, e = meta["data_offsets"]
+                    fh.seek(data_offset + s)
+                    return _decode_safetensors_raw(fh.read(e - s), meta["dtype"], meta["shape"])
+    return None
+
+
+def _evaluate_pair_numpy(
+    pair: dict[str, Any],
+    *,
+    weight_rms: float,
+    seed: int,
+    max_rows: int = 0,
+    base_weight_override=None,
+) -> dict[str, Any]:
+    A = pair["A"]  # (r, in_dim)
+    B = pair["B"]  # (out_dim, r)
+    out_dim, r = B.shape
+    in_dim = A.shape[1]
+    scale = float(pair["scale"])
+
+    if max_rows > 0 and out_dim > max_rows:
+        step = max(1, out_dim // max_rows)
+        row_idx = np.arange(0, out_dim, step)[:max_rows]
+        B_use = B[row_idx]
+        W_use = base_weight_override[row_idx] if base_weight_override is not None else None
+    else:
+        B_use = B
+        W_use = base_weight_override
+
+    delta = (scale * (B_use @ A)).astype(np.float32)
+    if W_use is not None:
+        W = np.ascontiguousarray(W_use, dtype=np.float32)
+        actual_weight_rms = float(math.sqrt(float(np.mean(W * W, dtype=np.float64))))
+    else:
+        rng = np.random.default_rng(seed)
+        W = rng.normal(0.0, weight_rms, size=delta.shape).astype(np.float32)
+        actual_weight_rms = weight_rms
+
+    delta_norm_sq = float(np.sum(delta * delta, dtype=np.float64))
+    delta_norm = math.sqrt(delta_norm_sq)
+    delta_rms = math.sqrt(delta_norm_sq / max(1, delta.size))
+    nz_mask = np.abs(delta) > 1e-12
+    nz_count = int(np.sum(nz_mask))
+
+    def _measure(rounded_merged, rounded_base):
+        eff = rounded_merged - rounded_base
+        eff_norm_sq = float(np.sum(eff * eff, dtype=np.float64))
+        dot = float(np.sum(eff * delta, dtype=np.float64))
+        diff = eff - delta
+        err_norm = math.sqrt(float(np.sum(diff * diff, dtype=np.float64)))
+        cos = dot / (delta_norm * math.sqrt(eff_norm_sq)) if (delta_norm > 0.0 and eff_norm_sq > 0.0) else 0.0
+        rel_l2 = err_norm / delta_norm if delta_norm > 0.0 else 0.0
+        zeroed = int(np.sum(nz_mask & (eff == 0.0)))
+        zeroed_ratio = zeroed / nz_count if nz_count > 0 else 0.0
+        return cos, rel_l2, zeroed_ratio
+
+    bf16_cos, bf16_err, bf16_zero = _measure(_bf16_round_numpy(W + delta), _bf16_round_numpy(W))
+    fp16_cos, fp16_err, fp16_zero = _measure(
+        (W + delta).astype(np.float16).astype(np.float32),
+        W.astype(np.float16).astype(np.float32),
+    )
+    i4_cos, i4_err, i4_zero = _measure(_int4_g128_round_numpy(W + delta), _int4_g128_round_numpy(W))
+
+    return {
+        "name": pair["name"],
+        "family": pair["family"],
+        "shape": [out_dim, in_dim],
+        "sampled_rows": int(B_use.shape[0]),
+        "rank": r,
+        "scale": round(scale, 4),
+        "delta_rms": round(delta_rms, 8),
+        "snr_vs_base_rms": round(delta_rms / max(actual_weight_rms, 1e-12), 6),
+        "used_real_base_weights": W_use is not None,
+        "bf16_cosine_retention": round(bf16_cos, 6),
+        "bf16_rel_l2_err": round(bf16_err, 6),
+        "bf16_zeroed_ratio": round(bf16_zero, 6),
+        "fp16_cosine_retention": round(fp16_cos, 6),
+        "fp16_zeroed_ratio": round(fp16_zero, 6),
+        "int4_g128_cosine_retention": round(i4_cos, 6),
+        "int4_g128_rel_l2_err": round(i4_err, 6),
+        "int4_g128_zeroed_ratio": round(i4_zero, 6),
+    }
+
+
+def _evaluate_pair_stdlib(
+    pair: dict[str, Any],
+    *,
+    weight_rms: float,
+    seed: int,
+    max_rows: int = 16,
+    base_weight_override: list[float] | None = None,
+) -> dict[str, Any]:
+    r, in_dim = pair["a_shape"]
+    out_dim, _ = pair["b_shape"]
+    A_flat: list[float] = pair["A"]
+    B_flat: list[float] = pair["B"]
+    scale = float(pair["scale"])
+
+    sample_rows = out_dim if (max_rows <= 0 or out_dim <= max_rows) else max_rows
+    step = max(1, out_dim // sample_rows)
+    row_indices = [i * step for i in range(sample_rows) if i * step < out_dim]
+
+    rng = random.Random(seed)
+    delta_norm_sq = 0.0
+    w_norm_sq = 0.0
+    nz_count = 0
+
+    acc = {
+        "bf16": [0.0, 0.0, 0.0, 0],  # dot, eff_sq, err_sq, zeroed
+        "fp16": [0.0, 0.0, 0.0, 0],
+        "i4": [0.0, 0.0, 0.0, 0],
+    }
+
+    for row in row_indices:
+        b_off = row * r
+        delta_row = [0.0] * in_dim
+        for k in range(r):
+            s = scale * B_flat[b_off + k]
+            if s == 0.0:
+                continue
+            a_off = k * in_dim
+            for col in range(in_dim):
+                delta_row[col] += s * A_flat[a_off + col]
+
+        if base_weight_override is not None:
+            w_off = row * in_dim
+            w_row = base_weight_override[w_off : w_off + in_dim]
+        else:
+            w_row = [rng.gauss(0.0, weight_rms) for _ in range(in_dim)]
+        for v in w_row:
+            w_norm_sq += v * v
+        sum_row = [w_row[c] + delta_row[c] for c in range(in_dim)]
+        i4_w = _quantize_int4_g128_row_scalar(w_row)
+        i4_sum = _quantize_int4_g128_row_scalar(sum_row)
+
+        for c in range(in_dim):
+            d = delta_row[c]
+            w = w_row[c]
+            wd = sum_row[c]
+            delta_norm_sq += d * d
+            is_nz = abs(d) > 1e-12
+            if is_nz:
+                nz_count += 1
+
+            for key, eff in (
+                ("bf16", _f32_to_bf16_round_scalar(wd) - _f32_to_bf16_round_scalar(w)),
+                ("fp16", _f32_to_fp16_round_scalar(wd) - _f32_to_fp16_round_scalar(w)),
+                ("i4", i4_sum[c] - i4_w[c]),
+            ):
+                slot = acc[key]
+                slot[0] += eff * d
+                slot[1] += eff * eff
+                diff = eff - d
+                slot[2] += diff * diff
+                if is_nz and eff == 0.0:
+                    slot[3] += 1
+
+    delta_norm = math.sqrt(delta_norm_sq)
+    total_elems = max(1, len(row_indices) * in_dim)
+    delta_rms = math.sqrt(delta_norm_sq / total_elems)
+    actual_weight_rms = math.sqrt(w_norm_sq / total_elems) if base_weight_override is not None else weight_rms
+
+    def _finish(key: str):
+        dot, eff_sq, err_sq, zeroed = acc[key]
+        cos = dot / (delta_norm * math.sqrt(eff_sq)) if (delta_norm > 0.0 and eff_sq > 0.0) else 0.0
+        rel = math.sqrt(err_sq) / delta_norm if delta_norm > 0.0 else 0.0
+        zr = zeroed / nz_count if nz_count > 0 else 0.0
+        return cos, rel, zr
+
+    bf16_cos, bf16_err, bf16_zero = _finish("bf16")
+    fp16_cos, _, fp16_zero = _finish("fp16")
+    i4_cos, i4_err, i4_zero = _finish("i4")
+
+    return {
+        "name": pair["name"],
+        "family": pair["family"],
+        "shape": [out_dim, in_dim],
+        "sampled_rows": len(row_indices),
+        "rank": r,
+        "scale": round(scale, 4),
+        "delta_rms": round(delta_rms, 8),
+        "snr_vs_base_rms": round(delta_rms / max(actual_weight_rms, 1e-12), 6),
+        "used_real_base_weights": base_weight_override is not None,
+        "bf16_cosine_retention": round(bf16_cos, 6),
+        "bf16_rel_l2_err": round(bf16_err, 6),
+        "bf16_zeroed_ratio": round(bf16_zero, 6),
+        "fp16_cosine_retention": round(fp16_cos, 6),
+        "fp16_zeroed_ratio": round(fp16_zero, 6),
+        "int4_g128_cosine_retention": round(i4_cos, 6),
+        "int4_g128_rel_l2_err": round(i4_err, 6),
+        "int4_g128_zeroed_ratio": round(i4_zero, 6),
+    }
+
+
+def classify_merge_verdict(
+    *,
+    mean_bf16_cosine: float,
+    p10_bf16_cosine: float,
+    mean_bf16_zeroed_ratio: float,
+    mean_int4_cosine: float,
+) -> tuple[str, list[str]]:
+    reasons: list[str] = []
+    if mean_bf16_cosine < 0.90:
+        reasons.append(f"mean BF16 cosine retention {mean_bf16_cosine:.4f} < 0.90")
+    if p10_bf16_cosine < 0.80:
+        reasons.append(f"p10 BF16 cosine retention {p10_bf16_cosine:.4f} < 0.80")
+    if mean_bf16_zeroed_ratio > 0.35:
+        reasons.append(f"BF16 ULP zeroed {mean_bf16_zeroed_ratio * 100:.1f}% of nonzero delta entries (> 35%)")
+    if reasons:
+        return "KEEP_UNMERGED_LORA", reasons
+
+    warn_reasons: list[str] = []
+    if mean_bf16_cosine < 0.97:
+        warn_reasons.append(f"mean BF16 cosine retention {mean_bf16_cosine:.4f} < 0.97")
+    if mean_bf16_zeroed_ratio > 0.15:
+        warn_reasons.append(f"BF16 ULP zeroed {mean_bf16_zeroed_ratio * 100:.1f}% of nonzero delta entries (> 15%)")
+    if mean_int4_cosine < 0.50:
+        warn_reasons.append(
+            f"direct INT4-g128 fuse retention is low ({mean_int4_cosine:.4f} < 0.50); prefer unmerged runtime LoRA or Q8_0/F16 sensitive layers"
+        )
+    if warn_reasons:
+        return "MERGE_WARN_BF16_LOSS", warn_reasons
+
+    return "MERGE_SAFE", ["BF16 and quantized merge retention exceed safety thresholds"]
+
+
+def audit_lora_adapter_weights(
+    adapter_path: Path,
+    *,
+    weight_rms: float = 0.02,
+    base_weights: Path | None = None,
+    max_tensors: int = 0,
+    max_rows_per_tensor: int = 0,
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    if adapter_path.is_dir():
+        alpha, rank, pairs = load_peft_lora_pairs(adapter_path)
+        source_format = "peft_safetensors"
+    elif adapter_path.is_file() and adapter_path.suffix.lower() == ".gguf":
+        alpha, rank, pairs = load_gguf_lora_pairs(adapter_path)
+        source_format = "gguf_lora"
+    else:
+        raise FileNotFoundError(f"Adapter path must be a PEFT directory or .gguf LoRA file: {adapter_path}")
+
+    if not pairs:
+        raise ValueError(f"No LoRA A/B tensor pairs found in {adapter_path}")
+
+    if max_tensors > 0 and len(pairs) > max_tensors:
+        step = len(pairs) / float(max_tensors)
+        selected_pairs = [pairs[int(i * step)] for i in range(max_tensors)]
+    else:
+        selected_pairs = pairs
+
+    effective_max_rows = max_rows_per_tensor if max_rows_per_tensor > 0 else (0 if HAS_NUMPY else 16)
+    tensor_reports: list[dict[str, Any]] = []
+    for pair in selected_pairs:
+        seed = int(hashlib.sha256(pair["name"].encode("utf-8")).hexdigest()[:8], 16)
+        out_dim, in_dim = int(pair["b_shape"][0]), int(pair["a_shape"][1])
+        base_override = _load_base_weight_tensor(base_weights, pair["name"], (out_dim, in_dim))
+        if HAS_NUMPY:
+            rep = _evaluate_pair_numpy(
+                pair,
+                weight_rms=weight_rms,
+                seed=seed,
+                max_rows=effective_max_rows,
+                base_weight_override=base_override,
+            )
+        else:
+            rep = _evaluate_pair_stdlib(
+                pair,
+                weight_rms=weight_rms,
+                seed=seed,
+                max_rows=effective_max_rows,
+                base_weight_override=base_override,
+            )
+        tensor_reports.append(rep)
+
+    bf16_cos_vals = sorted(r["bf16_cosine_retention"] for r in tensor_reports)
+    fp16_cos_vals = [r["fp16_cosine_retention"] for r in tensor_reports]
+    i4_cos_vals = [r["int4_g128_cosine_retention"] for r in tensor_reports]
+    bf16_zero_vals = [r["bf16_zeroed_ratio"] for r in tensor_reports]
+    delta_rms_vals = [r["delta_rms"] for r in tensor_reports]
+
+    mean_bf16_cos = statistics.mean(bf16_cos_vals)
+    p10_idx = max(0, int(math.floor(0.10 * (len(bf16_cos_vals) - 1))))
+    p10_bf16_cos = bf16_cos_vals[p10_idx]
+    mean_bf16_zero = statistics.mean(bf16_zero_vals)
+    mean_fp16_cos = statistics.mean(fp16_cos_vals)
+    mean_i4_cos = statistics.mean(i4_cos_vals)
+
+    by_family_raw: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in tensor_reports:
+        by_family_raw[r["family"]].append(r)
+
+    by_family: dict[str, dict[str, Any]] = {}
+    for fam, rows in sorted(by_family_raw.items()):
+        by_family[fam] = {
+            "count": len(rows),
+            "mean_delta_rms": round(statistics.mean(r["delta_rms"] for r in rows), 8),
+            "mean_bf16_cosine": round(statistics.mean(r["bf16_cosine_retention"] for r in rows), 6),
+            "mean_bf16_zeroed_ratio": round(statistics.mean(r["bf16_zeroed_ratio"] for r in rows), 6),
+            "mean_fp16_cosine": round(statistics.mean(r["fp16_cosine_retention"] for r in rows), 6),
+            "mean_int4_g128_cosine": round(statistics.mean(r["int4_g128_cosine_retention"] for r in rows), 6),
+        }
+
+    verdict, reasons = classify_merge_verdict(
+        mean_bf16_cosine=mean_bf16_cos,
+        p10_bf16_cosine=p10_bf16_cos,
+        mean_bf16_zeroed_ratio=mean_bf16_zero,
+        mean_int4_cosine=mean_i4_cos,
+    )
+
+    worst_tensors = sorted(tensor_reports, key=lambda r: (r["bf16_cosine_retention"], -r["bf16_zeroed_ratio"]))[:5]
+    return {
+        "ok": True,
+        "mode": "weight-audit",
+        "backend": "numpy" if HAS_NUMPY else "stdlib",
+        "adapter_path": str(adapter_path),
+        "source_format": source_format,
+        "lora_alpha": alpha,
+        "lora_rank": rank,
+        "weight_rms_probe": weight_rms,
+        "total_tensor_pairs": len(pairs),
+        "audited_tensor_pairs": len(tensor_reports),
+        "max_rows_per_tensor": effective_max_rows,
+        "verdict": verdict,
+        "reasons": reasons,
+        "summary": {
+            "mean_delta_rms": round(statistics.mean(delta_rms_vals), 8),
+            "mean_bf16_cosine": round(mean_bf16_cos, 6),
+            "p10_bf16_cosine": round(p10_bf16_cos, 6),
+            "min_bf16_cosine": round(bf16_cos_vals[0], 6),
+            "mean_bf16_zeroed_ratio": round(mean_bf16_zero, 6),
+            "mean_fp16_cosine": round(mean_fp16_cos, 6),
+            "mean_int4_g128_cosine": round(mean_i4_cos, 6),
+        },
+        "by_family": by_family,
+        "worst_tensors": worst_tensors,
+        "elapsed_sec": round(time.monotonic() - t0, 3),
+    }
+
+
+# ── Live Paired Unmerged vs. Merged Behavioral & Logprob A/B Gate ───────────
+
+def _extract_first_token_dist(choice: dict[str, Any]) -> dict[str, float]:
+    lp = choice.get("logprobs") or {}
+    content = lp.get("content")
+    top = None
+    if isinstance(content, list) and content:
+        top = content[0].get("top_logprobs")
+    elif isinstance(lp.get("top_logprobs"), list) and lp["top_logprobs"]:
+        top = lp["top_logprobs"][0]
+    if not top:
+        return {}
+    raw: dict[str, float] = {}
+    if isinstance(top, list):
+        for entry in top:
+            if isinstance(entry, dict) and "token" in entry and isinstance(entry.get("logprob"), (int, float)):
+                raw[str(entry["token"])] = float(entry["logprob"])
+    elif isinstance(top, dict):
+        for tok, val in top.items():
+            if isinstance(val, (int, float)):
+                raw[str(tok)] = float(val)
+    if not raw:
+        return {}
+    m = max(raw.values())
+    exps = {k: math.exp(v - m) for k, v in raw.items()}
+    total = sum(exps.values())
+    return {k: v / total for k, v in exps.items()} if total > 0 else {}
+
+
+def compute_kl_js(p: dict[str, float], q: dict[str, float], eps: float = 1e-6) -> tuple[float, float]:
+    keys = set(p.keys()) | set(q.keys())
+    if not keys:
+        return 0.0, 0.0
+    p_norm = {k: p.get(k, 0.0) + eps for k in keys}
+    q_norm = {k: q.get(k, 0.0) + eps for k in keys}
+    ps = sum(p_norm.values())
+    qs = sum(q_norm.values())
+    p_norm = {k: v / ps for k, v in p_norm.items()}
+    q_norm = {k: v / qs for k, v in q_norm.items()}
+
+    kl = sum(p_norm[k] * math.log(p_norm[k] / q_norm[k]) for k in keys)
+    m_dist = {k: 0.5 * (p_norm[k] + q_norm[k]) for k in keys}
+    js = 0.5 * sum(p_norm[k] * math.log(p_norm[k] / m_dist[k]) for k in keys) + 0.5 * sum(
+        q_norm[k] * math.log(q_norm[k] / m_dist[k]) for k in keys
+    )
+    return max(0.0, kl), max(0.0, js)
+
+
+def _normalize_reply(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip())
+
+
+def _check_prompt_pass(reply: str, item: dict[str, Any]) -> bool | None:
+    has_rule = any(k in item for k in ("expected_contains", "expected_regex", "forbidden_regex"))
+    if not has_rule:
+        return None
+    if item.get("expected_contains") and str(item["expected_contains"]) not in reply:
+        return False
+    if item.get("expected_regex") and not re.search(str(item["expected_regex"]), reply, re.MULTILINE):
+        return False
+    if item.get("forbidden_regex") and re.search(str(item["forbidden_regex"]), reply, re.MULTILINE):
+        return False
+    return True
+
+
+def _query_chat(
+    *,
+    base_url: str,
+    model: str,
+    system: str,
+    prompt: str,
+    max_tokens: int,
+    temperature: float,
+    request_logprobs: bool,
+    timeout_sec: float,
+) -> dict[str, Any]:
+    url = base_url.rstrip("/")
+    if not url.endswith("/v1/chat/completions"):
+        url = f"{url}/v1/chat/completions"
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": False,
+    }
+    if request_logprobs:
+        payload["logprobs"] = True
+        payload["top_logprobs"] = 8
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    elapsed_ms = (time.monotonic() - t0) * 1000.0
+    choice = (data.get("choices") or [{}])[0]
+    msg = choice.get("message") or {}
+    content = str(msg.get("content") or "")
+    return {
+        "content": content,
+        "first_token_dist": _extract_first_token_dist(choice),
+        "latency_ms": round(elapsed_ms, 2),
+        "completion_tokens": int((data.get("usage") or {}).get("completion_tokens") or 0),
+    }
+
+
+def run_live_ab_gate(
+    *,
+    unmerged_url: str,
+    unmerged_model: str,
+    merged_url: str,
+    merged_model: str,
+    prompts: list[dict[str, Any]],
+    max_tokens: int = 256,
+    temperature: float = 0.0,
+    request_logprobs: bool = True,
+    timeout_sec: float = 60.0,
+    min_agreement: float = 0.85,
+    max_kl: float = 0.08,
+    max_pass_drop: float = 0.02,
+    query_fn=_query_chat,
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    exact_matches = 0
+    norm_matches = 0
+    kl_vals: list[float] = []
+    js_vals: list[float] = []
+    unmerged_passes = 0
+    merged_passes = 0
+    graded_count = 0
+    wins_merged = 0
+    wins_unmerged = 0
+    ties = 0
+
+    for idx, item in enumerate(prompts):
+        pid = str(item.get("id") or f"p_{idx}")
+        sys_p = str(item.get("system") or "You are a helpful, concise assistant.")
+        usr_p = str(item.get("prompt") or "")
+        u_res = query_fn(
+            base_url=unmerged_url,
+            model=unmerged_model,
+            system=sys_p,
+            prompt=usr_p,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            request_logprobs=request_logprobs,
+            timeout_sec=timeout_sec,
+        )
+        m_res = query_fn(
+            base_url=merged_url,
+            model=merged_model,
+            system=sys_p,
+            prompt=usr_p,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            request_logprobs=request_logprobs,
+            timeout_sec=timeout_sec,
+        )
+        exact = u_res["content"].strip() == m_res["content"].strip()
+        norm = _normalize_reply(u_res["content"]) == _normalize_reply(m_res["content"])
+        if exact:
+            exact_matches += 1
+        if norm:
+            norm_matches += 1
+
+        kl, js = None, None
+        if u_res.get("first_token_dist") and m_res.get("first_token_dist"):
+            kl, js = compute_kl_js(u_res["first_token_dist"], m_res["first_token_dist"])
+            kl_vals.append(kl)
+            js_vals.append(js)
+
+        u_pass = _check_prompt_pass(u_res["content"], item)
+        m_pass = _check_prompt_pass(m_res["content"], item)
+        if u_pass is not None and m_pass is not None:
+            graded_count += 1
+            if u_pass:
+                unmerged_passes += 1
+            if m_pass:
+                merged_passes += 1
+            if m_pass and not u_pass:
+                wins_merged += 1
+            elif u_pass and not m_pass:
+                wins_unmerged += 1
+            else:
+                ties += 1
+
+        rows.append({
+            "id": pid,
+            "exact_match": exact,
+            "normalized_match": norm,
+            "kl": round(kl, 6) if kl is not None else None,
+            "js": round(js, 6) if js is not None else None,
+            "unmerged_pass": u_pass,
+            "merged_pass": m_pass,
+            "unmerged_latency_ms": u_res["latency_ms"],
+            "merged_latency_ms": m_res["latency_ms"],
+        })
+
+    n = max(1, len(rows))
+    norm_agree = norm_matches / n
+    mean_kl = statistics.mean(kl_vals) if kl_vals else None
+    mean_js = statistics.mean(js_vals) if js_vals else None
+    pass_rate_u = (unmerged_passes / graded_count) if graded_count > 0 else None
+    pass_rate_m = (merged_passes / graded_count) if graded_count > 0 else None
+    pass_delta = (pass_rate_m - pass_rate_u) if (pass_rate_m is not None and pass_rate_u is not None) else None
+    lat_u = statistics.mean(r["unmerged_latency_ms"] for r in rows) if rows else 0.0
+    lat_m = statistics.mean(r["merged_latency_ms"] for r in rows) if rows else 0.0
+
+    fail_reasons: list[str] = []
+    if pass_delta is not None and pass_delta < -abs(max_pass_drop):
+        fail_reasons.append(f"merged pass-rate regressed by {pass_delta * 100:.2f} pp (limit -{abs(max_pass_drop) * 100:.2f} pp)")
+    if mean_kl is not None and mean_kl > max_kl:
+        fail_reasons.append(f"mean first-token KL {mean_kl:.4f} > {max_kl:.4f}")
+    if graded_count == 0 and norm_agree < min_agreement:
+        fail_reasons.append(f"normalized output agreement {norm_agree:.4f} < {min_agreement:.4f}")
+
+    verdict = "SHIP_UNMERGED_ADAPTER" if fail_reasons else "SHIP_MERGED"
+    return {
+        "ok": True,
+        "mode": "live-ab",
+        "verdict": verdict,
+        "reasons": fail_reasons or ["Merged model preserved fidelity within gate bounds"],
+        "summary": {
+            "prompt_count": len(rows),
+            "exact_agreement": round(exact_matches / n, 4),
+            "normalized_agreement": round(norm_agree, 4),
+            "mean_first_token_kl": round(mean_kl, 6) if mean_kl is not None else None,
+            "mean_first_token_js": round(mean_js, 6) if mean_js is not None else None,
+            "graded_count": graded_count,
+            "unmerged_pass_rate": round(pass_rate_u, 4) if pass_rate_u is not None else None,
+            "merged_pass_rate": round(pass_rate_m, 4) if pass_rate_m is not None else None,
+            "pass_rate_delta": round(pass_delta, 4) if pass_delta is not None else None,
+            "paired_wins_merged": wins_merged,
+            "paired_wins_unmerged": wins_unmerged,
+            "paired_ties": ties,
+            "mean_latency_ms_unmerged": round(lat_u, 2),
+            "mean_latency_ms_merged": round(lat_m, 2),
+            "latency_speedup_ratio": round(lat_u / lat_m, 3) if lat_m > 0 else None,
+        },
+        "rows": rows,
+    }
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Verify unmerged vs. merged RL/DPO/GRPO LoRA fidelity (offline weight audit + live paired A/B)."
+    )
+    sub = parser.add_subparsers(dest="mode", required=True)
+
+    wa = sub.add_parser("weight-audit", help="Audit BF16/FP16/INT4-g128 rounding survival of a PEFT or GGUF LoRA")
+    wa.add_argument("--adapter", required=True, help="Path to PEFT adapter directory or adapter.gguf")
+    wa.add_argument("--base-weights", default="", help="Optional base safetensors file or checkpoint directory")
+    wa.add_argument("--weight-rms", type=float, default=0.02, help="Base weight RMS probe scale when --base-weights is absent (default: 0.02)")
+    wa.add_argument("--max-tensors", type=int, default=0, help="Cap audited tensor pairs (0 = all)")
+    wa.add_argument("--max-rows-per-tensor", type=int, default=0, help="Cap sampled rows per tensor (0 = full in NumPy, 16 in stdlib)")
+    wa.add_argument("--out-json", default="", help="Optional JSON report path")
+    wa.add_argument("--no-fail-exit", action="store_true", help="Always exit 0 even on KEEP_UNMERGED_LORA")
+
+    ab = sub.add_parser("live-ab", help="Run paired behavioral + logprob A/B gate between unmerged and merged endpoints")
+    ab.add_argument("--unmerged-url", required=True)
+    ab.add_argument("--unmerged-model", required=True)
+    ab.add_argument("--merged-url", required=True)
+    ab.add_argument("--merged-model", required=True)
+    ab.add_argument("--prompts-jsonl", default="", help="Optional prompt panel JSONL (defaults to built-in 3-prompt smoke panel)")
+    ab.add_argument("--max-tokens", type=int, default=256)
+    ab.add_argument("--temperature", type=float, default=0.0)
+    ab.add_argument("--no-logprobs", action="store_true")
+    ab.add_argument("--timeout-sec", type=float, default=60.0)
+    ab.add_argument("--min-agreement", type=float, default=0.85)
+    ab.add_argument("--max-kl", type=float, default=0.08)
+    ab.add_argument("--max-pass-drop", type=float, default=0.02)
+    ab.add_argument("--out-json", default="")
+    ab.add_argument("--no-fail-exit", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.mode == "weight-audit":
+        report = audit_lora_adapter_weights(
+            Path(args.adapter),
+            weight_rms=args.weight_rms,
+            base_weights=Path(args.base_weights) if args.base_weights else None,
+            max_tensors=args.max_tensors,
+            max_rows_per_tensor=args.max_rows_per_tensor,
+        )
+        if args.out_json:
+            p = Path(args.out_json)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(report, indent=2))
+        if report["verdict"] == "KEEP_UNMERGED_LORA" and not args.no_fail_exit:
+            return 2
+        return 0
+
+    prompts = DEFAULT_AB_PANEL
+    if args.prompts_jsonl:
+        prompts = [
+            json.loads(line)
+            for line in Path(args.prompts_jsonl).read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    report = run_live_ab_gate(
+        unmerged_url=args.unmerged_url,
+        unmerged_model=args.unmerged_model,
+        merged_url=args.merged_url,
+        merged_model=args.merged_model,
+        prompts=prompts,
+        max_tokens=args.max_tokens,
+        temperature=args.temperature,
+        request_logprobs=not args.no_logprobs,
+        timeout_sec=args.timeout_sec,
+        min_agreement=args.min_agreement,
+        max_kl=args.max_kl,
+        max_pass_drop=args.max_pass_drop,
+    )
+    if args.out_json:
+        p = Path(args.out_json)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    if report["verdict"] == "SHIP_UNMERGED_ADAPTER" and not args.no_fail_exit:
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

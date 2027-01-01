@@ -9,6 +9,7 @@ import {
     parseParamCountBillions,
     parseGgufHeaderBuffer,
     inspectGgufFileHeader,
+    auditHybridSensitiveTensorPrecision,
     evaluateArtifactRiskProfile,
     computeTokenRepetitionMetrics,
     executeSandboxedClampCanary,
@@ -393,5 +394,65 @@ describe('quantcheck GGUF & Broken-on-Arrival Sanity Gate (INV-JEAN-QC-01..04)',
         } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }
+    });
+
+    it('detects hybrid GatedDeltaNet sensitive-layer <=4-bit degradation (INV-JEAN-QC-05) and passes mixed-precision builds', () => {
+        // Degraded hybrid Qwen4/Qwen3.5 layout: ssm_in, boundary blk.0, and output.weight crushed to Q4_K without imatrix
+        const degraded = auditHybridSensitiveTensorPrecision({
+            architecture: 'qwen4exp',
+            hasImatrix: false,
+            tensors: [
+                { name: 'token_embd.weight', type: 'Q8_0' },
+                { name: 'blk.0.attn_q.weight', type: 'Q4_K' },
+                { name: 'blk.1.ssm_in.weight', type: 'Q4_K' },
+                { name: 'blk.2.ssm_in.weight', type: 'Q4_K' },
+                { name: 'blk.3.ffn_gate.weight', type: 'Q4_K' },
+                { name: 'blk.4.attn_q.weight', type: 'Q8_0' },
+                { name: 'blk.5.attn_q.weight', type: 'Q4_K' },
+                { name: 'output.weight', type: 'Q4_K' }
+            ]
+        });
+        assert.equal(degraded.hybridArchitectureDetected, true);
+        assert.equal(degraded.numLayers, 6);
+        assert.equal(degraded.passed, false);
+        assert.equal(degraded.degradedByCategory.ssm_linear_attn.length, 2);
+        assert.equal(degraded.degradedByCategory.boundary_layer.length, 2);
+        assert.equal(degraded.degradedByCategory.head_or_embed.length, 1);
+        assert.ok(degraded.warnings.some((w) => w.includes('GatedDeltaNet/SSM')));
+        assert.ok(degraded.warnings.some((w) => w.includes('lacks imatrix')));
+
+        // Protected mixed-precision hybrid build: boundary layers (0,1,4,5), ssm_in/out, and heads kept at Q8_0/BF16 with imatrix
+        const protectedBuild = auditHybridSensitiveTensorPrecision({
+            architecture: 'qwen35',
+            hasImatrix: true,
+            tensors: [
+                { name: 'token_embd.weight', type: 'BF16' },
+                { name: 'blk.0.attn_q.weight', type: 'BF16' },
+                { name: 'blk.1.ssm_in.weight', type: 'BF16' },
+                { name: 'blk.2.ssm_in.weight', type: 'Q8_0' },
+                { name: 'blk.2.ffn_gate.weight', type: 'Q4_K' },
+                { name: 'blk.3.ffn_gate.weight', type: 'Q4_K' },
+                { name: 'blk.4.attn_q.weight', type: 'BF16' },
+                { name: 'blk.5.attn_q.weight', type: 'BF16' },
+                { name: 'output.weight', type: 'BF16' }
+            ]
+        });
+        assert.equal(protectedBuild.hybridArchitectureDetected, true);
+        assert.equal(protectedBuild.degradedSensitiveCount, 0);
+        assert.equal(protectedBuild.passed, true);
+        assert.equal(protectedBuild.warnings.length, 0);
+
+        // Non-hybrid architecture must not trigger false-positive hybrid warnings
+        const nonHybrid = auditHybridSensitiveTensorPrecision({
+            architecture: 'qwen3moe',
+            hasImatrix: false,
+            tensors: [
+                { name: 'blk.0.attn_q.weight', type: 'Q4_K' },
+                { name: 'blk.5.attn_q.weight', type: 'Q4_K' }
+            ]
+        });
+        assert.equal(nonHybrid.hybridArchitectureDetected, false);
+        assert.equal(nonHybrid.passed, true);
+        assert.equal(nonHybrid.warnings.length, 0);
     });
 });

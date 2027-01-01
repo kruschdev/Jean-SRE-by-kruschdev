@@ -17,8 +17,11 @@ Why this exists:
 import argparse
 import ctypes
 import glob
+import json
+import math
 import os
 import shutil
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -49,6 +52,7 @@ BLOCK_Q6_K_BYTES = 210   # 256 elements -> 210 bytes
 BLOCK_MXFP4_BYTES = 17   # 32 elements -> 17 bytes
 
 C_KERNEL_SOURCE = r"""
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -171,6 +175,135 @@ void fuse_lora_tensor(
         free(row_f32);
     }
 }
+
+void fuse_lora_tensor_with_metrics(
+    uint8_t * qdata,
+    int ttype,
+    int64_t ne0,
+    int64_t ne1,
+    int64_t r,
+    float scale,
+    const float * lora_a,
+    const float * lora_b,
+    double * out_metrics
+) {
+    const int64_t row_bytes = get_row_bytes(ttype, ne0);
+    if (row_bytes <= 0) return;
+
+    double dot = 0.0;
+    double delta_sq = 0.0;
+    double eff_sq = 0.0;
+    double err_sq = 0.0;
+    double zeroed_cnt = 0.0;
+    double nonzero_cnt = 0.0;
+
+    #pragma omp parallel reduction(+:dot, delta_sq, eff_sq, err_sq, zeroed_cnt, nonzero_cnt)
+    {
+        float * row_before = (float *)malloc(sizeof(float) * ne0);
+        float * row_f32 = (float *)malloc(sizeof(float) * ne0);
+        float * row_after = (float *)malloc(sizeof(float) * ne0);
+        #pragma omp for schedule(static)
+        for (int64_t row = 0; row < ne1; ++row) {
+            uint8_t * qrow = qdata + row * row_bytes;
+            if (ttype == 0) {
+                memcpy(row_before, qrow, sizeof(float) * ne0);
+            } else if (ttype == 1) {
+                ggml_fp16_to_fp32_row(qrow, row_before, ne0);
+            } else if (ttype == 2) {
+                dequantize_row_q4_0(qrow, row_before, ne0);
+            } else if (ttype == 3) {
+                dequantize_row_q4_1(qrow, row_before, ne0);
+            } else if (ttype == 6) {
+                dequantize_row_q5_0(qrow, row_before, ne0);
+            } else if (ttype == 8) {
+                dequantize_row_q8_0(qrow, row_before, ne0);
+            } else if (ttype == 12) {
+                dequantize_row_q4_K(qrow, row_before, ne0);
+            } else if (ttype == 13) {
+                dequantize_row_q5_K(qrow, row_before, ne0);
+            } else if (ttype == 14) {
+                dequantize_row_q6_K(qrow, row_before, ne0);
+            } else if (ttype == 30) {
+                ggml_bf16_to_fp32_row(qrow, row_before, ne0);
+            } else if (ttype == 39) {
+                dequantize_row_mxfp4(qrow, row_before, ne0);
+            }
+            memcpy(row_f32, row_before, sizeof(float) * ne0);
+
+            const float * b_row = lora_b + row * r;
+            for (int64_t k = 0; k < r; ++k) {
+                const float s = scale * b_row[k];
+                const float * a_row = lora_a + k * ne0;
+                for (int64_t col = 0; col < ne0; ++col) {
+                    row_f32[col] += s * a_row[col];
+                }
+            }
+
+            if (ttype == 0) {
+                memcpy(qrow, row_f32, sizeof(float) * ne0);
+                memcpy(row_after, qrow, sizeof(float) * ne0);
+            } else if (ttype == 1) {
+                ggml_fp32_to_fp16_row(row_f32, qrow, ne0);
+                ggml_fp16_to_fp32_row(qrow, row_after, ne0);
+            } else if (ttype == 2) {
+                quantize_row_q4_0_ref(row_f32, qrow, ne0);
+                dequantize_row_q4_0(qrow, row_after, ne0);
+            } else if (ttype == 3) {
+                quantize_row_q4_1_ref(row_f32, qrow, ne0);
+                dequantize_row_q4_1(qrow, row_after, ne0);
+            } else if (ttype == 6) {
+                quantize_row_q5_0_ref(row_f32, qrow, ne0);
+                dequantize_row_q5_0(qrow, row_after, ne0);
+            } else if (ttype == 8) {
+                quantize_row_q8_0_ref(row_f32, qrow, ne0);
+                dequantize_row_q8_0(qrow, row_after, ne0);
+            } else if (ttype == 12) {
+                quantize_row_q4_K_ref(row_f32, qrow, ne0);
+                dequantize_row_q4_K(qrow, row_after, ne0);
+            } else if (ttype == 13) {
+                quantize_row_q5_K_ref(row_f32, qrow, ne0);
+                dequantize_row_q5_K(qrow, row_after, ne0);
+            } else if (ttype == 14) {
+                quantize_row_q6_K_ref(row_f32, qrow, ne0);
+                dequantize_row_q6_K(qrow, row_after, ne0);
+            } else if (ttype == 30) {
+                ggml_fp32_to_bf16_row(row_f32, qrow, ne0);
+                ggml_bf16_to_fp32_row(qrow, row_after, ne0);
+            } else if (ttype == 39) {
+                quantize_row_mxfp4_ref(row_f32, qrow, ne0);
+                dequantize_row_mxfp4(qrow, row_after, ne0);
+            }
+
+            for (int64_t col = 0; col < ne0; ++col) {
+                const double delta = (double)row_f32[col] - (double)row_before[col];
+                const double eff = (double)row_after[col] - (double)row_before[col];
+                const double diff = eff - delta;
+                dot += eff * delta;
+                delta_sq += delta * delta;
+                eff_sq += eff * eff;
+                err_sq += diff * diff;
+                if (fabs(delta) > 1e-12) {
+                    nonzero_cnt += 1.0;
+                    if (eff == 0.0) {
+                        zeroed_cnt += 1.0;
+                    }
+                }
+            }
+        }
+        free(row_before);
+        free(row_f32);
+        free(row_after);
+    }
+
+    if (out_metrics) {
+        out_metrics[0] = dot;
+        out_metrics[1] = delta_sq;
+        out_metrics[2] = eff_sq;
+        out_metrics[3] = err_sq;
+        out_metrics[4] = zeroed_cnt;
+        out_metrics[5] = nonzero_cnt;
+    }
+}
 """
 
 
@@ -225,7 +358,66 @@ def compile_helper_so(ggml_lib_dir: str = "/usr/local/lib/ollama") -> ctypes.CDL
         ctypes.c_void_p,
     ]
     lib.fuse_lora_tensor.restype = None
+    lib.fuse_lora_tensor_with_metrics.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    lib.fuse_lora_tensor_with_metrics.restype = None
     return lib
+
+
+def summarize_delta_retention(
+    dot: float,
+    delta_sq: float,
+    eff_sq: float,
+    err_sq: float,
+    zeroed_count: float,
+    nonzero_count: float,
+) -> dict[str, float]:
+    """Convert raw FP32 delta survival accumulators into cosine retention, rel L2 error, and zeroed ratio."""
+    delta_norm = math.sqrt(max(0.0, delta_sq))
+    eff_norm = math.sqrt(max(0.0, eff_sq))
+    cosine = dot / (delta_norm * eff_norm) if (delta_norm > 0.0 and eff_norm > 0.0) else 0.0
+    rel_l2_err = math.sqrt(max(0.0, err_sq)) / delta_norm if delta_norm > 0.0 else 0.0
+    zeroed_ratio = (zeroed_count / nonzero_count) if nonzero_count > 0.0 else 0.0
+    return {
+        "cosine_retention": round(cosine, 6),
+        "rel_l2_err": round(rel_l2_err, 6),
+        "zeroed_ratio": round(zeroed_ratio, 6),
+        "delta_l2_norm": round(delta_norm, 6),
+        "effective_l2_norm": round(eff_norm, 6),
+    }
+
+
+def compute_delta_retention_metrics(
+    before_vals: list[float],
+    after_vals: list[float],
+    delta_vals: list[float],
+) -> dict[str, float]:
+    """Pure-Python retention calculator for unit testing and offline post-fuse verification."""
+    if not (len(before_vals) == len(after_vals) == len(delta_vals)):
+        raise ValueError("before_vals, after_vals, and delta_vals must have identical lengths")
+    dot = delta_sq = eff_sq = err_sq = zeroed = nonzero = 0.0
+    for b, a, d in zip(before_vals, after_vals, delta_vals):
+        eff = float(a) - float(b)
+        df = float(d)
+        diff = eff - df
+        dot += eff * df
+        delta_sq += df * df
+        eff_sq += eff * eff
+        err_sq += diff * diff
+        if abs(df) > 1e-12:
+            nonzero += 1.0
+            if eff == 0.0:
+                zeroed += 1.0
+    return summarize_delta_retention(dot, delta_sq, eff_sq, err_sq, zeroed, nonzero)
 
 
 def parse_gguf_index(path: Path):
@@ -338,7 +530,15 @@ def resolve_base_tensor_slice(base_name: str, base_tensors: dict, lora_tensors: 
     raise KeyError(f"Base tensor {base_name} (or attn_qkv.weight) not found in base GGUF")
 
 
-def fuse_lora_into_gguf(base_gguf: Path, adapter_gguf: Path, output_gguf: Path):
+def fuse_lora_into_gguf(
+    base_gguf: Path,
+    adapter_gguf: Path,
+    output_gguf: Path,
+    *,
+    audit_retention: bool = False,
+    min_cosine: float | None = None,
+    report_json: Path | None = None,
+):
     t0 = time.monotonic()
     lib = compile_helper_so()
 
@@ -369,7 +569,9 @@ def fuse_lora_into_gguf(base_gguf: Path, adapter_gguf: Path, output_gguf: Path):
                 raise ValueError(f"Missing {b_name} in {adapter_gguf}")
             lora_pairs.append((base_name, tname, b_name))
 
-    print(f"[fuse] Fusing {len(lora_pairs)} LoRA tensor pairs (alpha={lora_alpha}) using OpenMP...")
+    collect_metrics = bool(audit_retention or (min_cosine is not None) or (report_json is not None))
+    retention_rows = []
+    print(f"[fuse] Fusing {len(lora_pairs)} LoRA tensor pairs (alpha={lora_alpha}, audit_retention={collect_metrics}) using OpenMP...")
     t_fuse_start = time.monotonic()
 
     with open(tmp_out, "r+b") as f_out:
@@ -401,16 +603,35 @@ def fuse_lora_into_gguf(base_gguf: Path, adapter_gguf: Path, output_gguf: Path):
             a_ptr = ctypes.cast(ctypes.c_char_p(a_buf), ctypes.c_void_p)
             b_ptr = ctypes.cast(ctypes.c_char_p(b_buf), ctypes.c_void_p)
 
-            lib.fuse_lora_tensor(
-                ctypes.cast(q_ptr, ctypes.c_void_p),
-                int(ttype),
-                int(ne0),
-                int(ne1),
-                int(r),
-                float(scale),
-                a_ptr,
-                b_ptr,
-            )
+            if collect_metrics:
+                metrics_arr = (ctypes.c_double * 6)()
+                lib.fuse_lora_tensor_with_metrics(
+                    ctypes.cast(q_ptr, ctypes.c_void_p),
+                    int(ttype),
+                    int(ne0),
+                    int(ne1),
+                    int(r),
+                    float(scale),
+                    a_ptr,
+                    b_ptr,
+                    metrics_arr,
+                )
+                row_m = summarize_delta_retention(
+                    metrics_arr[0], metrics_arr[1], metrics_arr[2],
+                    metrics_arr[3], metrics_arr[4], metrics_arr[5],
+                )
+                retention_rows.append({"tensor": resolved_label, "type": ttype, "shape": [ne0, ne1], **row_m})
+            else:
+                lib.fuse_lora_tensor(
+                    ctypes.cast(q_ptr, ctypes.c_void_p),
+                    int(ttype),
+                    int(ne0),
+                    int(ne1),
+                    int(r),
+                    float(scale),
+                    a_ptr,
+                    b_ptr,
+                )
 
             f_out.seek(abs_offset)
             f_out.write(q_buf)
@@ -418,12 +639,42 @@ def fuse_lora_into_gguf(base_gguf: Path, adapter_gguf: Path, output_gguf: Path):
             if idx % 32 == 0 or idx == len(lora_pairs):
                 print(f"[fuse]   {idx}/{len(lora_pairs)} tensors fused ({resolved_label}, type={ttype}, shape={ne0}x{ne1}, r={r})")
 
+    retention_summary = None
+    if collect_metrics and retention_rows:
+        cos_vals = sorted(r["cosine_retention"] for r in retention_rows)
+        mean_cos = statistics.mean(cos_vals)
+        mean_zero = statistics.mean(r["zeroed_ratio"] for r in retention_rows)
+        retention_summary = {
+            "tensors_measured": len(retention_rows),
+            "mean_cosine_retention": round(mean_cos, 6),
+            "min_cosine_retention": round(cos_vals[0], 6),
+            "mean_zeroed_ratio": round(mean_zero, 6),
+            "recommendation": "KEEP_UNMERGED_LORA" if mean_cos < 0.85 else ("MERGE_WARN_LOSS" if mean_cos < 0.95 else "MERGE_SAFE"),
+            "worst_tensors": sorted(retention_rows, key=lambda r: r["cosine_retention"])[:5],
+        }
+        print(
+            f"[fuse:audit] mean_cosine={retention_summary['mean_cosine_retention']} "
+            f"min_cosine={retention_summary['min_cosine_retention']} "
+            f"zeroed={retention_summary['mean_zeroed_ratio'] * 100:.1f}% "
+            f"verdict={retention_summary['recommendation']}"
+        )
+        if report_json is not None:
+            report_json.parent.mkdir(parents=True, exist_ok=True)
+            report_json.write_text(json.dumps({"summary": retention_summary, "tensors": retention_rows}, indent=2) + "\n", encoding="utf-8")
+        if min_cosine is not None and mean_cos < float(min_cosine):
+            if tmp_out != output_gguf and tmp_out.exists():
+                tmp_out.unlink()
+            raise RuntimeError(
+                f"LoRA fuse retention gate failed: mean cosine {mean_cos:.4f} < --min-cosine {min_cosine:.4f}; keep adapter unmerged"
+            )
+
     if tmp_out != output_gguf:
         os.replace(tmp_out, output_gguf)
 
     dt_fuse = time.monotonic() - t_fuse_start
     dt_total = time.monotonic() - t0
     print(f"[fuse] Done! Fused {len(lora_pairs)} tensors in {dt_fuse:.2f}s (total {dt_total:.2f}s) -> {output_gguf}")
+    return retention_summary
 
 
 def main():
@@ -431,12 +682,18 @@ def main():
     parser.add_argument("--base-gguf", required=True, help="Path to base GGUF file")
     parser.add_argument("--adapter-gguf", required=True, help="Path to GGUF LoRA adapter (adapter.gguf)")
     parser.add_argument("--output-gguf", required=True, help="Path to output fused GGUF file")
+    parser.add_argument("--audit-retention", action="store_true", help="Compute exact post-fuse LoRA delta cosine survival")
+    parser.add_argument("--min-cosine", type=float, default=None, help="Fail closed if mean post-fuse cosine retention falls below threshold")
+    parser.add_argument("--report-json", default="", help="Optional path to write per-tensor retention report JSON")
     args = parser.parse_args()
 
     fuse_lora_into_gguf(
         Path(args.base_gguf),
         Path(args.adapter_gguf),
         Path(args.output_gguf),
+        audit_retention=bool(args.audit_retention),
+        min_cosine=args.min_cosine,
+        report_json=Path(args.report_json) if args.report_json else None,
     )
 
 
