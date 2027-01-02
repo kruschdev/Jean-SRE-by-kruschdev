@@ -250,6 +250,7 @@ def render_recipe_yaml(recipe: dict[str, Any]) -> str:
 def build_llama_quantize_tensor_type_args(
     *,
     num_layers: int,
+    full_attention_interval: int = 4,
     boundary_layers: int = 2,
     sensitive_dtype: str = "q8_0",
     ssm_dtype: str = "q8_0",
@@ -258,21 +259,32 @@ def build_llama_quantize_tensor_type_args(
     """Build `--tensor-type` CLI flags for mixed-precision `llama-quantize` GGUF builds."""
     if num_layers < 1:
         raise ValueError(f"num_layers must be >= 1, got {num_layers}")
+    if full_attention_interval < 0:
+        raise ValueError(f"full_attention_interval must be >= 0, got {full_attention_interval}")
     if boundary_layers < 0 or boundary_layers * 2 > num_layers:
         raise ValueError(f"Invalid boundary_layers={boundary_layers} for num_layers={num_layers}")
 
+    exclude_1d_lookahead = r"(?!.*(?:(?:^|\.|_)norm|ssm_conv1d)\.weight$)"
     rules: list[str] = [
         f"^token_embd\\.weight$={sensitive_dtype}",
         f"^output\\.weight$={sensitive_dtype}",
         f"\\.ssm_(?:in|out|a|dt|ba|alpha|beta|beta_alpha)\\.weight$={ssm_dtype}",
-        f"\\.attn_(?:qkv|gate)\\.weight$={ssm_dtype}",
-        f"(?:^|\\.)mtp\\.(?!.*_norm\\.weight$).+\\.weight$={sensitive_dtype}",
     ]
+    ssm_indices = [
+        idx
+        for idx in range(num_layers)
+        if not (full_attention_interval > 0 and ((idx + 1) % full_attention_interval == 0))
+    ]
+    if ssm_indices:
+        ssm_group = "|".join(str(i) for i in ssm_indices)
+        rules.append(f"^blk\\.(?:{ssm_group})\\.attn_(?:qkv|gate)\\.weight$={ssm_dtype}")
+
+    rules.append(f"(?:^|\\.)mtp{exclude_1d_lookahead}\\..+\\.weight$={sensitive_dtype}")
     if boundary_layers > 0:
         b_indices = sorted(set(range(boundary_layers)) | set(range(num_layers - boundary_layers, num_layers)))
         idx_group = "|".join(str(i) for i in b_indices)
         rules.append(
-            f"^blk\\.(?:{idx_group})\\.(?!.*(?:_norm|ssm_conv1d)\\.weight$).+\\.weight$={sensitive_dtype}"
+            f"^blk\\.(?:{idx_group}){exclude_1d_lookahead}\\..+\\.weight$={sensitive_dtype}"
         )
     if keep_shared_expert:
         rules.append(f"\\.ffn_(?:gate|up|down)_shexp\\.weight$={sensitive_dtype}")
@@ -450,6 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     recipe_yaml = render_recipe_yaml(recipe)
     llama_args = build_llama_quantize_tensor_type_args(
         num_layers=num_layers,
+        full_attention_interval=preset["full_attention_interval"],
         boundary_layers=boundary_layers,
         sensitive_dtype=preset["gguf_sensitive_dtype"],
         ssm_dtype=preset["gguf_sensitive_dtype"],

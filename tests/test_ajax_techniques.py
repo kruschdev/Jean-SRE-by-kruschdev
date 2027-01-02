@@ -95,6 +95,45 @@ def _write_synthetic_gguf(
     return path
 
 
+def _write_synthetic_gguf_explicit_offsets(
+    path: Path,
+    *,
+    kvs: dict[str, tuple[int, Any]] | None = None,
+    tensors: list[tuple[str, tuple[int, ...], int, int]],
+    data_payload: bytes,
+    alignment: int = 32,
+) -> Path:
+    """Write a synthetic GGUF v3 file with explicit per-tensor relative offsets and raw data payload."""
+    kv_items = kvs or {}
+    kv_buf = bytearray()
+    for k, (vtype, val) in kv_items.items():
+        kv_buf += _gguf_str(k)
+        kv_buf += struct.pack("<I", vtype)
+        if vtype == 4:
+            kv_buf += struct.pack("<I", int(val))
+        elif vtype == 6:
+            kv_buf += struct.pack("<f", float(val))
+        elif vtype == 8:
+            kv_buf += _gguf_str(str(val))
+        else:
+            raise ValueError(f"Unsupported test KV type {vtype}")
+
+    desc_buf = bytearray()
+    for name, dims, ttype, rel_offset in tensors:
+        desc_buf += _gguf_str(name)
+        desc_buf += struct.pack("<I", len(dims))
+        for d in dims:
+            desc_buf += struct.pack("<Q", int(d))
+        desc_buf += struct.pack("<IQ", int(ttype), int(rel_offset))
+
+    hdr = struct.pack("<4sIQQ", b"GGUF", 3, len(tensors), len(kv_items))
+    pre_data = hdr + bytes(kv_buf) + bytes(desc_buf)
+    pad = (alignment - (len(pre_data) % alignment)) % alignment
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(pre_data + (b"\x00" * pad) + data_payload)
+    return path
+
+
 def _f32_list_to_bf16_bytes(vals: list[float]) -> bytes:
     out = bytearray()
     for v in vals:
@@ -236,10 +275,12 @@ class TestHybridMixedPrecisionQuantization(unittest.TestCase):
             "blk.5.ssm_beta_alpha.weight",
             "blk.5.ssm_alpha.weight",
             "blk.5.ssm_beta.weight",
+            "blk.2.attn_qkv.weight",
             "blk.5.attn_qkv.weight",
             "blk.5.attn_gate.weight",
             "mtp.fc.weight",
             "blk.0.mtp.proj.weight",
+            "blk.5.mtp.proj.weight",
             "blk.0.attn_q.weight",
             "blk.39.ffn_down_exps.weight",
             "blk.10.ffn_gate_shexp.weight",
@@ -247,15 +288,43 @@ class TestHybridMixedPrecisionQuantization(unittest.TestCase):
             self.assertTrue(matches_any(should_match), f"Expected match for {should_match}")
 
         for should_not_match in (
+            "blk.0.norm.weight",
             "blk.0.attn_norm.weight",
             "blk.0.ffn_norm.weight",
             "blk.39.post_attention_norm.weight",
             "blk.0.ssm_conv1d.weight",
             "blk.5.ssm_conv1d.weight",
+            "mtp.norm.weight",
+            "blk.0.mtp.norm.weight",
+            "blk.5.mtp.norm.weight",
+            "mtp.0.norm.weight",
             "mtp.0.attn_norm.weight",
+            "mtp.0.ssm_conv1d.weight",
+            "mtp.ssm_conv1d.weight",
+            "blk.0.mtp.0.ssm_conv1d.weight",
+            # Full-attention layers (interval=4 -> 3, 7, 11, ..., 35) must NOT get SSM attn_qkv/gate overrides
+            "blk.3.attn_qkv.weight",
+            "blk.7.attn_gate.weight",
+            "blk.11.attn_qkv.weight",
+            "blk.35.attn_gate.weight",
             "blk.10.ffn_gate.weight",
         ):
             self.assertFalse(matches_any(should_not_match), f"Must NOT override 1D/non-sensitive {should_not_match}")
+
+        # Verify custom full_attention_interval=2 and interval=1 (all full-attention -> no SSM attn override)
+        args_int2 = quant_mod.build_llama_quantize_tensor_type_args(
+            num_layers=6, full_attention_interval=2, boundary_layers=0
+        )
+        pats_int2 = [re.compile(args_int2[i + 1].rsplit("=", 1)[0]) for i in range(0, len(args_int2), 2)]
+        self.assertTrue(any(p.search("blk.0.attn_qkv.weight") for p in pats_int2))
+        self.assertTrue(any(p.search("blk.2.attn_gate.weight") for p in pats_int2))
+        self.assertFalse(any(p.search("blk.1.attn_qkv.weight") for p in pats_int2))
+        self.assertFalse(any(p.search("blk.3.attn_gate.weight") for p in pats_int2))
+
+        args_int1 = quant_mod.build_llama_quantize_tensor_type_args(
+            num_layers=4, full_attention_interval=1, boundary_layers=0
+        )
+        self.assertNotIn("attn_(?:qkv|gate)", " ".join(args_int1))
 
     def test_gptq_ignores_group_size_config_groups_and_execute_wiring(self) -> None:
         ignores = quant_mod.build_gptq_ignore_patterns(num_layers=12, boundary_layers=2, keep_shared_expert=True)
@@ -582,8 +651,8 @@ class TestLoraMergeFidelityGate(unittest.TestCase):
                 "use_rslora": True,
                 "rank_pattern": {"layers.1": 99},  # must NEVER corrupt shape-derived mod_r!
                 "alpha_pattern": {
-                    "q_proj": 8,
                     r"layers\.1\.self_attn\.q_proj": 32,
+                    "q_proj": 8,
                     "layers.1": 64,  # must NOT substring-match layers.10!
                 },
             }
@@ -607,7 +676,7 @@ class TestLoraMergeFidelityGate(unittest.TestCase):
             p_l10_q = by_name["base_model.model.model.layers.10.self_attn.q_proj"]
             p_l10_k = by_name["base_model.model.model.layers.10.self_attn.k_proj"]
 
-            # rank stays 4 (sqrt(4)=2 under rsLoRA), longest pattern wins on layer 1 q_proj
+            # rank stays 4 (sqrt(4)=2 under rsLoRA), first matching pattern wins in insertion order
             self.assertEqual(p_l1_q["rank"], 4)
             self.assertEqual(p_l1_q["alpha"], 32.0)
             self.assertAlmostEqual(p_l1_q["scale"], 32.0 / math.sqrt(4), places=6)
@@ -618,6 +687,104 @@ class TestLoraMergeFidelityGate(unittest.TestCase):
             # layer 10 k_proj gets default alpha=16
             self.assertEqual(p_l10_k["alpha"], 16.0)
             self.assertAlmostEqual(p_l10_k["scale"], 16.0 / math.sqrt(4), places=6)
+
+            # Insertion order (first match wins, matching PEFT get_pattern_key), NOT longest match
+            ordered_first = verify_mod._match_alpha_pattern(
+                "base_model.model.model.layers.1.self_attn.q_proj",
+                {"q_proj": 8, r"layers\.1\.self_attn\.q_proj": 32},
+            )
+            self.assertEqual(ordered_first, 8.0)
+
+            # Grouped regex alternation {"q_proj|k_proj": 8} matches BOTH q_proj and k_proj, not v_proj
+            alt_pat = {"q_proj|k_proj": 8}
+            self.assertEqual(
+                verify_mod._match_alpha_pattern("base_model.model.model.layers.10.self_attn.q_proj", alt_pat),
+                8.0,
+            )
+            self.assertEqual(
+                verify_mod._match_alpha_pattern("base_model.model.model.layers.10.self_attn.k_proj", alt_pat),
+                8.0,
+            )
+            self.assertIsNone(
+                verify_mod._match_alpha_pattern("base_model.model.model.layers.10.self_attn.v_proj", alt_pat)
+            )
+            self.assertIsNone(
+                verify_mod._match_alpha_pattern("base_model.model.model.layers.10.self_attn.q_proj_extra", alt_pat)
+            )
+
+    def test_gguf_lora_rejects_overlapping_spans_and_orphan_tensors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. Partial overlapping tensor spans in GGUF LoRA
+            overlap_partial = _write_synthetic_gguf_explicit_offsets(
+                root / "overlap_partial.gguf",
+                kvs={"adapter.lora.alpha": (6, 4.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), 0, 0),   # 32B -> [0, 32)
+                    ("blk.0.attn_q.weight.lora_b", (2, 4), 0, 16),  # overlaps at 16!
+                ],
+                data_payload=b"\x00" * 64,
+            )
+            with self.assertRaisesRegex(ValueError, "Overlapping GGUF"):
+                verify_mod.load_gguf_lora_pairs(overlap_partial)
+
+            # 2. Identical offset overlap in GGUF LoRA
+            overlap_same = _write_synthetic_gguf_explicit_offsets(
+                root / "overlap_same.gguf",
+                kvs={"adapter.lora.alpha": (6, 4.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), 0, 0),
+                    ("blk.0.attn_q.weight.lora_b", (2, 4), 0, 0),
+                ],
+                data_payload=b"\x00" * 64,
+            )
+            with self.assertRaisesRegex(ValueError, "Overlapping GGUF"):
+                verify_mod.load_gguf_lora_pairs(overlap_same)
+
+            # 3. Orphan .lora_a (missing .lora_b)
+            a_raw = struct.pack("<8f", *([0.1] * 8))
+            b_raw = struct.pack("<8f", *([0.1] * 8))
+            orphan_a = _write_synthetic_gguf(
+                root / "orphan_a.gguf",
+                kvs={"adapter.lora.alpha": (6, 4.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), 0, a_raw),
+                    ("blk.0.attn_q.weight.lora_b", (2, 4), 0, b_raw),
+                    ("blk.0.attn_k.weight.lora_a", (4, 2), 0, a_raw),
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "Orphan GGUF LoRA"):
+                verify_mod.load_gguf_lora_pairs(orphan_a)
+
+            # 4. Orphan .lora_b (missing .lora_a)
+            orphan_b = _write_synthetic_gguf(
+                root / "orphan_b.gguf",
+                kvs={"adapter.lora.alpha": (6, 4.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), 0, a_raw),
+                    ("blk.0.attn_q.weight.lora_b", (2, 4), 0, b_raw),
+                    ("blk.0.attn_k.weight.lora_b", (2, 4), 0, b_raw),
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "Orphan GGUF LoRA"):
+                verify_mod.load_gguf_lora_pairs(orphan_b)
+
+            # 5. Orphan .lora_B.weight in PEFT safetensors
+            peft_orphan = root / "peft_orphan"
+            peft_orphan.mkdir()
+            (peft_orphan / "adapter_config.json").write_text(
+                json.dumps({"peft_type": "LORA", "r": 2, "lora_alpha": 4}), encoding="utf-8"
+            )
+            _write_safetensors_file(
+                peft_orphan / "adapter_model.safetensors",
+                {
+                    "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": ("F32", [2, 4], a_raw),
+                    "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": ("F32", [4, 2], b_raw),
+                    "base_model.model.model.layers.0.self_attn.k_proj.lora_B.weight": ("F32", [4, 2], b_raw),
+                },
+            )
+            with self.assertRaisesRegex(ValueError, "Orphan PEFT LoRA"):
+                verify_mod.load_peft_lora_pairs(peft_orphan)
 
     def test_base_weights_validation_unindexed_shards_and_gguf_hf_mapping(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -765,6 +932,105 @@ class TestLoraMergeFidelityGate(unittest.TestCase):
         )
         self.assertEqual(res_fp["verdict"], "SHIP_MERGED")
 
+    def test_live_ab_structured_content_and_canonical_tool_calls(self) -> None:
+        class FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 1. Structured empty content=[] or textless list MUST be treated as empty (never "[]")
+        for payload in (
+            {"choices": [{"message": {"role": "assistant", "content": []}}]},
+            {"choices": [{"message": {"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}}]},
+        ):
+            with mock.patch("urllib.request.urlopen", return_value=FakeResp(json.dumps(payload).encode("utf-8"))):
+                r = verify_mod._query_chat(
+                    base_url="http://127.0.0.1:8001/v1", model="m", system="s", prompt="p",
+                    max_tokens=16, temperature=0.0, request_logprobs=False, timeout_sec=5.0,
+                )
+                self.assertEqual(r["content"], "")
+                self.assertFalse(r["valid_response"])
+
+        # 2. Structured text content blocks extract cleanly
+        blocks_payload = {
+            "choices": [{"message": {"role": "assistant", "content": [{"type": "text", "text": "SELECT $1"}]}}]
+        }
+        with mock.patch("urllib.request.urlopen", return_value=FakeResp(json.dumps(blocks_payload).encode("utf-8"))):
+            r_blk = verify_mod._query_chat(
+                base_url="http://127.0.0.1:8001/v1", model="m", system="s", prompt="p",
+                max_tokens=16, temperature=0.0, request_logprobs=False, timeout_sec=5.0,
+            )
+            self.assertTrue(r_blk["valid_response"])
+            self.assertEqual(r_blk["content"], "SELECT $1")
+
+        # 3. Empty content=[] fails run_live_ab_gate closed
+        res_empty_list = verify_mod.run_live_ab_gate(
+            unmerged_url="http://u", unmerged_model="u", merged_url="http://m", merged_model="m",
+            prompts=[{"id": "p1", "prompt": "hi"}],
+            request_logprobs=False,
+            query_fn=lambda **kw: {"content": [], "tool_calls": [], "first_token_dist": {}, "latency_ms": 5.0},
+        )
+        self.assertEqual(res_empty_list["verdict"], "SHIP_UNMERGED_ADAPTER")
+        self.assertEqual(res_empty_list["summary"]["empty_response_count"], 2)
+
+        # 4. Identical tool calls with DIFFERENT ephemeral ids and DIFFERENT JSON key order MATCH
+        def mock_same_tools(**kw):
+            if kw["model"] == "u":
+                return {
+                    "content": [],
+                    "tool_calls": [{
+                        "id": "call_aaa",
+                        "type": "function",
+                        "function": {"name": "run_sql", "arguments": '{"limit": 10, "query": "SELECT 1"}'},
+                    }],
+                    "first_token_dist": {"{": 1.0},
+                    "latency_ms": 10.0,
+                }
+            return {
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_zzz",
+                    "type": "function",
+                    "function": {"name": "run_sql", "arguments": '{"query":"SELECT 1","limit":10}'},
+                }],
+                "first_token_dist": {"{": 1.0},
+                "latency_ms": 8.0,
+            }
+
+        res_same_tc = verify_mod.run_live_ab_gate(
+            unmerged_url="http://u", unmerged_model="u", merged_url="http://m", merged_model="m",
+            prompts=[{"id": "tc1", "prompt": "run query"}],
+            query_fn=mock_same_tools,
+        )
+        self.assertEqual(res_same_tc["verdict"], "SHIP_MERGED")
+        self.assertTrue(res_same_tc["rows"][0]["exact_match"])
+        self.assertTrue(res_same_tc["rows"][0]["normalized_match"])
+
+        # 5. Identical text "OK" with DIFFERENT tool calls MUST NOT falsely match!
+        def mock_diff_tools_same_text(**kw):
+            fn_name = "read_file" if kw["model"] == "u" else "delete_file"
+            return {
+                "content": "OK",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": fn_name, "arguments": '{"path": "/tmp/x"}'},
+                }],
+                "first_token_dist": {"OK": 1.0},
+                "latency_ms": 10.0,
+            }
+
+        res_diff_tc = verify_mod.run_live_ab_gate(
+            unmerged_url="http://u", unmerged_model="u", merged_url="http://m", merged_model="m",
+            prompts=[{"id": "tc2", "prompt": "inspect file"}],
+            query_fn=mock_diff_tools_same_text,
+        )
+        self.assertEqual(res_diff_tc["verdict"], "SHIP_UNMERGED_ADAPTER")
+        self.assertFalse(res_diff_tc["rows"][0]["exact_match"])
+        self.assertFalse(res_diff_tc["rows"][0]["normalized_match"])
+
 
 class TestFuseLoraIntoGgufHardening(unittest.TestCase):
     def test_decode_f16_bf16_validation_and_c_kernel_fp32_cancellation(self) -> None:
@@ -813,12 +1079,11 @@ class TestFuseLoraIntoGgufHardening(unittest.TestCase):
             report_f = root / "report.json"
 
             with mock.patch.object(fuse_mod, "compile_helper_so", return_value=lib):
-                # Test report_json path collision against base, adapter, output, and staging tmp
+                # Test report_json path collision against base, adapter, and output
                 for bad_rep in (
                     base_f,
                     adapter_f,
                     out_f,
-                    out_f.with_name(f".{out_f.name}.tmp.{os.getpid()}"),
                 ):
                     with self.assertRaises(ValueError):
                         fuse_mod.fuse_lora_into_gguf(base_f, adapter_f, out_f, report_json=bad_rep)
@@ -866,10 +1131,10 @@ class TestFuseLoraIntoGgufHardening(unittest.TestCase):
                     fuse_mod.fuse_lora_into_gguf(
                         cancel_base, tiny_adapter, cancel_base, min_cosine=0.5, report_json=cancel_report
                     )
-                # Base GGUF is byte-for-byte untouched and sibling tmp file was cleaned up
+                # Base GGUF is byte-for-byte untouched and no exclusive sibling staging tmp files remain
                 self.assertEqual(cancel_base.read_bytes(), cancel_orig_bytes)
-                tmp_sibling = cancel_base.with_name(f".{cancel_base.name}.tmp.{os.getpid()}")
-                self.assertFalse(tmp_sibling.exists())
+                leftover_tmps = list(root.glob(f".{cancel_base.name}.*.tmp"))
+                self.assertEqual(leftover_tmps, [])
                 # Report proves FP32 cancellation was caught (zeroed_ratio=1.0, cosine=0.0)
                 cancel_data = json.loads(cancel_report.read_text(encoding="utf-8"))
                 self.assertEqual(cancel_data["summary"]["mean_zeroed_ratio"], 1.0)
@@ -917,6 +1182,275 @@ class TestFuseLoraIntoGgufHardening(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 fuse_mod.fuse_lora_into_gguf(base_f, bad_dtype_adapter, root / "o3.gguf")
+
+    def test_fuse_r02_staging_hardlinks_c_parity_nonfinite_qkv_spans_and_orphans(self) -> None:
+        import ctypes
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib = _compile_f32_only_fuse_so(root)
+
+            # 1. [Finding 3] Bit-for-bit C kernel parity between fuse_lora_tensor (8-arg) and fuse_lora_tensor_with_metrics (9-arg)
+            # Use a rank-4 rounding-sensitive vector where sequential FP32 (1.0 + 4e-8 x4 == 1.0) differs from FP64 row_delta!
+            ne0, ne1, r = 4, 2, 4
+            init_f32 = struct.pack(f"<{ne0 * ne1}f", *([1.0] * (ne0 * ne1)))
+            a_vals = [4e-8] * (r * ne0)
+            b_vals = [1.0] * (ne1 * r)
+            a_arr = (ctypes.c_float * (r * ne0))(*a_vals)
+            b_arr = (ctypes.c_float * (ne1 * r))(*b_vals)
+            buf_plain = bytearray(init_f32)
+            buf_metrics = bytearray(init_f32)
+            q_plain = (ctypes.c_uint8 * len(buf_plain)).from_buffer(buf_plain)
+            q_metrics = (ctypes.c_uint8 * len(buf_metrics)).from_buffer(buf_metrics)
+            metrics_out = (ctypes.c_double * 6)()
+
+            lib.fuse_lora_tensor(
+                ctypes.cast(q_plain, ctypes.c_void_p),
+                fuse_mod.GGML_TYPE_F32, ne0, ne1, r, 1.0,
+                ctypes.cast(a_arr, ctypes.c_void_p), ctypes.cast(b_arr, ctypes.c_void_p),
+            )
+            lib.fuse_lora_tensor_with_metrics(
+                ctypes.cast(q_metrics, ctypes.c_void_p),
+                fuse_mod.GGML_TYPE_F32, ne0, ne1, r, 1.0,
+                ctypes.cast(a_arr, ctypes.c_void_p), ctypes.cast(b_arr, ctypes.c_void_p),
+                metrics_out,
+            )
+            self.assertEqual(bytes(buf_plain), bytes(buf_metrics))
+            fused_unpacked = struct.unpack(f"<{ne0 * ne1}f", bytes(buf_plain))
+            # Double-precision accumulation yields 1.0 + 1.6e-7 -> next FP32 above 1.0 (not washed out to 1.0!)
+            self.assertTrue(all(v > 1.0 for v in fused_unpacked))
+
+            # 2. [Finding 4] NaN/Inf fail-closed & exact zero-error cosine 1.0
+            for bad_val in (float("nan"), float("inf"), float("-inf")):
+                nf = fuse_mod.summarize_delta_retention(bad_val, 1.0, 1.0, 0.0, 0.0, 4.0)
+                self.assertTrue(nf["non_finite"])
+                self.assertEqual(nf["raw_cosine_retention"], 0.0)
+                self.assertEqual(nf["cosine_retention"], 0.0)
+                self.assertEqual(nf["rel_l2_err"], 1.0)
+                self.assertEqual(nf["zeroed_ratio"], 1.0)
+
+            # delta_sq = 0.03 has 0.03 / (sqrt(0.03) * sqrt(0.03)) < 1.0 in IEEE-754 FP64,
+            # but err_sq == 0.0 must return exact raw_cosine_retention == 1.0 so min_cosine=1.0 passes!
+            exact_m = fuse_mod.summarize_delta_retention(0.03, 0.03, 0.03, 0.0, 0.0, 3.0)
+            self.assertFalse(exact_m["non_finite"])
+            self.assertEqual(exact_m["raw_cosine_retention"], 1.0)
+            self.assertEqual(exact_m["cosine_retention"], 1.0)
+
+            # Real C kernel fusion passing min_cosine=1.0 (exact FP32 merge)
+            base_f = _write_synthetic_gguf(
+                root / "base.gguf",
+                tensors=[("blk.0.attn_q.weight", (4, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<8f", *([1.0] * 8)))],
+            )
+            exact_adapter = _write_synthetic_gguf(
+                root / "exact_adapter.gguf",
+                kvs={"adapter.lora.alpha": (6, 2.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<8f", *([0.5] * 8))),
+                    ("blk.0.attn_q.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([0.25] * 4))),
+                ],
+            )
+            nan_adapter = _write_synthetic_gguf(
+                root / "nan_adapter.gguf",
+                kvs={"adapter.lora.alpha": (6, 2.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<8f", float("nan"), *([0.5] * 7))),
+                    ("blk.0.attn_q.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([0.25] * 4))),
+                ],
+            )
+            inf_adapter = _write_synthetic_gguf(
+                root / "inf_adapter.gguf",
+                kvs={"adapter.lora.alpha": (6, 2.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<8f", float("inf"), *([0.5] * 7))),
+                    ("blk.0.attn_q.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([0.25] * 4))),
+                ],
+            )
+
+            with mock.patch.object(fuse_mod, "compile_helper_so", return_value=lib):
+                # Exact min_cosine=1.0 passes even when dot/(sqrt(d)*sqrt(e)) would otherwise round below 1.0
+                class MockZeroErrLib:
+                    @staticmethod
+                    def fuse_lora_tensor_with_metrics(q, t, ne0, ne1, r, sc, a, b, out_m):
+                        out_m[0] = 0.03
+                        out_m[1] = 0.03
+                        out_m[2] = 0.03
+                        out_m[3] = 0.0
+                        out_m[4] = 0.0
+                        out_m[5] = 8.0
+
+                with mock.patch.object(fuse_mod, "compile_helper_so", return_value=MockZeroErrLib()):
+                    out_exact = root / "exact_1_0.gguf"
+                    s1 = fuse_mod.fuse_lora_into_gguf(base_f, exact_adapter, out_exact, min_cosine=1.0)
+                    self.assertEqual(s1["mean_cosine_retention"], 1.0)
+                    self.assertTrue(out_exact.is_file())
+
+                # Real compiled C kernel with NaN and Inf adapters fails closed before os.replace and emits KEEP_UNMERGED_LORA
+                for label, bad_ad in (("nan", nan_adapter), ("inf", inf_adapter)):
+                    out_nf = root / f"out_{label}.gguf"
+                    rep_nf = root / f"rep_{label}.json"
+                    with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                        fuse_mod.fuse_lora_into_gguf(
+                            base_f, bad_ad, out_nf, audit_retention=True, min_cosine=-1.0, report_json=rep_nf
+                        )
+                    self.assertFalse(out_nf.exists())
+                    self.assertEqual(list(root.glob(f".{out_nf.name}.*.tmp")), [])
+                    rep_obj = json.loads(rep_nf.read_text(encoding="utf-8"))
+                    self.assertEqual(rep_obj["summary"]["recommendation"], "KEEP_UNMERGED_LORA")
+                    self.assertEqual(rep_obj["summary"]["non_finite_tensors"], 1)
+
+                # 3. [Finding 1] Base file named .out.gguf.tmp.<pid> is NEVER overwritten or deleted by exclusive staging
+                target_out = root / "out.gguf"
+                tricky_base = root / f".{target_out.name}.tmp.{os.getpid()}"
+                tricky_base.write_bytes(base_f.read_bytes())
+                tricky_orig = tricky_base.read_bytes()
+
+                # Failure path (NaN adapter) must NOT delete tricky_base
+                with self.assertRaises(RuntimeError):
+                    fuse_mod.fuse_lora_into_gguf(tricky_base, nan_adapter, target_out, min_cosine=0.5)
+                self.assertTrue(tricky_base.exists())
+                self.assertEqual(tricky_base.read_bytes(), tricky_orig)
+                self.assertFalse(target_out.exists())
+                self.assertEqual(list(root.glob(f".{target_out.name}.*.tmp")), [])
+
+                # Success path preserves tricky_base untouched while writing target_out
+                fuse_mod.fuse_lora_into_gguf(tricky_base, exact_adapter, target_out, min_cosine=1.0)
+                self.assertTrue(tricky_base.exists())
+                self.assertEqual(tricky_base.read_bytes(), tricky_orig)
+                self.assertTrue(target_out.is_file())
+
+                # 4. [Finding 2] Hard-link aliases of base_gguf, adapter_gguf, and existing output_gguf are rejected
+                base_hl = root / "report_hardlink_base.json"
+                adapter_hl = root / "report_hardlink_adapter.json"
+                out_hl = root / "report_hardlink_out.json"
+                os.link(base_f, base_hl)
+                os.link(exact_adapter, adapter_hl)
+                os.link(target_out, out_hl)
+                base_snap = base_f.read_bytes()
+                adapter_snap = exact_adapter.read_bytes()
+                out_snap = target_out.read_bytes()
+
+                for hl_path in (base_hl, adapter_hl, out_hl):
+                    with self.assertRaisesRegex(ValueError, "hard-link alias"):
+                        fuse_mod.fuse_lora_into_gguf(base_f, exact_adapter, target_out, report_json=hl_path)
+                self.assertEqual(base_f.read_bytes(), base_snap)
+                self.assertEqual(exact_adapter.read_bytes(), adapter_snap)
+                self.assertEqual(target_out.read_bytes(), out_snap)
+
+                # 5. [Finding 6a] Packed attn_qkv.weight exact layout validation (reject undersized and oversized)
+                qkv_base = _write_synthetic_gguf(
+                    root / "qkv_base.gguf",
+                    tensors=[("blk.0.attn_qkv.weight", (4, 6), fuse_mod.GGML_TYPE_F32, struct.pack("<24f", *([1.0] * 24)))],
+                )
+                a_qkv = struct.pack("<8f", *([0.5] * 8))
+                # Undersized: 1 + 1 + 1 = 3 != 6
+                qkv_under = _write_synthetic_gguf(
+                    root / "qkv_under.gguf",
+                    kvs={"adapter.lora.alpha": (6, 2.0)},
+                    tensors=[
+                        ("blk.0.attn_q.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, a_qkv),
+                        ("blk.0.attn_q.weight.lora_b", (2, 1), fuse_mod.GGML_TYPE_F32, struct.pack("<2f", 1.0, 0.0)),
+                        ("blk.0.attn_k.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, a_qkv),
+                        ("blk.0.attn_k.weight.lora_b", (2, 1), fuse_mod.GGML_TYPE_F32, struct.pack("<2f", 1.0, 0.0)),
+                        ("blk.0.attn_v.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, a_qkv),
+                        ("blk.0.attn_v.weight.lora_b", (2, 1), fuse_mod.GGML_TYPE_F32, struct.pack("<2f", 1.0, 0.0)),
+                    ],
+                )
+                with self.assertRaisesRegex(ValueError, "must exactly equal"):
+                    fuse_mod.fuse_lora_into_gguf(qkv_base, qkv_under, root / "qkv_under_out.gguf")
+
+                # Oversized: 3 + 2 + 2 = 7 != 6
+                qkv_over = _write_synthetic_gguf(
+                    root / "qkv_over.gguf",
+                    kvs={"adapter.lora.alpha": (6, 2.0)},
+                    tensors=[
+                        ("blk.0.attn_q.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, a_qkv),
+                        ("blk.0.attn_q.weight.lora_b", (2, 3), fuse_mod.GGML_TYPE_F32, struct.pack("<6f", *([1.0] * 6))),
+                        ("blk.0.attn_k.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, a_qkv),
+                        ("blk.0.attn_k.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([1.0] * 4))),
+                        ("blk.0.attn_v.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, a_qkv),
+                        ("blk.0.attn_v.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([1.0] * 4))),
+                    ],
+                )
+                with self.assertRaisesRegex(ValueError, "must exactly equal"):
+                    fuse_mod.fuse_lora_into_gguf(qkv_base, qkv_over, root / "qkv_over_out.gguf")
+
+                # Exact match: 2 + 2 + 2 = 6 succeeds
+                qkv_exact = _write_synthetic_gguf(
+                    root / "qkv_exact.gguf",
+                    kvs={"adapter.lora.alpha": (6, 2.0)},
+                    tensors=[
+                        ("blk.0.attn_q.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, a_qkv),
+                        ("blk.0.attn_q.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([0.5] * 4))),
+                        ("blk.0.attn_k.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, a_qkv),
+                        ("blk.0.attn_k.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([0.5] * 4))),
+                        ("blk.0.attn_v.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, a_qkv),
+                        ("blk.0.attn_v.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([0.5] * 4))),
+                    ],
+                )
+                qkv_out = root / "qkv_exact_out.gguf"
+                fuse_mod.fuse_lora_into_gguf(qkv_base, qkv_exact, qkv_out, min_cosine=1.0)
+                self.assertTrue(qkv_out.is_file())
+
+            # 6. [Finding 6b] Truncated base GGUF fails upfront BEFORE compiling or staging copy
+            trunc_base = _write_synthetic_gguf_explicit_offsets(
+                root / "trunc_base.gguf",
+                tensors=[("blk.0.attn_q.weight", (4, 2), fuse_mod.GGML_TYPE_F32, 0)],
+                data_payload=b"\x00" * 16,  # needs 32B!
+            )
+            with mock.patch.object(fuse_mod, "compile_helper_so") as mock_compile:
+                with self.assertRaisesRegex(ValueError, "Truncated"):
+                    fuse_mod.fuse_lora_into_gguf(trunc_base, exact_adapter, root / "trunc_out.gguf")
+                mock_compile.assert_not_called()
+            self.assertFalse((root / "trunc_out.gguf").exists())
+
+            # 7. [Finding 7] Overlapping tensor spans in base GGUF and adapter GGUF are rejected
+            overlap_base = _write_synthetic_gguf_explicit_offsets(
+                root / "overlap_base.gguf",
+                tensors=[
+                    ("blk.0.attn_q.weight", (4, 2), fuse_mod.GGML_TYPE_F32, 0),   # 32B -> [0, 32)
+                    ("blk.0.attn_k.weight", (4, 2), fuse_mod.GGML_TYPE_F32, 16),  # overlaps at 16!
+                ],
+                data_payload=b"\x00" * 64,
+            )
+            with self.assertRaisesRegex(ValueError, "Overlapping GGUF"):
+                fuse_mod.fuse_lora_into_gguf(overlap_base, exact_adapter, root / "ov_b_out.gguf")
+
+            overlap_adapter = _write_synthetic_gguf_explicit_offsets(
+                root / "overlap_adapter.gguf",
+                kvs={"adapter.lora.alpha": (6, 2.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, 0),
+                    ("blk.0.attn_q.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, 0),
+                ],
+                data_payload=b"\x00" * 64,
+            )
+            with self.assertRaisesRegex(ValueError, "Overlapping GGUF"):
+                fuse_mod.fuse_lora_into_gguf(base_f, overlap_adapter, root / "ov_a_out.gguf")
+
+            # 8. [Finding 8] Orphan .lora_a and orphan .lora_b in adapter GGUF are both rejected
+            orphan_a_fuse = _write_synthetic_gguf(
+                root / "orphan_a_fuse.gguf",
+                kvs={"adapter.lora.alpha": (6, 2.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<8f", *([0.5] * 8))),
+                    ("blk.0.attn_q.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([0.5] * 4))),
+                    ("blk.0.attn_k.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<8f", *([0.5] * 8))),
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "Orphan LoRA"):
+                fuse_mod.fuse_lora_into_gguf(base_f, orphan_a_fuse, root / "orph_a_out.gguf")
+
+            orphan_b_fuse = _write_synthetic_gguf(
+                root / "orphan_b_fuse.gguf",
+                kvs={"adapter.lora.alpha": (6, 2.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<8f", *([0.5] * 8))),
+                    ("blk.0.attn_q.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([0.5] * 4))),
+                    ("blk.0.attn_k.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, struct.pack("<4f", *([0.5] * 4))),
+                ],
+            )
+            with self.assertRaisesRegex(ValueError, "Orphan LoRA"):
+                fuse_mod.fuse_lora_into_gguf(base_f, orphan_b_fuse, root / "orph_b_out.gguf")
 
 
 if __name__ == "__main__":

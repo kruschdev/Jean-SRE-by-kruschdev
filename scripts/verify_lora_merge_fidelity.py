@@ -29,6 +29,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import statistics
@@ -188,33 +189,28 @@ def _decode_safetensors_raw(raw: bytes, dtype: str, shape: list[int]):
 
 
 def _match_alpha_pattern(base: str, alpha_pattern: dict[str, Any]) -> float | None:
-    """Match PEFT `alpha_pattern` using boundary/regex matching, preferring the longest match."""
+    """Match PEFT `alpha_pattern` using grouped boundary/regex matching in insertion order (first match wins)."""
     if not alpha_pattern:
         return None
     stripped = re.sub(r"^base_model\.model\.", "", base)
     targets = (base, stripped) if stripped != base else (base,)
-    matches: list[tuple[int, int, float]] = []
     for raw_pat, val in alpha_pattern.items():
         pat = str(raw_pat).strip()
         if not pat:
             continue
-        matched_exact = any(t == pat or t.endswith(f".{pat}") for t in targets)
-        matched_regex = False
-        if not matched_exact:
+        matched = any(t == pat or t.endswith(f".{pat}") for t in targets)
+        if not matched:
             try:
-                if any(
-                    re.fullmatch(pat, t) is not None or re.fullmatch(rf"(?:.*\.)?{pat}", t) is not None
+                matched = any(
+                    re.fullmatch(pat, t) is not None
+                    or re.fullmatch(rf"(?:.*\.)?(?:{pat})", t) is not None
                     for t in targets
-                ):
-                    matched_regex = True
+                )
             except re.error:
-                matched_regex = False
-        if matched_exact or matched_regex:
-            matches.append((len(pat), 1 if matched_exact else 0, float(val)))
-    if not matches:
-        return None
-    matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    return matches[0][2]
+                matched = False
+        if matched:
+            return float(val)
+    return None
 
 
 def load_peft_lora_pairs(peft_dir: Path) -> tuple[float, int, list[dict[str, Any]]]:
@@ -248,7 +244,8 @@ def load_peft_lora_pairs(peft_dir: Path) -> tuple[float, int, list[dict[str, Any
         for base in sorted(grouped.keys()):
             entry = grouped[base]
             if "A" not in entry or "B" not in entry:
-                continue
+                missing_side = "lora_A" if "A" not in entry else "lora_B"
+                raise ValueError(f"Orphan PEFT LoRA tensor for {base} in {st_path} (missing {missing_side})")
             a_meta, b_meta = entry["A"], entry["B"]
             a_shape = [int(d) for d in a_meta.get("shape", [])]
             b_shape = [int(d) for d in b_meta.get("shape", [])]
@@ -286,6 +283,97 @@ def load_peft_lora_pairs(peft_dir: Path) -> tuple[float, int, list[dict[str, Any
             })
 
     return alpha, rank, pairs
+
+
+_GGML_TYPE_BLOCK_SPECS: dict[int, tuple[int, int]] = {
+    0: (1, 4),      # F32
+    1: (1, 2),      # F16
+    2: (32, 18),    # Q4_0
+    3: (32, 20),    # Q4_1
+    6: (32, 22),    # Q5_0
+    7: (32, 24),    # Q5_1
+    8: (32, 34),    # Q8_0
+    9: (32, 36),    # Q8_1
+    10: (256, 84),  # Q2_K
+    11: (256, 110), # Q3_K
+    12: (256, 144), # Q4_K
+    13: (256, 176), # Q5_K
+    14: (256, 210), # Q6_K
+    15: (256, 292), # Q8_K
+    16: (256, 66),  # IQ2_XXS
+    17: (256, 74),  # IQ2_XS
+    18: (256, 98),  # IQ3_XXS
+    19: (256, 50),  # IQ1_S
+    20: (32, 18),   # IQ4_NL
+    21: (256, 110), # IQ3_S
+    22: (256, 82),  # IQ2_S
+    23: (256, 136), # IQ4_XS
+    24: (1, 1),     # I8
+    25: (1, 2),     # I16
+    26: (1, 4),     # I32
+    27: (1, 8),     # I64
+    28: (1, 8),     # F64
+    29: (256, 56),  # IQ1_M
+    30: (1, 2),     # BF16
+    34: (256, 54),  # TQ1_0
+    35: (256, 66),  # TQ2_0
+    39: (32, 17),   # MXFP4
+}
+
+
+def _ggml_tensor_byte_size_optional(dims: tuple[int, ...], ttype: int) -> int | None:
+    spec = _GGML_TYPE_BLOCK_SPECS.get(int(ttype))
+    if spec is None:
+        return None
+    if not dims:
+        raise ValueError("GGUF tensor has empty dimensions")
+    block_elems, block_bytes = spec
+    ne0 = int(dims[0])
+    if ne0 <= 0:
+        raise ValueError(f"Invalid non-positive GGUF ne0={ne0}")
+    if ne0 % block_elems != 0:
+        raise ValueError(f"GGUF ne0={ne0} not divisible by block size {block_elems} for ggml type {ttype}")
+    rows = 1
+    for d in dims[1:]:
+        di = int(d)
+        if di <= 0:
+            raise ValueError(f"Invalid non-positive GGUF dimension {di} in dims={dims}")
+        rows *= di
+    return (ne0 // block_elems) * block_bytes * rows
+
+
+def _validate_gguf_tensor_spans(
+    tensors: dict[str, dict[str, Any]],
+    data_start: int,
+    file_size: int,
+    path: Path,
+) -> None:
+    spans: list[tuple[int, str, int | None]] = []
+    for tname, info in tensors.items():
+        offset = int(info["offset"])
+        if offset < 0:
+            raise ValueError(f"Negative GGUF tensor offset {offset} for {tname} in {path}")
+        if data_start + offset > file_size:
+            raise ValueError(
+                f"Truncated GGUF tensor {tname} in {path}: offset {data_start + offset}B > file size {file_size}B"
+            )
+        byte_size = _ggml_tensor_byte_size_optional(info["dims"], int(info["type"]))
+        if byte_size is not None and data_start + offset + byte_size > file_size:
+            raise ValueError(
+                f"Truncated GGUF tensor {tname} in {path}: end offset {data_start + offset + byte_size}B > file size {file_size}B"
+            )
+        spans.append((offset, tname, byte_size))
+
+    spans.sort(key=lambda item: (item[0], item[1]))
+    for idx in range(len(spans) - 1):
+        offset, tname, byte_size = spans[idx]
+        next_offset, next_name, _ = spans[idx + 1]
+        if offset == next_offset:
+            raise ValueError(f"Overlapping GGUF tensors in {path}: {tname} and {next_name} share offset {offset}")
+        if byte_size is not None and offset + byte_size > next_offset:
+            raise ValueError(
+                f"Overlapping GGUF tensor spans in {path}: {tname} [{offset}, {offset + byte_size}) overlaps {next_name} at offset {next_offset}"
+            )
 
 
 def load_gguf_lora_pairs(gguf_path: Path) -> tuple[float, int, list[dict[str, Any]]]:
@@ -327,26 +415,40 @@ def load_gguf_lora_pairs(gguf_path: Path) -> tuple[float, int, list[dict[str, An
         tensors: dict[str, dict[str, Any]] = {}
         for _ in range(n_tensors):
             tname = read_str()
+            if tname in tensors:
+                raise ValueError(f"Duplicate GGUF tensor name {tname} in {gguf_path}")
             ndims = struct.unpack("<I", f.read(4))[0]
             dims = tuple(struct.unpack("<Q", f.read(8))[0] for _ in range(ndims))
             ttype, offset = struct.unpack("<IQ", f.read(12))
             tensors[tname] = {"dims": dims, "type": ttype, "offset": offset}
 
         alignment = int(kvs.get("general.alignment", 32))
+        if alignment <= 0:
+            raise ValueError(f"Invalid GGUF alignment {alignment} in {gguf_path}")
         pos = f.tell()
         data_start = pos + ((alignment - (pos % alignment)) % alignment)
+        file_size = os.fstat(f.fileno()).st_size
+        _validate_gguf_tensor_spans(tensors, data_start, file_size, gguf_path)
         alpha = float(kvs.get("adapter.lora.alpha", 32.0))
+
+        a_bases = {tname[: -len(".lora_a")] for tname in tensors if tname.endswith(".lora_a")}
+        b_bases = {tname[: -len(".lora_b")] for tname in tensors if tname.endswith(".lora_b")}
+        if a_bases != b_bases:
+            orphan_a = sorted(a_bases - b_bases)
+            orphan_b = sorted(b_bases - a_bases)
+            parts = []
+            if orphan_a:
+                parts.append(f"unmatched .lora_a: {', '.join(orphan_a)}")
+            if orphan_b:
+                parts.append(f"unmatched .lora_b: {', '.join(orphan_b)}")
+            raise ValueError(f"Orphan GGUF LoRA tensors in {gguf_path} ({'; '.join(parts)})")
 
         dtype_map = {0: ("F32", 4), 1: ("F16", 2), 30: ("BF16", 2)}
         pairs: list[dict[str, Any]] = []
         inferred_rank = 0
-        for tname in sorted(tensors.keys()):
-            if not tname.endswith(".lora_a"):
-                continue
-            base = tname[: -len(".lora_a")]
-            b_name = base + ".lora_b"
-            if b_name not in tensors:
-                continue
+        for base in sorted(a_bases):
+            tname = f"{base}.lora_a"
+            b_name = f"{base}.lora_b"
             at, bt = tensors[tname], tensors[b_name]
             if at["type"] not in dtype_map or bt["type"] not in dtype_map:
                 raise ValueError(f"Unsupported GGUF LoRA tensor type in {tname}")
@@ -1011,14 +1113,77 @@ def _resolve_chat_completions_url(base_url: str) -> str:
     return f"{url}/v1/chat/completions"
 
 
+def _extract_message_text(raw_content: Any) -> str:
+    """Extract plain text from OpenAI-compatible message.content (str or structured content-block list)."""
+    if raw_content is None:
+        return ""
+    if isinstance(raw_content, str):
+        return raw_content
+    if isinstance(raw_content, list):
+        parts: list[str] = []
+        for block in raw_content:
+            if isinstance(block, str):
+                if block:
+                    parts.append(block)
+            elif isinstance(block, dict):
+                btype = block.get("type")
+                if btype in (None, "text", "output_text", "input_text"):
+                    txt = block.get("text")
+                    if isinstance(txt, str):
+                        parts.append(txt)
+                    elif isinstance(txt, dict) and isinstance(txt.get("value"), str):
+                        parts.append(txt["value"])
+        return "\n".join(parts)
+    if isinstance(raw_content, dict):
+        txt = raw_content.get("text")
+        if isinstance(txt, str):
+            return txt
+        return ""
+    return str(raw_content)
+
+
+def _canonicalize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
+    """Canonicalize OpenAI/Ollama tool_calls into [{name, arguments}], ignoring ephemeral ids and JSON key order."""
+    if not isinstance(tool_calls, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function")
+        if isinstance(fn, dict):
+            fn_name = str(fn.get("name") or "")
+            raw_args = fn.get("arguments")
+        else:
+            fn_name = str(call.get("name") or "")
+            raw_args = call.get("arguments")
+        if isinstance(raw_args, str):
+            stripped = raw_args.strip()
+            if stripped:
+                try:
+                    parsed_args: Any = json.loads(stripped)
+                except json.JSONDecodeError:
+                    parsed_args = stripped
+            else:
+                parsed_args = ""
+        else:
+            parsed_args = raw_args
+        if isinstance(parsed_args, (dict, list)):
+            canonical_args: Any = json.loads(json.dumps(parsed_args, sort_keys=True))
+        else:
+            canonical_args = parsed_args
+        out.append({"name": fn_name, "arguments": canonical_args})
+    return out
+
+
 def _is_usable_chat_response(res: dict[str, Any]) -> bool:
     if not isinstance(res, dict):
         return False
     if res.get("valid_response") is False:
         return False
-    content = str(res.get("content") or "")
-    tool_calls = res.get("tool_calls")
-    has_tool_calls = isinstance(tool_calls, list) and len(tool_calls) > 0
+    content = _extract_message_text(res.get("content"))
+    canon_tc = _canonicalize_tool_calls(res.get("tool_calls"))
+    has_tool_calls = any(bool(tc.get("name")) for tc in canon_tc)
     return bool(content.strip()) or has_tool_calls
 
 
@@ -1081,10 +1246,10 @@ def _query_chat(
             "latency_ms": round(elapsed_ms, 2),
             "completion_tokens": usage_tokens,
         }
-    raw_content = msg.get("content")
-    content = str(raw_content) if raw_content is not None else ""
+    content = _extract_message_text(msg.get("content"))
     tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
-    usable = bool(content.strip()) or bool(tool_calls)
+    canon_tc = _canonicalize_tool_calls(tool_calls)
+    usable = bool(content.strip()) or any(bool(tc.get("name")) for tc in canon_tc)
     return {
         "content": content,
         "tool_calls": tool_calls,
@@ -1159,13 +1324,16 @@ def run_live_ab_gate(
         if not m_usable:
             empty_response_count += 1
 
-        u_content = str(u_res.get("content") or "") if isinstance(u_res, dict) else ""
-        m_content = str(m_res.get("content") or "") if isinstance(m_res, dict) else ""
-        u_cmp = u_content if u_content.strip() else json.dumps((u_res or {}).get("tool_calls") or [], sort_keys=True)
-        m_cmp = m_content if m_content.strip() else json.dumps((m_res or {}).get("tool_calls") or [], sort_keys=True)
+        u_content = _extract_message_text(u_res.get("content")) if isinstance(u_res, dict) else ""
+        m_content = _extract_message_text(m_res.get("content")) if isinstance(m_res, dict) else ""
+        u_tool_calls = _canonicalize_tool_calls(u_res.get("tool_calls") if isinstance(u_res, dict) else None)
+        m_tool_calls = _canonicalize_tool_calls(m_res.get("tool_calls") if isinstance(m_res, dict) else None)
+        u_tc_json = json.dumps(u_tool_calls, sort_keys=True, separators=(",", ":"))
+        m_tc_json = json.dumps(m_tool_calls, sort_keys=True, separators=(",", ":"))
+        tool_calls_match = u_tc_json == m_tc_json
 
-        exact = u_usable and m_usable and (u_cmp.strip() == m_cmp.strip())
-        norm = u_usable and m_usable and (_normalize_reply(u_cmp) == _normalize_reply(m_cmp))
+        exact = u_usable and m_usable and (u_content.strip() == m_content.strip()) and tool_calls_match
+        norm = u_usable and m_usable and (_normalize_reply(u_content) == _normalize_reply(m_content)) and tool_calls_match
         if exact:
             exact_matches += 1
         if norm:
