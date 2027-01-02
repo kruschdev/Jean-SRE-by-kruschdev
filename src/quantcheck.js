@@ -79,8 +79,12 @@ const GGML_TENSOR_TYPES = new Map([
     [28, [1, 8, 'F64']],
     [29, [256, 56, 'IQ1_M']],
     [30, [1, 2, 'BF16']],
+    [34, [256, 54, 'TQ1_0']],
+    [35, [256, 66, 'TQ2_0']],
     [39, [32, 17, 'MXFP4']]
 ]);
+
+const KNOWN_GGML_TYPE_LABELS = new Set(Array.from(GGML_TENSOR_TYPES.values(), ([, , label]) => label.toUpperCase()));
 
 /**
  * GGUF `general.file_type` enum codes mapped to canonical quantization names.
@@ -120,10 +124,11 @@ const GGUF_FILE_TYPE_LABELS = new Map([
 ]);
 
 const EXTREME_LOW_BIT_QUANT_RE = /^(?:Q2_K(?:_[A-Z]+)?|Q3_K(?:_[A-Z]+)?|IQ1_[A-Z0-9]+|IQ2_[A-Z0-9]+|IQ3_[A-Z0-9]+|Q2_0|Q3_0)$/i;
-const FOUR_BIT_OR_LOWER_TENSOR_RE = /^(?:Q2_K|Q3_K|Q4_0|Q4_1|Q4_K|IQ1_S|IQ1_M|IQ2_XXS|IQ2_XS|IQ2_S|IQ3_XXS|IQ3_S|IQ4_NL|IQ4_XS|MXFP4)$/i;
+const FOUR_BIT_OR_LOWER_TENSOR_RE = /^(?:Q2_K|Q3_K|Q4_0|Q4_1|Q4_K|IQ1_S|IQ1_M|IQ2_XXS|IQ2_XS|IQ2_S|IQ3_XXS|IQ3_S|IQ4_NL|IQ4_XS|TQ1_0|TQ2_0|MXFP4)$/i;
 const HYBRID_ARCH_RE = /^(?:qwen35|qwen3_5|qwen4|qwen4exp|qwen3next|mamba|mamba2|jamba|rwkv|hyena|griffin|recurrentgemma)/i;
-const HYBRID_SSM_TENSOR_RE = /(?:\.ssm_(?:in|out|a|dt|ba|conv1d|alpha|beta)\b|linear_attn\.(?:in_proj_qkv|in_proj_z|in_proj_a|in_proj_b|in_proj_ba|out_proj)\b)/i;
-const HEAD_OR_EMBED_TENSOR_RE = /^(?:token_embd\.weight|output\.weight|lm_head(?:\.weight)?|.*embed_tokens.*|mtp\.)/i;
+const HYBRID_SSM_TENSOR_RE = /(?:\.ssm_(?:in|out|a|dt|ba|conv1d|alpha|beta|beta_alpha)\b|linear_attn\.(?:in_proj_qkv|in_proj_z|in_proj_a|in_proj_b|in_proj_ba|out_proj)\b)/i;
+const SSM_LAYER_ATTN_PROJ_RE = /\.attn_(?:qkv|gate)\.weight$/i;
+const HEAD_OR_EMBED_TENSOR_RE = /^(?:token_embd\.weight|output\.weight|lm_head(?:\.weight)?|.*embed_tokens.*)|(?:^|\.)mtp\./i;
 const LAYER_INDEX_RE = /(?:^|\.)(?:blk|layers)\.(\d+)\./;
 const EMBED_FAMILY_HINT_RE = /(?:embed|arctic-embed|nomic-embed|bge-|minilm|e5-|gte-)/i;
 
@@ -153,15 +158,20 @@ export function auditHybridSensitiveTensorPrecision(parsedHeader = {}, options =
 
     let maxLayerIdx = -1;
     let hasSsmTensors = false;
+    const ssmLayerIndices = new Set();
     for (const t of tensors) {
         const name = String(t?.name || '');
+        const m = LAYER_INDEX_RE.exec(name);
+        const layerIdx = m ? Number(m[1]) : null;
         if (HYBRID_SSM_TENSOR_RE.test(name)) {
             hasSsmTensors = true;
         }
-        const m = LAYER_INDEX_RE.exec(name);
-        if (m) {
-            const idx = Number(m[1]);
-            if (Number.isInteger(idx) && idx > maxLayerIdx) maxLayerIdx = idx;
+        if (/\.ssm_/i.test(name)) {
+            hasSsmTensors = true;
+            if (Number.isInteger(layerIdx)) ssmLayerIndices.add(layerIdx);
+        }
+        if (Number.isInteger(layerIdx) && layerIdx > maxLayerIdx) {
+            maxLayerIdx = layerIdx;
         }
     }
 
@@ -180,6 +190,7 @@ export function auditHybridSensitiveTensorPrecision(parsedHeader = {}, options =
             numLayers,
             sensitiveTensorCount: 0,
             protectedHighPrecisionCount: 0,
+            unrecognizedPrecisionCount: 0,
             degradedSensitiveCount: 0,
             degradedByCategory,
             calibrationImatrixPresent: hasImatrix,
@@ -191,28 +202,33 @@ export function auditHybridSensitiveTensorPrecision(parsedHeader = {}, options =
     const checkBoundary = boundaryLayers > 0 && numLayers >= minLayersForBoundaryCheck;
     let sensitiveTensorCount = 0;
     let protectedHighPrecisionCount = 0;
+    let unrecognizedPrecisionCount = 0;
+    const unrecognizedSensitive = [];
     let hasAnyLowBit = false;
 
     for (const t of tensors) {
         const name = String(t?.name || '');
-        const tType = String(t?.type || '');
+        const tType = String(t?.type || '').trim();
+        const tTypeUpper = tType.toUpperCase();
         const isLowBit = FOUR_BIT_OR_LOWER_TENSOR_RE.test(tType);
+        const isKnownHighPrecision = !isLowBit && KNOWN_GGML_TYPE_LABELS.has(tTypeUpper);
         if (isLowBit) hasAnyLowBit = true;
 
+        const m = LAYER_INDEX_RE.exec(name);
+        const layerIdx = m ? Number(m[1]) : null;
+        const isSsmLayerAttnProj =
+            Number.isInteger(layerIdx) && ssmLayerIndices.has(layerIdx) && SSM_LAYER_ATTN_PROJ_RE.test(name);
+
         let category = null;
-        if (HYBRID_SSM_TENSOR_RE.test(name)) {
+        if (HYBRID_SSM_TENSOR_RE.test(name) || isSsmLayerAttnProj) {
             category = 'ssm_linear_attn';
         } else if (HEAD_OR_EMBED_TENSOR_RE.test(name)) {
             category = 'head_or_embed';
-        } else if (checkBoundary) {
-            const m = LAYER_INDEX_RE.exec(name);
-            if (m) {
-                const idx = Number(m[1]);
-                const isBoundary = idx < boundaryLayers || idx >= numLayers - boundaryLayers;
-                // Exclude 1D norm/bias tensors (only check linear weight projections)
-                if (isBoundary && /\.weight$/i.test(name) && !/_norm\.weight$/i.test(name)) {
-                    category = 'boundary_layer';
-                }
+        } else if (checkBoundary && Number.isInteger(layerIdx)) {
+            const isBoundary = layerIdx < boundaryLayers || layerIdx >= numLayers - boundaryLayers;
+            // Exclude 1D norm/bias tensors (only check linear weight projections)
+            if (isBoundary && /\.weight$/i.test(name) && !/_norm\.weight$/i.test(name)) {
+                category = 'boundary_layer';
             }
         }
 
@@ -220,8 +236,11 @@ export function auditHybridSensitiveTensorPrecision(parsedHeader = {}, options =
         sensitiveTensorCount += 1;
         if (isLowBit) {
             degradedByCategory[category].push(`${name} (${tType})`);
-        } else {
+        } else if (isKnownHighPrecision) {
             protectedHighPrecisionCount += 1;
+        } else {
+            unrecognizedPrecisionCount += 1;
+            unrecognizedSensitive.push(`${name} (${tType || 'UNKNOWN'})`);
         }
     }
 
@@ -246,6 +265,11 @@ export function auditHybridSensitiveTensorPrecision(parsedHeader = {}, options =
             `Hybrid head/embedding degradation (INV-JEAN-QC-05): ${degradedByCategory.head_or_embed.length} embedding/head/MTP tensor(s) quantized <=4-bit (e.g. ${degradedByCategory.head_or_embed.slice(0, 3).join(', ')})`
         );
     }
+    if (unrecognizedPrecisionCount > 0) {
+        warnings.push(
+            `Hybrid sensitive-layer unrecognized quantization type (INV-JEAN-QC-05): ${unrecognizedPrecisionCount} tensor(s) use unrecognized ggml type (e.g. ${unrecognizedSensitive.slice(0, 3).join(', ')}); cannot verify high-precision protection`
+        );
+    }
     if (hasAnyLowBit && !hasImatrix) {
         warnings.push(
             `Hybrid <=4-bit GGUF (${arch || 'ssm-hybrid'}) lacks imatrix calibration metadata (INV-JEAN-QC-05); long-trajectory (4K-16K token) calibration is strongly recommended`
@@ -258,6 +282,7 @@ export function auditHybridSensitiveTensorPrecision(parsedHeader = {}, options =
         numLayers,
         sensitiveTensorCount,
         protectedHighPrecisionCount,
+        unrecognizedPrecisionCount,
         degradedSensitiveCount,
         degradedByCategory,
         calibrationImatrixPresent: hasImatrix,

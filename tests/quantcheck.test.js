@@ -452,7 +452,81 @@ describe('quantcheck GGUF & Broken-on-Arrival Sanity Gate (INV-JEAN-QC-01..04)',
             ]
         });
         assert.equal(nonHybrid.hybridArchitectureDetected, false);
+        assert.equal(nonHybrid.unrecognizedPrecisionCount, 0);
         assert.equal(nonHybrid.passed, true);
         assert.equal(nonHybrid.warnings.length, 0);
+    });
+
+    it('detects TQ1_0/TQ2_0 low-bit types, unrecognized TYPE_* precision, and real Qwen3.5/Qwen4 SSM/MTP tensor names (INV-JEAN-QC-05)', () => {
+        // 1. Direct audit with real llama.cpp Qwen3.5/Qwen4 names + TQ1_0/TQ2_0 + unrecognized TYPE_99
+        const res = auditHybridSensitiveTensorPrecision({
+            architecture: 'qwen35',
+            hasImatrix: true,
+            tensors: [
+                { name: 'token_embd.weight', type: 'Q8_0' },
+                { name: 'blk.0.attn_q.weight', type: 'Q8_0' },
+                { name: 'blk.1.ssm_beta_alpha.weight', type: 'TQ1_0' },
+                { name: 'blk.2.ssm_a', type: 'F32' },
+                { name: 'blk.2.attn_qkv.weight', type: 'Q4_K' },
+                { name: 'blk.2.attn_gate.weight', type: 'TQ2_0' },
+                // Full-attention layer (no .ssm_* tensor on blk.3): attn_qkv should NOT be flagged as ssm_linear_attn
+                { name: 'blk.3.attn_qkv.weight', type: 'Q4_K' },
+                { name: 'blk.3.ffn_gate.weight', type: 'Q4_K' },
+                { name: 'blk.4.attn_q.weight', type: 'TYPE_99' },
+                { name: 'blk.5.attn_q.weight', type: 'BF16' },
+                { name: 'blk.0.mtp.fc.weight', type: 'Q4_K' },
+                { name: 'mtp.head.weight', type: 'Q4_K' },
+                { name: 'output.weight', type: 'BF16' }
+            ]
+        });
+        assert.equal(res.hybridArchitectureDetected, true);
+        assert.equal(res.passed, false);
+        // ssm_linear_attn degraded: blk.1.ssm_beta_alpha (TQ1_0), blk.2.attn_qkv (Q4_K), blk.2.attn_gate (TQ2_0) — NOT blk.3.attn_qkv!
+        assert.equal(res.degradedByCategory.ssm_linear_attn.length, 3);
+        assert.ok(res.degradedByCategory.ssm_linear_attn.some((s) => s.includes('ssm_beta_alpha.weight (TQ1_0)')));
+        assert.ok(res.degradedByCategory.ssm_linear_attn.some((s) => s.includes('blk.2.attn_qkv.weight (Q4_K)')));
+        assert.ok(res.degradedByCategory.ssm_linear_attn.some((s) => s.includes('blk.2.attn_gate.weight (TQ2_0)')));
+        assert.ok(!res.degradedByCategory.ssm_linear_attn.some((s) => s.includes('blk.3.attn_qkv.weight')));
+        // head_or_embed degraded: both nested blk.0.mtp.fc.weight and top-level mtp.head.weight
+        assert.equal(res.degradedByCategory.head_or_embed.length, 2);
+        // Unrecognized TYPE_99 on boundary blk.4.attn_q.weight MUST NOT count as protectedHighPrecisionCount
+        assert.equal(res.unrecognizedPrecisionCount, 1);
+        // Protected: token_embd (Q8_0), blk.0.attn_q (Q8_0), blk.2.ssm_a (F32), blk.5.attn_q (BF16), output (BF16) = 5
+        assert.equal(res.protectedHighPrecisionCount, 5);
+        assert.ok(res.warnings.some((w) => w.includes('unrecognized ggml type')));
+
+        // 2. Binary GGUF header parsing with TQ1_0 (34), TQ2_0 (35), and unknown ggml_type=99 preserves structural valid=true (C-L2-02)
+        const kvs = [
+            kvString('general.architecture', 'qwen4exp'),
+            kvString('general.name', 'Qwen4-Test-Hybrid'),
+            kvUint32('general.file_type', 15),
+            kvString('quantize.imatrix.file', 'calib.imatrix')
+        ];
+        // TQ1_0 (34): 256 elems -> 54B, padded to 64B offset; TQ2_0 (35): 256 elems -> 66B, next offset at 160B; TYPE_99 on boundary blk.3 (numLayers=4) at 160B
+        const tensors = [
+            tensorDesc('blk.0.ssm_out.weight', [256, 1], 34, 0),
+            tensorDesc('blk.0.attn_gate.weight', [256, 1], 35, 64),
+            tensorDesc('blk.3.attn_q.weight', [256, 1], 99, 160)
+        ];
+        const hdr = Buffer.alloc(24);
+        hdr.writeUInt32LE(GGUF_MAGIC, 0);
+        hdr.writeUInt32LE(3, 4);
+        hdr.writeBigUInt64LE(BigInt(tensors.length), 8);
+        hdr.writeBigUInt64LE(BigInt(kvs.length), 16);
+        const preData = Buffer.concat([hdr, ...kvs, ...tensors]);
+        const pad = preData.length % 32 === 0 ? Buffer.alloc(0) : Buffer.alloc(32 - (preData.length % 32));
+        const full = Buffer.concat([preData, pad, Buffer.alloc(256, 0)]);
+
+        const parsed = parseGgufHeaderBuffer(full, { fileSizeBytes: full.length });
+        assert.equal(parsed.valid, true);
+        assert.equal(parsed.tensorTypeCounts.TQ1_0, 1);
+        assert.equal(parsed.tensorTypeCounts.TQ2_0, 1);
+        assert.equal(parsed.tensorTypeCounts.TYPE_99, 1);
+        assert.equal(parsed.hybridMixedPrecision.degradedByCategory.ssm_linear_attn.length, 2);
+        assert.equal(parsed.hybridMixedPrecision.unrecognizedPrecisionCount, 1);
+        assert.equal(parsed.hybridMixedPrecision.protectedHighPrecisionCount, 0);
+        assert.equal(parsed.hybridMixedPrecision.passed, false);
+        assert.ok(parsed.warnings.some((w) => w.includes('TQ1_0')));
+        assert.ok(parsed.warnings.some((w) => w.includes('unrecognized')));
     });
 });

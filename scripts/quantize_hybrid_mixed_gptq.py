@@ -69,10 +69,20 @@ def flatten_calibration_record(record: dict[str, Any]) -> str:
                 continue
             role = str(m.get("role") or "user")
             content = m.get("content", "")
-            if isinstance(content, list):
-                content = "\n".join(
-                    c.get("text", "") if isinstance(c, dict) else str(c) for c in content
-                )
+            if content is None:
+                content = ""
+            elif isinstance(content, list):
+                parts: list[str] = []
+                for c in content:
+                    if c is None:
+                        continue
+                    if isinstance(c, dict):
+                        txt = c.get("text")
+                        if txt is not None:
+                            parts.append(str(txt))
+                    else:
+                        parts.append(str(c))
+                content = "\n".join(parts)
             elif not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False)
             extra = ""
@@ -107,12 +117,12 @@ def build_gptq_ignore_patterns(
 
     ignores: list[str] = [
         r"re:^lm_head$",
-        r"re:.*\.visual\..*",
+        r"re:(?:^|.*\.)visual\..*",
         r"re:.*\.embed_tokens.*",
         r"re:.*\.in_proj_a$",
         r"re:.*\.in_proj_b$",
         r"re:.*\.in_proj_ba$",
-        r"re:.*\.mtp\..*",
+        r"re:(?:^|.*\.)mtp\..*",
     ]
 
     prefix = r"^model\.(?:language_model\.)?layers"
@@ -132,6 +142,8 @@ def build_gptq_ignore_patterns(
 
     if keep_shared_expert:
         ignores.append(r"re:.*\.mlp\.shared_expert\.(?:gate_proj|up_proj|down_proj)$")
+        ignores.append(r"re:.*\.mlp\.shared_expert_gate$")
+        ignores.append(r"re:.*\.mlp\.gate$")
 
     return ignores
 
@@ -144,10 +156,15 @@ def build_llmcompressor_recipe_dict(
     keep_linear_attn_families: list[str] | tuple[str, ...] = ("in_proj_qkv", "in_proj_z"),
     keep_shared_expert: bool = False,
     group_size: int = 128,
+    hessian_block_size: int = 128,
     dampening_frac: float = 0.01,
     actorder: str = "static",
 ) -> dict[str, Any]:
     """Return a structured `llmcompressor` W4A16 GPTQModifier recipe dictionary."""
+    if int(group_size) < 1:
+        raise ValueError(f"group_size must be >= 1, got {group_size}")
+    if int(hessian_block_size) < 1:
+        raise ValueError(f"hessian_block_size must be >= 1, got {hessian_block_size}")
     ignores = build_gptq_ignore_patterns(
         num_layers=num_layers,
         full_attention_interval=full_attention_interval,
@@ -155,20 +172,37 @@ def build_llmcompressor_recipe_dict(
         keep_linear_attn_families=keep_linear_attn_families,
         keep_shared_expert=keep_shared_expert,
     )
+    modifier: dict[str, Any] = {
+        "ignore": ignores,
+    }
+    if int(group_size) == 128:
+        modifier["targets"] = ["Linear"]
+        modifier["scheme"] = "W4A16"
+    else:
+        modifier["config_groups"] = {
+            "group_0": {
+                "targets": ["Linear"],
+                "weights": {
+                    "num_bits": 4,
+                    "type": "int",
+                    "symmetric": True,
+                    "strategy": "group",
+                    "group_size": int(group_size),
+                },
+            }
+        }
+    modifier.update({
+        "bypass_divisibility_checks": False,
+        "requires_calibration_data": True,
+        "block_size": int(hessian_block_size),
+        "dampening_frac": float(dampening_frac),
+        "actorder": str(actorder),
+        "batched_quantization": "auto",
+    })
     return {
         "default_stage": {
             "default_modifiers": {
-                "GPTQModifier": {
-                    "targets": ["Linear"],
-                    "ignore": ignores,
-                    "scheme": "W4A16",
-                    "bypass_divisibility_checks": False,
-                    "requires_calibration_data": True,
-                    "block_size": int(group_size),
-                    "dampening_frac": float(dampening_frac),
-                    "actorder": str(actorder),
-                    "batched_quantization": "auto",
-                }
+                "GPTQModifier": modifier
             }
         }
     }
@@ -181,14 +215,28 @@ def render_recipe_yaml(recipe: dict[str, Any]) -> str:
         "default_stage:",
         "  default_modifiers:",
         "    GPTQModifier:",
-        f"      targets: [{', '.join(mod['targets'])}]",
-        "      ignore:",
     ]
+    if "targets" in mod:
+        lines.append(f"      targets: [{', '.join(mod['targets'])}]")
+    lines.append("      ignore:")
     for pat in mod["ignore"]:
         escaped = pat.replace("'", "''")
         lines.append(f"        - '{escaped}'")
+    if "scheme" in mod:
+        lines.append(f"      scheme: {mod['scheme']}")
+    if "config_groups" in mod:
+        lines.append("      config_groups:")
+        for grp_name, grp in mod["config_groups"].items():
+            lines.append(f"        {grp_name}:")
+            lines.append(f"          targets: [{', '.join(grp['targets'])}]")
+            w = grp["weights"]
+            lines.append("          weights:")
+            lines.append(f"            num_bits: {w['num_bits']}")
+            lines.append(f"            type: {w['type']}")
+            lines.append(f"            symmetric: {'true' if w['symmetric'] else 'false'}")
+            lines.append(f"            strategy: {w['strategy']}")
+            lines.append(f"            group_size: {w['group_size']}")
     lines.extend([
-        f"      scheme: {mod['scheme']}",
         f"      bypass_divisibility_checks: {'true' if mod['bypass_divisibility_checks'] else 'false'}",
         f"      requires_calibration_data: {'true' if mod['requires_calibration_data'] else 'false'}",
         f"      block_size: {mod['block_size']}",
@@ -216,12 +264,16 @@ def build_llama_quantize_tensor_type_args(
     rules: list[str] = [
         f"^token_embd\\.weight$={sensitive_dtype}",
         f"^output\\.weight$={sensitive_dtype}",
-        f"\\.ssm_(?:in|out|a|dt|ba|conv1d)\\.weight$={ssm_dtype}",
+        f"\\.ssm_(?:in|out|a|dt|ba|alpha|beta|beta_alpha)\\.weight$={ssm_dtype}",
+        f"\\.attn_(?:qkv|gate)\\.weight$={ssm_dtype}",
+        f"(?:^|\\.)mtp\\.(?!.*_norm\\.weight$).+\\.weight$={sensitive_dtype}",
     ]
     if boundary_layers > 0:
         b_indices = sorted(set(range(boundary_layers)) | set(range(num_layers - boundary_layers, num_layers)))
         idx_group = "|".join(str(i) for i in b_indices)
-        rules.append(f"^blk\\.(?:{idx_group})\\..*\\.weight$={sensitive_dtype}")
+        rules.append(
+            f"^blk\\.(?:{idx_group})\\.(?!.*(?:_norm|ssm_conv1d)\\.weight$).+\\.weight$={sensitive_dtype}"
+        )
     if keep_shared_expert:
         rules.append(f"\\.ffn_(?:gate|up|down)_shexp\\.weight$={sensitive_dtype}")
 
@@ -276,15 +328,18 @@ def filter_long_trajectories(
             if est_tokens < min_tokens:
                 rejected_short += 1
                 continue
+            was_truncated = False
+            if est_tokens > max_tokens:
+                max_chars = int(max_tokens * 3.8)
+                text = text[:max_chars]
+                est_tokens = min(max_tokens, estimate_token_count(text))
+                was_truncated = True
             digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
             if digest in seen_hashes:
                 rejected_dup += 1
                 continue
             seen_hashes.add(digest)
-            if est_tokens > max_tokens:
-                max_chars = int(max_tokens * 3.8)
-                text = text[:max_chars]
-                est_tokens = max_tokens
+            if was_truncated:
                 truncated_long += 1
             kept.append({
                 "text": text,
@@ -341,7 +396,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--num-layers", type=int, default=0, help="Override decoder layer count")
     p.add_argument("--boundary-layers", type=int, default=-1, help="Boundary layers kept in BF16 at each end")
     p.add_argument("--keep-shared-expert", action="store_true", help="Force MoE shared_expert projections to BF16")
-    p.add_argument("--group-size", type=int, default=128)
+    p.add_argument("--group-size", type=int, default=128, help="Weight quantization group size (default: 128)")
+    p.add_argument("--hessian-block-size", type=int, default=128, help="GPTQ Hessian column block_size (default: 128)")
     p.add_argument("--write-recipe", default="", help="Write llmcompressor GPTQ recipe.yaml to path")
     p.add_argument("--filter-calib", default="", help="Input JSONL trajectory file to filter for long calibration")
     p.add_argument("--calib-out", default="", help="Output JSONL path for filtered long calibration rows")
@@ -359,6 +415,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.max_seq_len < args.min_tokens:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": (
+                        f"Invalid sequence length bounds: --max-seq-len ({args.max_seq_len}) "
+                        f"must be >= --min-tokens ({args.min_tokens})"
+                    ),
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
     preset = PRESETS[args.preset]
     model_id = args.model or preset["model_id"]
     num_layers = args.num_layers if args.num_layers > 0 else preset["num_layers"]
@@ -373,6 +445,7 @@ def main(argv: list[str] | None = None) -> int:
         keep_linear_attn_families=keep_fams,
         keep_shared_expert=keep_shared,
         group_size=args.group_size,
+        hessian_block_size=args.hessian_block_size,
     )
     recipe_yaml = render_recipe_yaml(recipe)
     llama_args = build_llama_quantize_tensor_type_args(
@@ -428,20 +501,26 @@ def main(argv: list[str] | None = None) -> int:
         ds = load_dataset("json", data_files=args.calib_out, split="train")
         tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=False)
         model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype="auto", device_map="auto")
-        modifier = GPTQModifier(
-            targets=mod_cfg["targets"],
-            ignore=mod_cfg["ignore"],
-            scheme=mod_cfg["scheme"],
-            block_size=mod_cfg["block_size"],
-            dampening_frac=mod_cfg["dampening_frac"],
-            actorder=mod_cfg["actorder"],
-        )
+        modifier_kwargs: dict[str, Any] = {
+            "ignore": mod_cfg["ignore"],
+            "block_size": mod_cfg["block_size"],
+            "dampening_frac": mod_cfg["dampening_frac"],
+            "actorder": mod_cfg["actorder"],
+            "bypass_divisibility_checks": mod_cfg["bypass_divisibility_checks"],
+            "batched_quantization": mod_cfg["batched_quantization"],
+        }
+        if "config_groups" in mod_cfg:
+            modifier_kwargs["config_groups"] = mod_cfg["config_groups"]
+        else:
+            modifier_kwargs["targets"] = mod_cfg["targets"]
+            modifier_kwargs["scheme"] = mod_cfg["scheme"]
+        modifier = GPTQModifier(**modifier_kwargs)
         oneshot(
             model=model,
             dataset=ds,
             recipe=modifier,
             max_seq_length=args.max_seq_len,
-            num_calibration_samples=args.num_samples,
+            num_calibration_samples=min(args.num_samples, len(ds)),
             output_dir=args.output_dir,
         )
         tokenizer.save_pretrained(args.output_dir)

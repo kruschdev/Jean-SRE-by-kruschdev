@@ -15,6 +15,7 @@ Why this exists:
 """
 
 import argparse
+from array import array
 import ctypes
 import glob
 import json
@@ -24,6 +25,7 @@ import shutil
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -200,6 +202,7 @@ void fuse_lora_tensor_with_metrics(
     #pragma omp parallel reduction(+:dot, delta_sq, eff_sq, err_sq, zeroed_cnt, nonzero_cnt)
     {
         float * row_before = (float *)malloc(sizeof(float) * ne0);
+        double * row_delta = (double *)malloc(sizeof(double) * ne0);
         float * row_f32 = (float *)malloc(sizeof(float) * ne0);
         float * row_after = (float *)malloc(sizeof(float) * ne0);
         #pragma omp for schedule(static)
@@ -228,15 +231,18 @@ void fuse_lora_tensor_with_metrics(
             } else if (ttype == 39) {
                 dequantize_row_mxfp4(qrow, row_before, ne0);
             }
-            memcpy(row_f32, row_before, sizeof(float) * ne0);
+            memset(row_delta, 0, sizeof(double) * ne0);
 
             const float * b_row = lora_b + row * r;
             for (int64_t k = 0; k < r; ++k) {
-                const float s = scale * b_row[k];
+                const double s = (double)scale * (double)b_row[k];
                 const float * a_row = lora_a + k * ne0;
                 for (int64_t col = 0; col < ne0; ++col) {
-                    row_f32[col] += s * a_row[col];
+                    row_delta[col] += s * (double)a_row[col];
                 }
+            }
+            for (int64_t col = 0; col < ne0; ++col) {
+                row_f32[col] = (float)((double)row_before[col] + row_delta[col]);
             }
 
             if (ttype == 0) {
@@ -275,7 +281,7 @@ void fuse_lora_tensor_with_metrics(
             }
 
             for (int64_t col = 0; col < ne0; ++col) {
-                const double delta = (double)row_f32[col] - (double)row_before[col];
+                const double delta = row_delta[col];
                 const double eff = (double)row_after[col] - (double)row_before[col];
                 const double diff = eff - delta;
                 dot += eff * delta;
@@ -291,6 +297,7 @@ void fuse_lora_tensor_with_metrics(
             }
         }
         free(row_before);
+        free(row_delta);
         free(row_f32);
         free(row_after);
     }
@@ -384,13 +391,20 @@ def summarize_delta_retention(
     """Convert raw FP32 delta survival accumulators into cosine retention, rel L2 error, and zeroed ratio."""
     delta_norm = math.sqrt(max(0.0, delta_sq))
     eff_norm = math.sqrt(max(0.0, eff_sq))
-    cosine = dot / (delta_norm * eff_norm) if (delta_norm > 0.0 and eff_norm > 0.0) else 0.0
+    if delta_norm == 0.0:
+        cosine = 1.0 if eff_norm == 0.0 else 0.0
+    elif eff_norm > 0.0:
+        cosine = dot / (delta_norm * eff_norm)
+    else:
+        cosine = 0.0
     rel_l2_err = math.sqrt(max(0.0, err_sq)) / delta_norm if delta_norm > 0.0 else 0.0
     zeroed_ratio = (zeroed_count / nonzero_count) if nonzero_count > 0.0 else 0.0
     return {
         "cosine_retention": round(cosine, 6),
+        "raw_cosine_retention": cosine,
         "rel_l2_err": round(rel_l2_err, 6),
         "zeroed_ratio": round(zeroed_ratio, 6),
+        "raw_zeroed_ratio": zeroed_ratio,
         "delta_l2_norm": round(delta_norm, 6),
         "effective_l2_norm": round(eff_norm, 6),
     }
@@ -472,31 +486,91 @@ def parse_gguf_index(path: Path):
     return kvs, tensors, data_start
 
 
+SUPPORTED_LORA_TYPES = (GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16)
+
+
+def decode_lora_tensor_to_f32_bytes(
+    raw: bytes,
+    ttype: int,
+    elem_count: int,
+    tensor_name: str = "",
+) -> bytes:
+    """Decode F32 (0), F16 (1), or BF16 (30) LoRA bytes into contiguous little-endian FP32 bytes."""
+    if elem_count <= 0:
+        raise ValueError(f"Invalid non-positive element count {elem_count} for LoRA tensor {tensor_name}")
+    if ttype not in SUPPORTED_LORA_TYPES:
+        raise ValueError(
+            f"Unsupported LoRA tensor dtype {ttype} for {tensor_name} (supported: F32=0, F16=1, BF16=30)"
+        )
+
+    expected_in = elem_count * (4 if ttype == GGML_TYPE_F32 else 2)
+    if len(raw) != expected_in:
+        raise ValueError(
+            f"LoRA tensor {tensor_name} byte length mismatch: expected {expected_in}B for {elem_count} elems (type={ttype}), got {len(raw)}B"
+        )
+
+    if ttype == GGML_TYPE_F32:
+        out = bytes(raw)
+    elif ttype == GGML_TYPE_F16:
+        vals = struct.unpack(f"<{elem_count}e", raw)
+        arr = array("f", vals)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        out = arr.tobytes()
+    else:  # GGML_TYPE_BF16
+        u16 = array("H")
+        u16.frombytes(raw)
+        if sys.byteorder != "little":
+            u16.byteswap()
+        if array("I").itemsize == 4:
+            u32 = array("I", (h << 16 for h in u16))
+            if sys.byteorder != "little":
+                u32.byteswap()
+            out = u32.tobytes()
+        else:
+            out = struct.pack(f"<{elem_count}I", *(h << 16 for h in u16))
+
+    expected_out = elem_count * 4
+    if len(out) != expected_out:
+        raise ValueError(
+            f"Decoded FP32 LoRA buffer mismatch for {tensor_name}: expected {expected_out}B, got {len(out)}B"
+        )
+    return out
+
+
 def row_byte_size(ne0: int, ttype: int) -> int:
+    if ne0 <= 0:
+        raise ValueError(f"Invalid non-positive ne0={ne0}")
     if ttype == GGML_TYPE_F32:
         return ne0 * 4
     elif ttype == GGML_TYPE_F16 or ttype == GGML_TYPE_BF16:
         return ne0 * 2
-    elif ttype == GGML_TYPE_Q4_0:
-        return (ne0 // 32) * BLOCK_Q4_0_BYTES
-    elif ttype == GGML_TYPE_Q4_1:
-        return (ne0 // 32) * BLOCK_Q4_1_BYTES
-    elif ttype == GGML_TYPE_Q5_0:
-        return (ne0 // 32) * BLOCK_Q5_0_BYTES
-    elif ttype == GGML_TYPE_Q8_0:
-        return (ne0 // 32) * BLOCK_Q8_0_BYTES
-    elif ttype == GGML_TYPE_Q4_K:
-        return (ne0 // QK_K) * BLOCK_Q4_K_BYTES
-    elif ttype == GGML_TYPE_Q5_K:
-        return (ne0 // QK_K) * BLOCK_Q5_K_BYTES
-    elif ttype == GGML_TYPE_Q6_K:
-        return (ne0 // QK_K) * BLOCK_Q6_K_BYTES
-    elif ttype == GGML_TYPE_MXFP4:
-        return (ne0 // 32) * BLOCK_MXFP4_BYTES
+    elif ttype in (GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q8_0, GGML_TYPE_MXFP4):
+        if ne0 % 32 != 0:
+            raise ValueError(f"ne0={ne0} not divisible by 32 for tensor type {ttype}")
+        bytes_per_block = {
+            GGML_TYPE_Q4_0: BLOCK_Q4_0_BYTES,
+            GGML_TYPE_Q4_1: BLOCK_Q4_1_BYTES,
+            GGML_TYPE_Q5_0: BLOCK_Q5_0_BYTES,
+            GGML_TYPE_Q8_0: BLOCK_Q8_0_BYTES,
+            GGML_TYPE_MXFP4: BLOCK_MXFP4_BYTES,
+        }[ttype]
+        return (ne0 // 32) * bytes_per_block
+    elif ttype in (GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K):
+        if ne0 % QK_K != 0:
+            raise ValueError(f"ne0={ne0} not divisible by {QK_K} for tensor type {ttype}")
+        bytes_per_block = {
+            GGML_TYPE_Q4_K: BLOCK_Q4_K_BYTES,
+            GGML_TYPE_Q5_K: BLOCK_Q5_K_BYTES,
+            GGML_TYPE_Q6_K: BLOCK_Q6_K_BYTES,
+        }[ttype]
+        return (ne0 // QK_K) * bytes_per_block
     raise ValueError(f"Unsupported tensor type {ttype}")
 
 
 def tensor_byte_size(dims, ttype: int) -> int:
+    if not dims:
+        raise ValueError("Tensor has empty dimensions")
     ne0 = dims[0]
     rows = 1
     for d in dims[1:]:
@@ -508,6 +582,8 @@ def resolve_base_tensor_slice(base_name: str, base_tensors: dict, lora_tensors: 
     """Return (tensor_dict, row_start, ne1_slice, resolved_label) for split or concatenated attn_qkv."""
     if base_name in base_tensors:
         bt = base_tensors[base_name]
+        if len(bt["dims"]) != 2:
+            raise ValueError(f"Base tensor {base_name} must be 2D, got dims={bt['dims']}")
         return bt, 0, bt["dims"][1], base_name
 
     # Fallback for architectures (e.g. gpt-oss) that pack Q+K+V into blk.{L}.attn_qkv.weight
@@ -517,9 +593,20 @@ def resolve_base_tensor_slice(base_name: str, base_tensors: dict, lora_tensors: 
             qkv_name = prefix + "attn_qkv.weight"
             if qkv_name in base_tensors:
                 bt_qkv = base_tensors[qkv_name]
-                q_b = lora_tensors[prefix + "attn_q.weight.lora_b"]["dims"][1]
-                k_b = lora_tensors[prefix + "attn_k.weight.lora_b"]["dims"][1]
-                v_b = lora_tensors[prefix + "attn_v.weight.lora_b"]["dims"][1]
+                if len(bt_qkv["dims"]) != 2:
+                    raise ValueError(f"Base tensor {qkv_name} must be 2D, got dims={bt_qkv['dims']}")
+                q_t = lora_tensors[prefix + "attn_q.weight.lora_b"]
+                k_t = lora_tensors[prefix + "attn_k.weight.lora_b"]
+                v_t = lora_tensors[prefix + "attn_v.weight.lora_b"]
+                if len(q_t["dims"]) != 2 or len(k_t["dims"]) != 2 or len(v_t["dims"]) != 2:
+                    raise ValueError(f"Packed QKV LoRA B tensors under {prefix} must be 2D")
+                q_b = q_t["dims"][1]
+                k_b = k_t["dims"][1]
+                v_b = v_t["dims"][1]
+                if q_b + k_b + v_b > bt_qkv["dims"][1]:
+                    raise ValueError(
+                        f"Packed QKV LoRA rows ({q_b}+{k_b}+{v_b}) exceed base tensor {qkv_name} ne1={bt_qkv['dims'][1]}"
+                    )
                 if part == "attn_q.weight":
                     return bt_qkv, 0, q_b, f"{qkv_name}[0:{q_b}]"
                 elif part == "attn_k.weight":
@@ -540,7 +627,37 @@ def fuse_lora_into_gguf(
     report_json: Path | None = None,
 ):
     t0 = time.monotonic()
-    lib = compile_helper_so()
+    base_gguf = Path(base_gguf)
+    adapter_gguf = Path(adapter_gguf)
+    output_gguf = Path(output_gguf)
+    report_json = Path(report_json) if report_json is not None else None
+
+    if min_cosine is not None:
+        if isinstance(min_cosine, bool) or not math.isfinite(float(min_cosine)) or not (-1.0 <= float(min_cosine) <= 1.0):
+            raise ValueError(f"min_cosine must be a finite float in [-1.0, 1.0], got {min_cosine!r}")
+        min_cosine = float(min_cosine)
+
+    base_resolved = base_gguf.resolve()
+    adapter_resolved = adapter_gguf.resolve()
+    output_resolved = output_gguf.resolve()
+    use_staging = (min_cosine is not None) or (base_resolved != output_resolved)
+    tmp_out = (
+        output_gguf.with_name(f".{output_gguf.name}.tmp.{os.getpid()}")
+        if use_staging
+        else output_gguf
+    )
+    tmp_resolved = tmp_out.resolve()
+
+    if report_json is not None:
+        report_resolved = report_json.resolve()
+        for label, protected in (
+            ("base_gguf", base_resolved),
+            ("adapter_gguf", adapter_resolved),
+            ("output_gguf", output_resolved),
+            ("staging_tmp", tmp_resolved),
+        ):
+            if report_resolved == protected:
+                raise ValueError(f"report_json ({report_json}) collides with {label} ({protected})")
 
     print(f"[fuse] Parsing LoRA adapter index: {adapter_gguf}")
     lora_kvs, lora_tensors, lora_data_start = parse_gguf_index(adapter_gguf)
@@ -548,17 +665,6 @@ def fuse_lora_into_gguf(
 
     print(f"[fuse] Parsing base GGUF index: {base_gguf}")
     _, base_tensors, base_data_start = parse_gguf_index(base_gguf)
-
-    if base_gguf.resolve() != output_gguf.resolve():
-        output_gguf.parent.mkdir(parents=True, exist_ok=True)
-        tmp_out = output_gguf.with_suffix(".gguf.tmp")
-        print(f"[fuse] Copying base GGUF ({os.path.getsize(base_gguf) / (1024**3):.2f} GB) -> {tmp_out} ...")
-        shutil.copyfile(base_gguf, tmp_out)
-    else:
-        tmp_out = output_gguf
-
-    with open(adapter_gguf, "rb") as f_lora:
-        lora_blob = f_lora.read()
 
     lora_pairs = []
     for tname in sorted(lora_tensors.keys()):
@@ -569,111 +675,201 @@ def fuse_lora_into_gguf(
                 raise ValueError(f"Missing {b_name} in {adapter_gguf}")
             lora_pairs.append((base_name, tname, b_name))
 
-    collect_metrics = bool(audit_retention or (min_cosine is not None) or (report_json is not None))
-    retention_rows = []
-    print(f"[fuse] Fusing {len(lora_pairs)} LoRA tensor pairs (alpha={lora_alpha}, audit_retention={collect_metrics}) using OpenMP...")
-    t_fuse_start = time.monotonic()
+    if not lora_pairs:
+        raise ValueError("No complete LoRA A/B tensor pairs found in adapter")
 
-    with open(tmp_out, "r+b") as f_out:
-        for idx, (base_name, a_name, b_name) in enumerate(lora_pairs, 1):
-            bt, row_start, ne1, resolved_label = resolve_base_tensor_slice(base_name, base_tensors, lora_tensors)
-            at = lora_tensors[a_name]
-            bt_lora = lora_tensors[b_name]
+    with open(adapter_gguf, "rb") as f_lora:
+        lora_blob = f_lora.read()
+    lora_blob_len = len(lora_blob)
 
-            ne0 = bt["dims"][0]
-            r = at["dims"][1]
-            scale = lora_alpha / float(r)
-            ttype = bt["type"]
+    # Upfront validation of dtypes, 2D shapes, dimensions, and raw byte bounds before copying or C dispatch
+    validated_plan = []
+    for base_name, a_name, b_name in lora_pairs:
+        bt, row_start, ne1, resolved_label = resolve_base_tensor_slice(base_name, base_tensors, lora_tensors)
+        at = lora_tensors[a_name]
+        bt_lora = lora_tensors[b_name]
 
-            r_bytes = row_byte_size(ne0, ttype)
-            q_bytes_len = r_bytes * ne1
-            a_bytes_len = tensor_byte_size(at["dims"], at["type"])
-            b_bytes_len = tensor_byte_size(bt_lora["dims"], bt_lora["type"])
-
-            abs_offset = base_data_start + bt["offset"] + (row_start * r_bytes)
-            f_out.seek(abs_offset)
-            q_buf = bytearray(f_out.read(q_bytes_len))
-
-            a_start = lora_data_start + at["offset"]
-            b_start = lora_data_start + bt_lora["offset"]
-            a_buf = lora_blob[a_start : a_start + a_bytes_len]
-            b_buf = lora_blob[b_start : b_start + b_bytes_len]
-
-            q_ptr = (ctypes.c_uint8 * q_bytes_len).from_buffer(q_buf)
-            a_ptr = ctypes.cast(ctypes.c_char_p(a_buf), ctypes.c_void_p)
-            b_ptr = ctypes.cast(ctypes.c_char_p(b_buf), ctypes.c_void_p)
-
-            if collect_metrics:
-                metrics_arr = (ctypes.c_double * 6)()
-                lib.fuse_lora_tensor_with_metrics(
-                    ctypes.cast(q_ptr, ctypes.c_void_p),
-                    int(ttype),
-                    int(ne0),
-                    int(ne1),
-                    int(r),
-                    float(scale),
-                    a_ptr,
-                    b_ptr,
-                    metrics_arr,
-                )
-                row_m = summarize_delta_retention(
-                    metrics_arr[0], metrics_arr[1], metrics_arr[2],
-                    metrics_arr[3], metrics_arr[4], metrics_arr[5],
-                )
-                retention_rows.append({"tensor": resolved_label, "type": ttype, "shape": [ne0, ne1], **row_m})
-            else:
-                lib.fuse_lora_tensor(
-                    ctypes.cast(q_ptr, ctypes.c_void_p),
-                    int(ttype),
-                    int(ne0),
-                    int(ne1),
-                    int(r),
-                    float(scale),
-                    a_ptr,
-                    b_ptr,
-                )
-
-            f_out.seek(abs_offset)
-            f_out.write(q_buf)
-
-            if idx % 32 == 0 or idx == len(lora_pairs):
-                print(f"[fuse]   {idx}/{len(lora_pairs)} tensors fused ({resolved_label}, type={ttype}, shape={ne0}x{ne1}, r={r})")
-
-    retention_summary = None
-    if collect_metrics and retention_rows:
-        cos_vals = sorted(r["cosine_retention"] for r in retention_rows)
-        mean_cos = statistics.mean(cos_vals)
-        mean_zero = statistics.mean(r["zeroed_ratio"] for r in retention_rows)
-        retention_summary = {
-            "tensors_measured": len(retention_rows),
-            "mean_cosine_retention": round(mean_cos, 6),
-            "min_cosine_retention": round(cos_vals[0], 6),
-            "mean_zeroed_ratio": round(mean_zero, 6),
-            "recommendation": "KEEP_UNMERGED_LORA" if mean_cos < 0.85 else ("MERGE_WARN_LOSS" if mean_cos < 0.95 else "MERGE_SAFE"),
-            "worst_tensors": sorted(retention_rows, key=lambda r: r["cosine_retention"])[:5],
-        }
-        print(
-            f"[fuse:audit] mean_cosine={retention_summary['mean_cosine_retention']} "
-            f"min_cosine={retention_summary['min_cosine_retention']} "
-            f"zeroed={retention_summary['mean_zeroed_ratio'] * 100:.1f}% "
-            f"verdict={retention_summary['recommendation']}"
-        )
-        if report_json is not None:
-            report_json.parent.mkdir(parents=True, exist_ok=True)
-            report_json.write_text(json.dumps({"summary": retention_summary, "tensors": retention_rows}, indent=2) + "\n", encoding="utf-8")
-        if min_cosine is not None and mean_cos < float(min_cosine):
-            if tmp_out != output_gguf and tmp_out.exists():
-                tmp_out.unlink()
-            raise RuntimeError(
-                f"LoRA fuse retention gate failed: mean cosine {mean_cos:.4f} < --min-cosine {min_cosine:.4f}; keep adapter unmerged"
+        if at["type"] not in SUPPORTED_LORA_TYPES:
+            raise ValueError(
+                f"Unsupported LoRA A tensor dtype {at['type']} for {a_name} (supported: F32=0, F16=1, BF16=30)"
+            )
+        if bt_lora["type"] not in SUPPORTED_LORA_TYPES:
+            raise ValueError(
+                f"Unsupported LoRA B tensor dtype {bt_lora['type']} for {b_name} (supported: F32=0, F16=1, BF16=30)"
+            )
+        if len(at["dims"]) != 2 or len(bt_lora["dims"]) != 2:
+            raise ValueError(
+                f"LoRA tensors for {base_name} must be 2D: {a_name} dims={at['dims']}, {b_name} dims={bt_lora['dims']}"
             )
 
-    if tmp_out != output_gguf:
-        os.replace(tmp_out, output_gguf)
+        ne0 = int(bt["dims"][0])
+        ne1 = int(ne1)
+        a_ne0, r = int(at["dims"][0]), int(at["dims"][1])
+        b_ne0, b_ne1 = int(bt_lora["dims"][0]), int(bt_lora["dims"][1])
+        if ne0 <= 0 or ne1 <= 0 or r <= 0:
+            raise ValueError(f"Invalid non-positive dims for {base_name}: ne0={ne0}, ne1={ne1}, r={r}")
+        if a_ne0 != ne0:
+            raise ValueError(f"LoRA A ne0 mismatch for {a_name}: got {a_ne0}, expected base ne0={ne0}")
+        if b_ne0 != r:
+            raise ValueError(f"LoRA rank mismatch for {base_name}: A rank={r} != B ne0={b_ne0}")
+        if b_ne1 != ne1:
+            raise ValueError(f"LoRA B ne1 mismatch for {b_name}: got {b_ne1}, expected base ne1={ne1}")
+
+        ttype = int(bt["type"])
+        r_bytes = row_byte_size(ne0, ttype)
+        q_bytes_len = r_bytes * ne1
+        a_bytes_len = tensor_byte_size(at["dims"], at["type"])
+        b_bytes_len = tensor_byte_size(bt_lora["dims"], bt_lora["type"])
+
+        a_start = lora_data_start + int(at["offset"])
+        b_start = lora_data_start + int(bt_lora["offset"])
+        if a_start + a_bytes_len > lora_blob_len:
+            raise ValueError(f"Truncated LoRA A tensor {a_name} in {adapter_gguf}")
+        if b_start + b_bytes_len > lora_blob_len:
+            raise ValueError(f"Truncated LoRA B tensor {b_name} in {adapter_gguf}")
+
+        validated_plan.append(
+            (base_name, a_name, b_name, bt, row_start, ne0, ne1, r, ttype, r_bytes, q_bytes_len, at, bt_lora, a_start, a_bytes_len, b_start, b_bytes_len, resolved_label)
+        )
+
+    lib = compile_helper_so()
+    collect_metrics = bool(audit_retention or (min_cosine is not None) or (report_json is not None))
+    retention_rows = []
+    retention_summary = None
+    t_fuse_start = time.monotonic()
+
+    try:
+        if use_staging:
+            output_gguf.parent.mkdir(parents=True, exist_ok=True)
+            print(f"[fuse] Staging base GGUF ({os.path.getsize(base_gguf) / (1024**3):.2f} GB) -> {tmp_out} ...")
+            shutil.copyfile(base_gguf, tmp_out)
+
+        print(
+            f"[fuse] Fusing {len(validated_plan)} LoRA tensor pairs (alpha={lora_alpha}, audit_retention={collect_metrics}) using OpenMP..."
+        )
+        t_fuse_start = time.monotonic()
+
+        with open(tmp_out, "r+b") as f_out:
+            for idx, (
+                base_name, a_name, b_name, bt, row_start, ne0, ne1, r, ttype,
+                r_bytes, q_bytes_len, at, bt_lora, a_start, a_bytes_len, b_start, b_bytes_len, resolved_label
+            ) in enumerate(validated_plan, 1):
+                scale = lora_alpha / float(r)
+                abs_offset = base_data_start + int(bt["offset"]) + (row_start * r_bytes)
+                f_out.seek(abs_offset)
+                q_raw = f_out.read(q_bytes_len)
+                if len(q_raw) != q_bytes_len:
+                    raise ValueError(
+                        f"Truncated base tensor {resolved_label}: expected {q_bytes_len}B at offset {abs_offset}, got {len(q_raw)}B"
+                    )
+                q_buf = bytearray(q_raw)
+
+                a_raw = lora_blob[a_start : a_start + a_bytes_len]
+                b_raw = lora_blob[b_start : b_start + b_bytes_len]
+                a_f32 = decode_lora_tensor_to_f32_bytes(a_raw, int(at["type"]), r * ne0, a_name)
+                b_f32 = decode_lora_tensor_to_f32_bytes(b_raw, int(bt_lora["type"]), ne1 * r, b_name)
+                if len(a_f32) != r * ne0 * 4 or len(b_f32) != ne1 * r * 4:
+                    raise ValueError(
+                        f"Decoded FP32 LoRA buffer length mismatch for {base_name}: "
+                        f"A={len(a_f32)}B (expected {r * ne0 * 4}B), B={len(b_f32)}B (expected {ne1 * r * 4}B)"
+                    )
+
+                q_ptr = (ctypes.c_uint8 * q_bytes_len).from_buffer(q_buf)
+                a_arr = (ctypes.c_float * (r * ne0)).from_buffer_copy(a_f32)
+                b_arr = (ctypes.c_float * (ne1 * r)).from_buffer_copy(b_f32)
+                a_ptr = ctypes.cast(a_arr, ctypes.c_void_p)
+                b_ptr = ctypes.cast(b_arr, ctypes.c_void_p)
+
+                if collect_metrics:
+                    metrics_arr = (ctypes.c_double * 6)()
+                    lib.fuse_lora_tensor_with_metrics(
+                        ctypes.cast(q_ptr, ctypes.c_void_p),
+                        int(ttype),
+                        int(ne0),
+                        int(ne1),
+                        int(r),
+                        float(scale),
+                        a_ptr,
+                        b_ptr,
+                        metrics_arr,
+                    )
+                    row_m = summarize_delta_retention(
+                        metrics_arr[0], metrics_arr[1], metrics_arr[2],
+                        metrics_arr[3], metrics_arr[4], metrics_arr[5],
+                    )
+                    retention_rows.append({"tensor": resolved_label, "type": ttype, "shape": [ne0, ne1], **row_m})
+                else:
+                    lib.fuse_lora_tensor(
+                        ctypes.cast(q_ptr, ctypes.c_void_p),
+                        int(ttype),
+                        int(ne0),
+                        int(ne1),
+                        int(r),
+                        float(scale),
+                        a_ptr,
+                        b_ptr,
+                    )
+
+                f_out.seek(abs_offset)
+                f_out.write(q_buf)
+
+                if idx % 32 == 0 or idx == len(validated_plan):
+                    print(
+                        f"[fuse]   {idx}/{len(validated_plan)} tensors fused ({resolved_label}, type={ttype}, shape={ne0}x{ne1}, r={r})"
+                    )
+
+        if collect_metrics and retention_rows:
+            raw_cos_vals = sorted(r["raw_cosine_retention"] for r in retention_rows)
+            mean_cos = statistics.mean(raw_cos_vals)
+            min_cos = raw_cos_vals[0]
+            mean_zero = statistics.mean(r["raw_zeroed_ratio"] for r in retention_rows)
+
+            def _public_row(row: dict) -> dict:
+                return {k: v for k, v in row.items() if not k.startswith("raw_")}
+
+            public_rows = [_public_row(r) for r in retention_rows]
+            worst_rows = [
+                _public_row(r)
+                for r in sorted(retention_rows, key=lambda r: r["raw_cosine_retention"])[:5]
+            ]
+            retention_summary = {
+                "tensors_measured": len(retention_rows),
+                "mean_cosine_retention": round(mean_cos, 6),
+                "min_cosine_retention": round(min_cos, 6),
+                "mean_zeroed_ratio": round(mean_zero, 6),
+                "recommendation": "KEEP_UNMERGED_LORA" if mean_cos < 0.85 else ("MERGE_WARN_LOSS" if mean_cos < 0.95 else "MERGE_SAFE"),
+                "worst_tensors": worst_rows,
+            }
+            print(
+                f"[fuse:audit] mean_cosine={retention_summary['mean_cosine_retention']} "
+                f"min_cosine={retention_summary['min_cosine_retention']} "
+                f"zeroed={retention_summary['mean_zeroed_ratio'] * 100:.1f}% "
+                f"verdict={retention_summary['recommendation']}"
+            )
+            if report_json is not None:
+                report_json.parent.mkdir(parents=True, exist_ok=True)
+                report_json.write_text(
+                    json.dumps({"summary": retention_summary, "tensors": public_rows}, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            if min_cosine is not None and mean_cos < min_cosine:
+                raise RuntimeError(
+                    f"LoRA fuse retention gate failed: mean cosine {mean_cos:.6f} < --min-cosine {min_cosine:.6f}; keep adapter unmerged"
+                )
+
+        if use_staging:
+            os.replace(tmp_out, output_gguf)
+    except BaseException:
+        if use_staging and tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+        raise
 
     dt_fuse = time.monotonic() - t_fuse_start
     dt_total = time.monotonic() - t0
-    print(f"[fuse] Done! Fused {len(lora_pairs)} tensors in {dt_fuse:.2f}s (total {dt_total:.2f}s) -> {output_gguf}")
+    print(f"[fuse] Done! Fused {len(validated_plan)} tensors in {dt_fuse:.2f}s (total {dt_total:.2f}s) -> {output_gguf}")
     return retention_summary
 
 

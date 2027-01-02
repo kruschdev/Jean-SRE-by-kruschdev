@@ -10,9 +10,9 @@ silently washed out by BF16/FP16/INT4 weight merging:
      Reads a PEFT LoRA directory (`adapter_config.json` + `adapter_model.safetensors`) or
      GGUF v3 LoRA (`adapter.gguf`), reconstructs `delta_W = (alpha / r) * B @ A`, and measures
      exact rounding survival under:
-       - BF16 merge (`bf16(W + delta_W) - bf16(W)`)
-       - FP16 merge (`fp16(W + delta_W) - fp16(W)`)
-       - Symmetric INT4 group-128 merge (`int4_g128(W + delta_W) - int4_g128(W)`)
+       - BF16 merge (`bf16(bf16(W) + delta_W) - bf16(W)`)
+       - FP16 merge (`fp16(fp16(W) + delta_W) - fp16(W)`)
+       - Symmetric INT4 group-128 merge (`int4_g128(int4_g128(W) + delta_W) - int4_g128(W)`)
      Emits per-family metrics (`self_attn`, `linear_attn`, `shared_expert`, `mlp`) and a
      verdict (`MERGE_SAFE`, `MERGE_WARN_BF16_LOSS`, or `KEEP_UNMERGED_LORA`).
 
@@ -187,6 +187,36 @@ def _decode_safetensors_raw(raw: bytes, dtype: str, shape: list[int]):
     raise ValueError(f"Unsupported safetensors dtype: {dtype}")
 
 
+def _match_alpha_pattern(base: str, alpha_pattern: dict[str, Any]) -> float | None:
+    """Match PEFT `alpha_pattern` using boundary/regex matching, preferring the longest match."""
+    if not alpha_pattern:
+        return None
+    stripped = re.sub(r"^base_model\.model\.", "", base)
+    targets = (base, stripped) if stripped != base else (base,)
+    matches: list[tuple[int, int, float]] = []
+    for raw_pat, val in alpha_pattern.items():
+        pat = str(raw_pat).strip()
+        if not pat:
+            continue
+        matched_exact = any(t == pat or t.endswith(f".{pat}") for t in targets)
+        matched_regex = False
+        if not matched_exact:
+            try:
+                if any(
+                    re.fullmatch(pat, t) is not None or re.fullmatch(rf"(?:.*\.)?{pat}", t) is not None
+                    for t in targets
+                ):
+                    matched_regex = True
+            except re.error:
+                matched_regex = False
+        if matched_exact or matched_regex:
+            matches.append((len(pat), 1 if matched_exact else 0, float(val)))
+    if not matches:
+        return None
+    matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return matches[0][2]
+
+
 def load_peft_lora_pairs(peft_dir: Path) -> tuple[float, int, list[dict[str, Any]]]:
     cfg_path = peft_dir / "adapter_config.json"
     st_path = peft_dir / "adapter_model.safetensors"
@@ -195,8 +225,8 @@ def load_peft_lora_pairs(peft_dir: Path) -> tuple[float, int, list[dict[str, Any
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     alpha = float(cfg.get("lora_alpha", 32.0))
     rank = int(cfg.get("r", 16))
+    use_rslora = bool(cfg.get("use_rslora", False))
     alpha_pattern = cfg.get("alpha_pattern") or {}
-    rank_pattern = cfg.get("rank_pattern") or {}
 
     with st_path.open("rb") as fh:
         hdr_len = struct.unpack("<Q", fh.read(8))[0]
@@ -220,6 +250,19 @@ def load_peft_lora_pairs(peft_dir: Path) -> tuple[float, int, list[dict[str, Any
             if "A" not in entry or "B" not in entry:
                 continue
             a_meta, b_meta = entry["A"], entry["B"]
+            a_shape = [int(d) for d in a_meta.get("shape", [])]
+            b_shape = [int(d) for d in b_meta.get("shape", [])]
+            if len(a_shape) != 2 or len(b_shape) != 2:
+                raise ValueError(
+                    f"Unsupported PEFT LoRA tensor rank for {base}: A={a_shape}, B={b_shape} (expected 2D tensors)"
+                )
+            mod_r, in_dim = a_shape[0], a_shape[1]
+            out_dim, b_r = b_shape[0], b_shape[1]
+            if mod_r <= 0 or in_dim <= 0 or out_dim <= 0:
+                raise ValueError(f"Invalid non-positive PEFT LoRA dims for {base}: A={a_shape}, B={b_shape}")
+            if b_r != mod_r:
+                raise ValueError(f"Mismatched PEFT LoRA rank for {base}: A shape {a_shape} vs B shape {b_shape}")
+
             a_start, a_end = a_meta["data_offsets"]
             b_start, b_end = b_meta["data_offsets"]
             fh.seek(data_offset + a_start)
@@ -227,26 +270,19 @@ def load_peft_lora_pairs(peft_dir: Path) -> tuple[float, int, list[dict[str, Any
             fh.seek(data_offset + b_start)
             b_raw = fh.read(b_end - b_start)
 
-            mod_r = int(a_meta["shape"][0])
-            mod_alpha = float(alpha)
-            for pat, val in alpha_pattern.items():
-                if pat in base:
-                    mod_alpha = float(val)
-                    break
-            for pat, val in rank_pattern.items():
-                if pat in base:
-                    mod_r = int(val)
-                    break
+            matched_alpha = _match_alpha_pattern(base, alpha_pattern)
+            mod_alpha = matched_alpha if matched_alpha is not None else float(alpha)
+            denom = math.sqrt(mod_r) if use_rslora else float(mod_r)
             pairs.append({
                 "name": base,
                 "family": classify_module_family(base),
                 "rank": mod_r,
                 "alpha": mod_alpha,
-                "scale": mod_alpha / float(mod_r),
-                "a_shape": list(a_meta["shape"]),  # (r, in_dim)
-                "b_shape": list(b_meta["shape"]),  # (out_dim, r)
-                "A": _decode_safetensors_raw(a_raw, a_meta["dtype"], a_meta["shape"]),
-                "B": _decode_safetensors_raw(b_raw, b_meta["dtype"], b_meta["shape"]),
+                "scale": mod_alpha / denom,
+                "a_shape": a_shape,  # (r, in_dim)
+                "b_shape": b_shape,  # (out_dim, r)
+                "A": _decode_safetensors_raw(a_raw, a_meta["dtype"], a_shape),
+                "B": _decode_safetensors_raw(b_raw, b_meta["dtype"], b_shape),
             })
 
     return alpha, rank, pairs
@@ -314,16 +350,36 @@ def load_gguf_lora_pairs(gguf_path: Path) -> tuple[float, int, list[dict[str, An
             at, bt = tensors[tname], tensors[b_name]
             if at["type"] not in dtype_map or bt["type"] not in dtype_map:
                 raise ValueError(f"Unsupported GGUF LoRA tensor type in {tname}")
+            if len(at["dims"]) != 2 or len(bt["dims"]) != 2:
+                raise ValueError(
+                    f"Unsupported GGUF LoRA tensor rank for {base}: "
+                    f"lora_a dims={at['dims']}, lora_b dims={bt['dims']} (expected 2D tensors)"
+                )
             a_dtype, a_bps = dtype_map[at["type"]]
             b_dtype, b_bps = dtype_map[bt["type"]]
             # GGUF dims are (ne0, ne1) = (cols, rows): lora_a is (in_dim, r) stored row-major as (r, in_dim)
             in_dim, rank = int(at["dims"][0]), int(at["dims"][1])
-            _, out_dim = int(bt["dims"][0]), int(bt["dims"][1])
+            b_rank, out_dim = int(bt["dims"][0]), int(bt["dims"][1])
+            if in_dim <= 0 or rank <= 0 or out_dim <= 0:
+                raise ValueError(
+                    f"Invalid non-positive GGUF LoRA dims for {base}: "
+                    f"in_dim={in_dim}, rank={rank}, out_dim={out_dim}"
+                )
+            if b_rank != rank:
+                raise ValueError(
+                    f"Mismatched GGUF LoRA rank for {base}: lora_a rank={rank} != lora_b rank={b_rank}"
+                )
             inferred_rank = inferred_rank or rank
+            a_expected_bytes = in_dim * rank * a_bps
+            b_expected_bytes = rank * out_dim * b_bps
             f.seek(data_start + at["offset"])
-            a_raw = f.read(in_dim * rank * a_bps)
+            a_raw = f.read(a_expected_bytes)
+            if len(a_raw) != a_expected_bytes:
+                raise ValueError(f"Truncated GGUF LoRA tensor {tname}: expected {a_expected_bytes}B, got {len(a_raw)}B")
             f.seek(data_start + bt["offset"])
-            b_raw = f.read(rank * out_dim * b_bps)
+            b_raw = f.read(b_expected_bytes)
+            if len(b_raw) != b_expected_bytes:
+                raise ValueError(f"Truncated GGUF LoRA tensor {b_name}: expected {b_expected_bytes}B, got {len(b_raw)}B")
             pairs.append({
                 "name": base,
                 "family": classify_module_family(base),
@@ -341,44 +397,176 @@ def load_gguf_lora_pairs(gguf_path: Path) -> tuple[float, int, list[dict[str, An
 
 # ── Retention Metric Engine ─────────────────────────────────────────────────
 
+_GGUF_LAYER_SUFFIX_TO_HF: dict[str, tuple[str, ...]] = {
+    "attn_q": ("self_attn.q_proj.weight",),
+    "attn_k": ("self_attn.k_proj.weight",),
+    "attn_v": ("self_attn.v_proj.weight",),
+    "attn_output": ("self_attn.o_proj.weight",),
+    "attn_qkv": ("linear_attn.in_proj_qkv.weight", "self_attn.qkv_proj.weight"),
+    "attn_gate": ("linear_attn.in_proj_z.weight",),
+    "ssm_in": ("linear_attn.in_proj_qkv.weight", "linear_attn.in_proj.weight"),
+    "ssm_out": ("linear_attn.out_proj.weight",),
+    "ssm_ba": ("linear_attn.in_proj_ba.weight",),
+    "ssm_beta_alpha": ("linear_attn.in_proj_ba.weight",),
+    "ssm_a": ("linear_attn.in_proj_a.weight",),
+    "ssm_alpha": ("linear_attn.in_proj_a.weight",),
+    "ssm_b": ("linear_attn.in_proj_b.weight",),
+    "ssm_beta": ("linear_attn.in_proj_b.weight",),
+    "ssm_dt": ("linear_attn.dt_proj.weight",),
+    "ffn_gate": ("mlp.gate_proj.weight",),
+    "ffn_up": ("mlp.up_proj.weight",),
+    "ffn_down": ("mlp.down_proj.weight",),
+    "ffn_gate_shexp": ("mlp.shared_expert.gate_proj.weight", "mlp.shared_experts.gate_proj.weight"),
+    "ffn_up_shexp": ("mlp.shared_expert.up_proj.weight", "mlp.shared_experts.up_proj.weight"),
+    "ffn_down_shexp": ("mlp.shared_expert.down_proj.weight", "mlp.shared_experts.down_proj.weight"),
+    "ffn_gate_inp_shexp": ("mlp.shared_expert_gate.weight",),
+    "ffn_gate_inp": ("mlp.gate.weight",),
+}
+
+
+def _candidate_base_weight_keys(lora_base_name: str) -> list[str]:
+    """Generate candidate HF/safetensors weight keys from PEFT or GGUF LoRA base tensor names."""
+    stripped = re.sub(r"^base_model\.model\.", "", lora_base_name)
+    raw_candidates: list[str] = []
+    if stripped.endswith(".weight"):
+        raw_candidates.extend([stripped, lora_base_name])
+    else:
+        raw_candidates.extend([f"{stripped}.weight", f"{lora_base_name}.weight", stripped])
+
+    # Toggle between model.layers.{L} and model.language_model.layers.{L}
+    if stripped.startswith("model.layers."):
+        alt = "model.language_model." + stripped[len("model.") :]
+        raw_candidates.append(alt if alt.endswith(".weight") else f"{alt}.weight")
+    elif stripped.startswith("model.language_model.layers."):
+        alt = "model." + stripped[len("model.language_model.") :]
+        raw_candidates.append(alt if alt.endswith(".weight") else f"{alt}.weight")
+
+    # Map GGUF llama.cpp tensor names (e.g. blk.0.attn_q.weight) to HF names
+    m = re.match(r"^blk\.(\d+)\.(.+?)(?:\.weight)?$", stripped)
+    if m:
+        layer_idx, suffix = m.group(1), m.group(2)
+        hf_suffixes = list(_GGUF_LAYER_SUFFIX_TO_HF.get(suffix, ()))
+        exp_m = re.match(r"^ffn_(gate|up|down)\.(\d+)$", suffix)
+        if exp_m:
+            hf_suffixes.append(f"mlp.experts.{exp_m.group(2)}.{exp_m.group(1)}_proj.weight")
+        for hf_suf in hf_suffixes:
+            raw_candidates.append(f"model.layers.{layer_idx}.{hf_suf}")
+            raw_candidates.append(f"model.language_model.layers.{layer_idx}.{hf_suf}")
+            raw_candidates.append(f"layers.{layer_idx}.{hf_suf}")
+    elif stripped in ("token_embd", "token_embd.weight"):
+        raw_candidates.extend(["model.embed_tokens.weight", "model.language_model.embed_tokens.weight"])
+    elif stripped in ("output", "output.weight"):
+        raw_candidates.append("lm_head.weight")
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for k in raw_candidates:
+        if k not in seen:
+            seen.add(k)
+            deduped.append(k)
+    return deduped
+
+
+class _BaseWeightStore:
+    """Cached safetensors header & shard index lookup across multi-shard checkpoints (no shard cap)."""
+
+    def __init__(self, base_weights_path: Path):
+        if not base_weights_path.exists():
+            raise FileNotFoundError(f"Base weights path not found: {base_weights_path}")
+        self.root = base_weights_path
+        self.weight_map: dict[str, Path] = {}
+        self.shards: list[Path] = []
+        self._header_cache: dict[Path, tuple[int, dict[str, Any]]] = {}
+        self._key_to_shard: dict[str, Path] = {}
+        self._all_shards_indexed = False
+
+        if base_weights_path.is_file():
+            if base_weights_path.suffix.lower() != ".safetensors":
+                raise ValueError(f"Base weights file must be .safetensors, got: {base_weights_path}")
+            self.shards = [base_weights_path]
+        elif base_weights_path.is_dir():
+            index_path = base_weights_path / "model.safetensors.index.json"
+            if index_path.is_file():
+                idx = json.loads(index_path.read_text(encoding="utf-8"))
+                wmap = idx.get("weight_map") or {}
+                for k, rel in wmap.items():
+                    self.weight_map[str(k)] = base_weights_path / str(rel)
+            self.shards = sorted(base_weights_path.glob("*.safetensors"))
+            if not self.shards and not self.weight_map:
+                raise FileNotFoundError(f"No .safetensors files found in base weights directory: {base_weights_path}")
+        else:
+            raise FileNotFoundError(f"Base weights path not found: {base_weights_path}")
+
+    def _get_header(self, st_file: Path) -> tuple[int, dict[str, Any]]:
+        cached = self._header_cache.get(st_file)
+        if cached is not None:
+            return cached
+        with st_file.open("rb") as fh:
+            hdr_len = struct.unpack("<Q", fh.read(8))[0]
+            header = json.loads(fh.read(hdr_len).decode("utf-8"))
+        entry = (8 + hdr_len, header)
+        self._header_cache[st_file] = entry
+        for k in header:
+            if k != "__metadata__" and k not in self._key_to_shard:
+                self._key_to_shard[k] = st_file
+        return entry
+
+    def _ensure_all_shards_indexed(self) -> None:
+        if self._all_shards_indexed:
+            return
+        for st_file in self.shards:
+            if st_file.is_file():
+                self._get_header(st_file)
+        self._all_shards_indexed = True
+
+    def _read_from_shard(self, st_file: Path, key: str, expected_shape: tuple[int, int]):
+        data_offset, header = self._get_header(st_file)
+        meta = header.get(key)
+        if not meta or tuple(int(x) for x in meta.get("shape", [])) != expected_shape:
+            return None
+        s, e = meta["data_offsets"]
+        with st_file.open("rb") as fh:
+            fh.seek(data_offset + s)
+            raw = fh.read(e - s)
+        return _decode_safetensors_raw(raw, meta["dtype"], meta["shape"])
+
+    def load_tensor(self, lora_base_name: str, expected_shape: tuple[int, int]):
+        key_variants = _candidate_base_weight_keys(lora_base_name)
+        for kv in key_variants:
+            shard = self.weight_map.get(kv)
+            if shard is not None and shard.is_file():
+                val = self._read_from_shard(shard, kv, expected_shape)
+                if val is not None:
+                    return val
+        for kv in key_variants:
+            shard = self._key_to_shard.get(kv)
+            if shard is not None and shard.is_file():
+                val = self._read_from_shard(shard, kv, expected_shape)
+                if val is not None:
+                    return val
+        self._ensure_all_shards_indexed()
+        for kv in key_variants:
+            shard = self._key_to_shard.get(kv)
+            if shard is not None and shard.is_file():
+                val = self._read_from_shard(shard, kv, expected_shape)
+                if val is not None:
+                    return val
+        return None
+
+
 def _load_base_weight_tensor(
     base_weights_path: Path | None,
     lora_base_name: str,
     expected_shape: tuple[int, int],
+    *,
+    store: _BaseWeightStore | None = None,
 ):
     """Optionally load a matching 2D base weight tensor from a safetensors file or sharded directory."""
+    if store is not None:
+        return store.load_tensor(lora_base_name, expected_shape)
     if base_weights_path is None:
         return None
-    candidates: list[Path] = []
-    stripped = re.sub(r"^base_model\.model\.", "", lora_base_name)
-    key_variants = (f"{stripped}.weight", f"{lora_base_name}.weight", stripped)
-    if base_weights_path.is_file() and base_weights_path.suffix.lower() == ".safetensors":
-        candidates.append(base_weights_path)
-    elif base_weights_path.is_dir():
-        index_path = base_weights_path / "model.safetensors.index.json"
-        if index_path.is_file():
-            idx = json.loads(index_path.read_text(encoding="utf-8"))
-            wmap = idx.get("weight_map") or {}
-            for kv in key_variants:
-                if kv in wmap:
-                    candidates.append(base_weights_path / wmap[kv])
-                    break
-        if not candidates:
-            candidates.extend(sorted(base_weights_path.glob("*.safetensors"))[:8])
-    for st_file in candidates:
-        if not st_file.is_file():
-            continue
-        with st_file.open("rb") as fh:
-            hdr_len = struct.unpack("<Q", fh.read(8))[0]
-            header = json.loads(fh.read(hdr_len).decode("utf-8"))
-            data_offset = 8 + hdr_len
-            for kv in key_variants:
-                meta = header.get(kv)
-                if meta and tuple(int(x) for x in meta.get("shape", [])) == expected_shape:
-                    s, e = meta["data_offsets"]
-                    fh.seek(data_offset + s)
-                    return _decode_safetensors_raw(fh.read(e - s), meta["dtype"], meta["shape"])
-    return None
+    return _BaseWeightStore(base_weights_path).load_tensor(lora_base_name, expected_shape)
 
 
 def _evaluate_pair_numpy(
@@ -422,21 +610,32 @@ def _evaluate_pair_numpy(
     def _measure(rounded_merged, rounded_base):
         eff = rounded_merged - rounded_base
         eff_norm_sq = float(np.sum(eff * eff, dtype=np.float64))
+        eff_norm = math.sqrt(eff_norm_sq)
         dot = float(np.sum(eff * delta, dtype=np.float64))
         diff = eff - delta
         err_norm = math.sqrt(float(np.sum(diff * diff, dtype=np.float64)))
-        cos = dot / (delta_norm * math.sqrt(eff_norm_sq)) if (delta_norm > 0.0 and eff_norm_sq > 0.0) else 0.0
+        if delta_norm == 0.0:
+            cos = 1.0 if eff_norm == 0.0 else 0.0
+        elif eff_norm > 0.0:
+            cos = dot / (delta_norm * eff_norm)
+        else:
+            cos = 0.0
         rel_l2 = err_norm / delta_norm if delta_norm > 0.0 else 0.0
         zeroed = int(np.sum(nz_mask & (eff == 0.0)))
         zeroed_ratio = zeroed / nz_count if nz_count > 0 else 0.0
         return cos, rel_l2, zeroed_ratio
 
-    bf16_cos, bf16_err, bf16_zero = _measure(_bf16_round_numpy(W + delta), _bf16_round_numpy(W))
+    w_bf16 = _bf16_round_numpy(W)
+    bf16_cos, bf16_err, bf16_zero = _measure(_bf16_round_numpy(w_bf16 + delta), w_bf16)
+
+    w_fp16 = W.astype(np.float16).astype(np.float32)
     fp16_cos, fp16_err, fp16_zero = _measure(
-        (W + delta).astype(np.float16).astype(np.float32),
-        W.astype(np.float16).astype(np.float32),
+        (w_fp16 + delta).astype(np.float16).astype(np.float32),
+        w_fp16,
     )
-    i4_cos, i4_err, i4_zero = _measure(_int4_g128_round_numpy(W + delta), _int4_g128_round_numpy(W))
+
+    w_i4 = _int4_g128_round_numpy(W)
+    i4_cos, i4_err, i4_zero = _measure(_int4_g128_round_numpy(w_i4 + delta), w_i4)
 
     return {
         "name": pair["name"],
@@ -446,6 +645,7 @@ def _evaluate_pair_numpy(
         "rank": r,
         "scale": round(scale, 4),
         "delta_rms": round(delta_rms, 8),
+        "is_zero_delta": delta_norm == 0.0,
         "snr_vs_base_rms": round(delta_rms / max(actual_weight_rms, 1e-12), 6),
         "used_real_base_weights": W_use is not None,
         "bf16_cosine_retention": round(bf16_cos, 6),
@@ -506,23 +706,25 @@ def _evaluate_pair_stdlib(
             w_row = [rng.gauss(0.0, weight_rms) for _ in range(in_dim)]
         for v in w_row:
             w_norm_sq += v * v
-        sum_row = [w_row[c] + delta_row[c] for c in range(in_dim)]
-        i4_w = _quantize_int4_g128_row_scalar(w_row)
-        i4_sum = _quantize_int4_g128_row_scalar(sum_row)
+
+        w_bf16_row = [_f32_to_bf16_round_scalar(v) for v in w_row]
+        w_fp16_row = [_f32_to_fp16_round_scalar(v) for v in w_row]
+        w_i4_row = _quantize_int4_g128_row_scalar(w_row)
+        i4_sum = _quantize_int4_g128_row_scalar([w_i4_row[c] + delta_row[c] for c in range(in_dim)])
 
         for c in range(in_dim):
             d = delta_row[c]
-            w = w_row[c]
-            wd = sum_row[c]
             delta_norm_sq += d * d
             is_nz = abs(d) > 1e-12
             if is_nz:
                 nz_count += 1
 
+            w_bf16 = w_bf16_row[c]
+            w_fp16 = w_fp16_row[c]
             for key, eff in (
-                ("bf16", _f32_to_bf16_round_scalar(wd) - _f32_to_bf16_round_scalar(w)),
-                ("fp16", _f32_to_fp16_round_scalar(wd) - _f32_to_fp16_round_scalar(w)),
-                ("i4", i4_sum[c] - i4_w[c]),
+                ("bf16", _f32_to_bf16_round_scalar(w_bf16 + d) - w_bf16),
+                ("fp16", _f32_to_fp16_round_scalar(w_fp16 + d) - w_fp16),
+                ("i4", i4_sum[c] - w_i4_row[c]),
             ):
                 slot = acc[key]
                 slot[0] += eff * d
@@ -539,7 +741,13 @@ def _evaluate_pair_stdlib(
 
     def _finish(key: str):
         dot, eff_sq, err_sq, zeroed = acc[key]
-        cos = dot / (delta_norm * math.sqrt(eff_sq)) if (delta_norm > 0.0 and eff_sq > 0.0) else 0.0
+        eff_norm = math.sqrt(eff_sq)
+        if delta_norm == 0.0:
+            cos = 1.0 if eff_norm == 0.0 else 0.0
+        elif eff_norm > 0.0:
+            cos = dot / (delta_norm * eff_norm)
+        else:
+            cos = 0.0
         rel = math.sqrt(err_sq) / delta_norm if delta_norm > 0.0 else 0.0
         zr = zeroed / nz_count if nz_count > 0 else 0.0
         return cos, rel, zr
@@ -556,6 +764,7 @@ def _evaluate_pair_stdlib(
         "rank": r,
         "scale": round(scale, 4),
         "delta_rms": round(delta_rms, 8),
+        "is_zero_delta": delta_norm == 0.0,
         "snr_vs_base_rms": round(delta_rms / max(actual_weight_rms, 1e-12), 6),
         "used_real_base_weights": base_weight_override is not None,
         "bf16_cosine_retention": round(bf16_cos, 6),
@@ -610,6 +819,8 @@ def audit_lora_adapter_weights(
     max_rows_per_tensor: int = 0,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
+    base_store = _BaseWeightStore(base_weights) if base_weights is not None else None
+
     if adapter_path.is_dir():
         alpha, rank, pairs = load_peft_lora_pairs(adapter_path)
         source_format = "peft_safetensors"
@@ -633,7 +844,7 @@ def audit_lora_adapter_weights(
     for pair in selected_pairs:
         seed = int(hashlib.sha256(pair["name"].encode("utf-8")).hexdigest()[:8], 16)
         out_dim, in_dim = int(pair["b_shape"][0]), int(pair["a_shape"][1])
-        base_override = _load_base_weight_tensor(base_weights, pair["name"], (out_dim, in_dim))
+        base_override = _load_base_weight_tensor(base_weights, pair["name"], (out_dim, in_dim), store=base_store)
         if HAS_NUMPY:
             rep = _evaluate_pair_numpy(
                 pair,
@@ -652,11 +863,18 @@ def audit_lora_adapter_weights(
             )
         tensor_reports.append(rep)
 
+    real_base_weights_matched = sum(1 for r in tensor_reports if r["used_real_base_weights"])
+    if base_weights is not None and real_base_weights_matched == 0:
+        raise ValueError(
+            f"--base-weights ({base_weights}) matched 0 of {len(tensor_reports)} audited LoRA tensor pairs"
+        )
+
     bf16_cos_vals = sorted(r["bf16_cosine_retention"] for r in tensor_reports)
     fp16_cos_vals = [r["fp16_cosine_retention"] for r in tensor_reports]
     i4_cos_vals = [r["int4_g128_cosine_retention"] for r in tensor_reports]
     bf16_zero_vals = [r["bf16_zeroed_ratio"] for r in tensor_reports]
     delta_rms_vals = [r["delta_rms"] for r in tensor_reports]
+    zero_delta_tensor_count = sum(1 for r in tensor_reports if r.get("is_zero_delta"))
 
     mean_bf16_cos = statistics.mean(bf16_cos_vals)
     p10_idx = max(0, int(math.floor(0.10 * (len(bf16_cos_vals) - 1))))
@@ -699,6 +917,7 @@ def audit_lora_adapter_weights(
         "weight_rms_probe": weight_rms,
         "total_tensor_pairs": len(pairs),
         "audited_tensor_pairs": len(tensor_reports),
+        "real_base_weights_matched": real_base_weights_matched,
         "max_rows_per_tensor": effective_max_rows,
         "verdict": verdict,
         "reasons": reasons,
@@ -710,6 +929,7 @@ def audit_lora_adapter_weights(
             "mean_bf16_zeroed_ratio": round(mean_bf16_zero, 6),
             "mean_fp16_cosine": round(mean_fp16_cos, 6),
             "mean_int4_g128_cosine": round(mean_i4_cos, 6),
+            "zero_delta_tensor_count": zero_delta_tensor_count,
         },
         "by_family": by_family,
         "worst_tensors": worst_tensors,
@@ -770,7 +990,7 @@ def _normalize_reply(text: str) -> str:
 
 
 def _check_prompt_pass(reply: str, item: dict[str, Any]) -> bool | None:
-    has_rule = any(k in item for k in ("expected_contains", "expected_regex", "forbidden_regex"))
+    has_rule = any(bool(item.get(k)) for k in ("expected_contains", "expected_regex", "forbidden_regex"))
     if not has_rule:
         return None
     if item.get("expected_contains") and str(item["expected_contains"]) not in reply:
@@ -780,6 +1000,26 @@ def _check_prompt_pass(reply: str, item: dict[str, Any]) -> bool | None:
     if item.get("forbidden_regex") and re.search(str(item["forbidden_regex"]), reply, re.MULTILINE):
         return False
     return True
+
+
+def _resolve_chat_completions_url(base_url: str) -> str:
+    url = base_url.rstrip("/")
+    if url.endswith("/v1/chat/completions"):
+        return url
+    elif url.endswith("/v1"):
+        return f"{url}/chat/completions"
+    return f"{url}/v1/chat/completions"
+
+
+def _is_usable_chat_response(res: dict[str, Any]) -> bool:
+    if not isinstance(res, dict):
+        return False
+    if res.get("valid_response") is False:
+        return False
+    content = str(res.get("content") or "")
+    tool_calls = res.get("tool_calls")
+    has_tool_calls = isinstance(tool_calls, list) and len(tool_calls) > 0
+    return bool(content.strip()) or has_tool_calls
 
 
 def _query_chat(
@@ -793,9 +1033,7 @@ def _query_chat(
     request_logprobs: bool,
     timeout_sec: float,
 ) -> dict[str, Any]:
-    url = base_url.rstrip("/")
-    if not url.endswith("/v1/chat/completions"):
-        url = f"{url}/v1/chat/completions"
+    url = _resolve_chat_completions_url(base_url)
     payload: dict[str, Any] = {
         "model": model,
         "messages": [
@@ -819,14 +1057,42 @@ def _query_chat(
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     elapsed_ms = (time.monotonic() - t0) * 1000.0
-    choice = (data.get("choices") or [{}])[0]
-    msg = choice.get("message") or {}
-    content = str(msg.get("content") or "")
+    usage_tokens = int((data.get("usage") or {}).get("completion_tokens") or 0)
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return {
+            "content": "",
+            "tool_calls": [],
+            "valid_response": False,
+            "invalid_reason": "missing or empty choices in response",
+            "first_token_dist": {},
+            "latency_ms": round(elapsed_ms, 2),
+            "completion_tokens": usage_tokens,
+        }
+    choice = choices[0]
+    msg = choice.get("message")
+    if not isinstance(msg, dict):
+        return {
+            "content": "",
+            "tool_calls": [],
+            "valid_response": False,
+            "invalid_reason": "missing message object in choice[0]",
+            "first_token_dist": _extract_first_token_dist(choice),
+            "latency_ms": round(elapsed_ms, 2),
+            "completion_tokens": usage_tokens,
+        }
+    raw_content = msg.get("content")
+    content = str(raw_content) if raw_content is not None else ""
+    tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
+    usable = bool(content.strip()) or bool(tool_calls)
     return {
         "content": content,
+        "tool_calls": tool_calls,
+        "valid_response": usable,
+        "invalid_reason": None if usable else "empty completion content and no tool_calls",
         "first_token_dist": _extract_first_token_dist(choice),
         "latency_ms": round(elapsed_ms, 2),
-        "completion_tokens": int((data.get("usage") or {}).get("completion_tokens") or 0),
+        "completion_tokens": usage_tokens,
     }
 
 
@@ -854,6 +1120,10 @@ def run_live_ab_gate(
     unmerged_passes = 0
     merged_passes = 0
     graded_count = 0
+    ungraded_count = 0
+    ungraded_norm_matches = 0
+    empty_response_count = 0
+    missing_logprob_pairs = 0
     wins_merged = 0
     wins_unmerged = 0
     ties = 0
@@ -882,23 +1152,43 @@ def run_live_ab_gate(
             request_logprobs=request_logprobs,
             timeout_sec=timeout_sec,
         )
-        exact = u_res["content"].strip() == m_res["content"].strip()
-        norm = _normalize_reply(u_res["content"]) == _normalize_reply(m_res["content"])
+        u_usable = _is_usable_chat_response(u_res)
+        m_usable = _is_usable_chat_response(m_res)
+        if not u_usable:
+            empty_response_count += 1
+        if not m_usable:
+            empty_response_count += 1
+
+        u_content = str(u_res.get("content") or "") if isinstance(u_res, dict) else ""
+        m_content = str(m_res.get("content") or "") if isinstance(m_res, dict) else ""
+        u_cmp = u_content if u_content.strip() else json.dumps((u_res or {}).get("tool_calls") or [], sort_keys=True)
+        m_cmp = m_content if m_content.strip() else json.dumps((m_res or {}).get("tool_calls") or [], sort_keys=True)
+
+        exact = u_usable and m_usable and (u_cmp.strip() == m_cmp.strip())
+        norm = u_usable and m_usable and (_normalize_reply(u_cmp) == _normalize_reply(m_cmp))
         if exact:
             exact_matches += 1
         if norm:
             norm_matches += 1
 
         kl, js = None, None
-        if u_res.get("first_token_dist") and m_res.get("first_token_dist"):
-            kl, js = compute_kl_js(u_res["first_token_dist"], m_res["first_token_dist"])
+        u_dist = u_res.get("first_token_dist") if isinstance(u_res, dict) else None
+        m_dist = m_res.get("first_token_dist") if isinstance(m_res, dict) else None
+        if u_dist and m_dist:
+            kl, js = compute_kl_js(u_dist, m_dist)
             kl_vals.append(kl)
             js_vals.append(js)
+        elif request_logprobs:
+            missing_logprob_pairs += 1
 
-        u_pass = _check_prompt_pass(u_res["content"], item)
-        m_pass = _check_prompt_pass(m_res["content"], item)
+        u_pass = _check_prompt_pass(u_content, item)
+        m_pass = _check_prompt_pass(m_content, item)
         if u_pass is not None and m_pass is not None:
             graded_count += 1
+            if not u_usable:
+                u_pass = False
+            if not m_usable:
+                m_pass = False
             if u_pass:
                 unmerged_passes += 1
             if m_pass:
@@ -909,21 +1199,28 @@ def run_live_ab_gate(
                 wins_unmerged += 1
             else:
                 ties += 1
+        else:
+            ungraded_count += 1
+            if norm:
+                ungraded_norm_matches += 1
 
         rows.append({
             "id": pid,
             "exact_match": exact,
             "normalized_match": norm,
+            "unmerged_usable": u_usable,
+            "merged_usable": m_usable,
             "kl": round(kl, 6) if kl is not None else None,
             "js": round(js, 6) if js is not None else None,
             "unmerged_pass": u_pass,
             "merged_pass": m_pass,
-            "unmerged_latency_ms": u_res["latency_ms"],
-            "merged_latency_ms": m_res["latency_ms"],
+            "unmerged_latency_ms": float((u_res or {}).get("latency_ms") or 0.0),
+            "merged_latency_ms": float((m_res or {}).get("latency_ms") or 0.0),
         })
 
     n = max(1, len(rows))
     norm_agree = norm_matches / n
+    ungraded_agreement = (ungraded_norm_matches / ungraded_count) if ungraded_count > 0 else None
     mean_kl = statistics.mean(kl_vals) if kl_vals else None
     mean_js = statistics.mean(js_vals) if js_vals else None
     pass_rate_u = (unmerged_passes / graded_count) if graded_count > 0 else None
@@ -933,12 +1230,22 @@ def run_live_ab_gate(
     lat_m = statistics.mean(r["merged_latency_ms"] for r in rows) if rows else 0.0
 
     fail_reasons: list[str] = []
-    if pass_delta is not None and pass_delta < -abs(max_pass_drop):
+    if not rows:
+        fail_reasons.append("prompt panel is empty")
+    if empty_response_count > 0:
+        fail_reasons.append(f"{empty_response_count} empty or malformed completion response(s) observed across endpoints")
+    if request_logprobs and missing_logprob_pairs > 0:
+        fail_reasons.append(
+            f"missing paired first-token logprobs on {missing_logprob_pairs}/{len(rows)} prompt(s) (pass --no-logprobs to disable)"
+        )
+    if pass_delta is not None and pass_delta + 1e-9 < -abs(max_pass_drop):
         fail_reasons.append(f"merged pass-rate regressed by {pass_delta * 100:.2f} pp (limit -{abs(max_pass_drop) * 100:.2f} pp)")
     if mean_kl is not None and mean_kl > max_kl:
         fail_reasons.append(f"mean first-token KL {mean_kl:.4f} > {max_kl:.4f}")
-    if graded_count == 0 and norm_agree < min_agreement:
-        fail_reasons.append(f"normalized output agreement {norm_agree:.4f} < {min_agreement:.4f}")
+    if ungraded_count > 0 and ungraded_agreement is not None and ungraded_agreement + 1e-9 < min_agreement:
+        fail_reasons.append(
+            f"ungraded normalized output agreement {ungraded_agreement:.4f} < {min_agreement:.4f} ({ungraded_norm_matches}/{ungraded_count})"
+        )
 
     verdict = "SHIP_UNMERGED_ADAPTER" if fail_reasons else "SHIP_MERGED"
     return {
@@ -950,6 +1257,10 @@ def run_live_ab_gate(
             "prompt_count": len(rows),
             "exact_agreement": round(exact_matches / n, 4),
             "normalized_agreement": round(norm_agree, 4),
+            "ungraded_count": ungraded_count,
+            "ungraded_agreement": round(ungraded_agreement, 4) if ungraded_agreement is not None else None,
+            "empty_response_count": empty_response_count,
+            "missing_logprob_pairs": missing_logprob_pairs,
             "mean_first_token_kl": round(mean_kl, 6) if mean_kl is not None else None,
             "mean_first_token_js": round(mean_js, 6) if mean_js is not None else None,
             "graded_count": graded_count,
