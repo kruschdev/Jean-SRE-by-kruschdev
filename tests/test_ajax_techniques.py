@@ -184,6 +184,11 @@ void quantize_row_mxfp4_ref(const float * x, void * vy, int64_t k) { (void)x; (v
         ctypes.c_int64, ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p,
     ]
     lib.fuse_lora_tensor.restype = None
+    lib.fuse_lora_tensor_checked.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
+        ctypes.c_int64, ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.fuse_lora_tensor_checked.restype = ctypes.c_int
     lib.fuse_lora_tensor_with_metrics.argtypes = [
         ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int64,
         ctypes.c_int64, ctypes.c_float, ctypes.c_void_p, ctypes.c_void_p,
@@ -302,29 +307,38 @@ class TestHybridMixedPrecisionQuantization(unittest.TestCase):
             "mtp.0.ssm_conv1d.weight",
             "mtp.ssm_conv1d.weight",
             "blk.0.mtp.0.ssm_conv1d.weight",
-            # Full-attention layers (interval=4 -> 3, 7, 11, ..., 35) must NOT get SSM attn_qkv/gate overrides
+            # Full-attention layers (interval=4 -> 3, 7, 11, ..., 35) must NOT get SSM attn_qkv/gate or ssm_* overrides
             "blk.3.attn_qkv.weight",
             "blk.7.attn_gate.weight",
             "blk.11.attn_qkv.weight",
             "blk.35.attn_gate.weight",
+            "blk.3.ssm_in.weight",
+            "blk.3.ssm_out.weight",
+            "blk.3.ssm_beta_alpha.weight",
+            "blk.7.ssm_in.weight",
             "blk.10.ffn_gate.weight",
         ):
             self.assertFalse(matches_any(should_not_match), f"Must NOT override 1D/non-sensitive {should_not_match}")
 
-        # Verify custom full_attention_interval=2 and interval=1 (all full-attention -> no SSM attn override)
+        # Verify custom full_attention_interval=2 and interval=1 (all full-attention -> no SSM overrides at all)
         args_int2 = quant_mod.build_llama_quantize_tensor_type_args(
             num_layers=6, full_attention_interval=2, boundary_layers=0
         )
         pats_int2 = [re.compile(args_int2[i + 1].rsplit("=", 1)[0]) for i in range(0, len(args_int2), 2)]
         self.assertTrue(any(p.search("blk.0.attn_qkv.weight") for p in pats_int2))
         self.assertTrue(any(p.search("blk.2.attn_gate.weight") for p in pats_int2))
+        self.assertTrue(any(p.search("blk.0.ssm_in.weight") for p in pats_int2))
         self.assertFalse(any(p.search("blk.1.attn_qkv.weight") for p in pats_int2))
         self.assertFalse(any(p.search("blk.3.attn_gate.weight") for p in pats_int2))
+        self.assertFalse(any(p.search("blk.1.ssm_in.weight") for p in pats_int2))
+        self.assertFalse(any(p.search("blk.3.ssm_out.weight") for p in pats_int2))
 
         args_int1 = quant_mod.build_llama_quantize_tensor_type_args(
             num_layers=4, full_attention_interval=1, boundary_layers=0
         )
-        self.assertNotIn("attn_(?:qkv|gate)", " ".join(args_int1))
+        joined_int1 = " ".join(args_int1)
+        self.assertNotIn("attn_(?:qkv|gate)", joined_int1)
+        self.assertNotIn("ssm_(?:in|out", joined_int1)
 
     def test_gptq_ignores_group_size_config_groups_and_execute_wiring(self) -> None:
         ignores = quant_mod.build_gptq_ignore_patterns(num_layers=12, boundary_layers=2, keep_shared_expert=True)
@@ -1451,6 +1465,141 @@ class TestFuseLoraIntoGgufHardening(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "Orphan LoRA"):
                 fuse_mod.fuse_lora_into_gguf(base_f, orphan_b_fuse, root / "orph_b_out.gguf")
+
+            # 9. [R03 P1-01] Checked C kernel rejects allocation/dimension failures before writing or publishing
+            class MockFailingCheckedLib:
+                @staticmethod
+                def fuse_lora_tensor_checked(q, t, ne0, ne1, r, sc, a, b):
+                    return -2
+
+            with mock.patch.object(fuse_mod, "compile_helper_so", return_value=MockFailingCheckedLib()):
+                oom_out = root / "oom_out.gguf"
+                with self.assertRaisesRegex(RuntimeError, "rc=-2"):
+                    fuse_mod.fuse_lora_into_gguf(base_f, exact_adapter, oom_out)
+                self.assertFalse(oom_out.exists())
+                # Also verify direct compiled fuse_lora_tensor_checked returns -1 on invalid dims
+                dummy_buf = (ctypes.c_uint8 * 32)()
+                dummy_f = (ctypes.c_float * 4)()
+                self.assertEqual(
+                    lib.fuse_lora_tensor_checked(
+                        ctypes.cast(dummy_buf, ctypes.c_void_p),
+                        fuse_mod.GGML_TYPE_F32,
+                        0,
+                        2,
+                        1,
+                        1.0,
+                        ctypes.cast(dummy_f, ctypes.c_void_p),
+                        ctypes.cast(dummy_f, ctypes.c_void_p),
+                    ),
+                    -1,
+                )
+
+            # 10. [R03 P1-02] In-place --audit-retention / --report-json without min_cosine stages before writing
+            # so non-finite rejection NEVER corrupts original base_gguf on disk
+            with mock.patch.object(fuse_mod, "compile_helper_so", return_value=lib):
+                inplace_audit_base = root / "inplace_audit_base.gguf"
+                inplace_audit_base.write_bytes(base_f.read_bytes())
+                inplace_orig = inplace_audit_base.read_bytes()
+                with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                    fuse_mod.fuse_lora_into_gguf(
+                        inplace_audit_base, nan_adapter, inplace_audit_base, audit_retention=True
+                    )
+                self.assertEqual(inplace_audit_base.read_bytes(), inplace_orig)
+
+                inplace_rep = root / "inplace_report.json"
+                with self.assertRaisesRegex(RuntimeError, "non-finite"):
+                    fuse_mod.fuse_lora_into_gguf(
+                        inplace_audit_base, inf_adapter, inplace_audit_base, report_json=inplace_rep
+                    )
+                self.assertEqual(inplace_audit_base.read_bytes(), inplace_orig)
+                rep_data = json.loads(inplace_rep.read_text(encoding="utf-8"))
+                self.assertEqual(rep_data["summary"]["recommendation"], "KEEP_UNMERGED_LORA")
+
+            # 11. [R03 P2-01] Unknown GGUF tensor type (e.g. type=999 at EOF) is rejected by BOTH GGUF parsers
+            unknown_type_gguf = _write_synthetic_gguf_explicit_offsets(
+                root / "unknown_type.gguf",
+                kvs={"adapter.lora.alpha": (6, 2.0)},
+                tensors=[
+                    ("blk.0.attn_q.weight.lora_a", (4, 2), fuse_mod.GGML_TYPE_F32, 0),
+                    ("blk.0.attn_q.weight.lora_b", (2, 2), fuse_mod.GGML_TYPE_F32, 32),
+                    ("aux.unknown.weight", (1, 1), 999, 64),
+                ],
+                data_payload=b"\x00" * 64,
+            )
+            with self.assertRaisesRegex(ValueError, "Unsupported/unknown GGUF tensor type 999"):
+                fuse_mod.parse_gguf_index(unknown_type_gguf)
+            with self.assertRaisesRegex(ValueError, "Unsupported/unknown GGUF tensor type 999"):
+                verify_mod.load_gguf_lora_pairs(unknown_type_gguf)
+
+            # 12. [R03 P2-02] Live-A/B tool-call canonicalizer preserves custom tool payloads and rejects malformed entries
+            def fake_custom_mismatch_query(*, model, **kwargs):
+                if model == "unmerged":
+                    return {
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "status", "arguments": "{}"}},
+                            {"id": "c2", "type": "custom", "custom": {"name": "render", "input": "red"}},
+                        ],
+                        "first_token_dist": None,
+                        "latency_ms": 5.0,
+                        "completion_tokens": 5,
+                    }
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c9", "type": "function", "function": {"name": "status", "arguments": "{}"}},
+                        {"id": "c8", "type": "custom", "custom": {"name": "render", "input": "blue"}},
+                    ],
+                    "first_token_dist": None,
+                    "latency_ms": 5.0,
+                    "completion_tokens": 5,
+                }
+
+            res_custom_diff = verify_mod.run_live_ab_gate(
+                unmerged_url="http://u",
+                unmerged_model="unmerged",
+                merged_url="http://m",
+                merged_model="merged",
+                prompts=[{"id": "custom_diff", "prompt": "render"}],
+                query_fn=fake_custom_mismatch_query,
+            )
+            self.assertFalse(res_custom_diff["rows"][0]["exact_match"])
+            self.assertFalse(res_custom_diff["rows"][0]["normalized_match"])
+            self.assertEqual(res_custom_diff["verdict"], "SHIP_UNMERGED_ADAPTER")
+
+            def fake_malformed_tc_query(*, model, **kwargs):
+                if model == "unmerged":
+                    return {
+                        "content": "",
+                        "tool_calls": [
+                            {"id": "c1", "type": "function", "function": {"name": "status", "arguments": "{}"}},
+                        ],
+                        "first_token_dist": None,
+                        "latency_ms": 5.0,
+                        "completion_tokens": 5,
+                    }
+                return {
+                    "content": "",
+                    "tool_calls": [
+                        {"id": "c1", "type": "function", "function": {"name": "status", "arguments": "{}"}},
+                        None,
+                    ],
+                    "first_token_dist": None,
+                    "latency_ms": 5.0,
+                    "completion_tokens": 5,
+                }
+
+            res_malformed_tc = verify_mod.run_live_ab_gate(
+                unmerged_url="http://u",
+                unmerged_model="unmerged",
+                merged_url="http://m",
+                merged_model="merged",
+                prompts=[{"id": "malformed_tc", "prompt": "status"}],
+                query_fn=fake_malformed_tc_query,
+            )
+            self.assertFalse(res_malformed_tc["rows"][0]["exact_match"])
+            self.assertFalse(res_malformed_tc["rows"][0]["normalized_match"])
+            self.assertEqual(res_malformed_tc["verdict"], "SHIP_UNMERGED_ADAPTER")
 
 
 if __name__ == "__main__":

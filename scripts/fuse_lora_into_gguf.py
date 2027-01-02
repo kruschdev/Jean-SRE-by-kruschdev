@@ -151,7 +151,7 @@ static void quantize_row_dispatch(int ttype, const float * src, uint8_t * qrow, 
     }
 }
 
-static void fuse_lora_tensor_impl(
+static int fuse_lora_tensor_impl(
     uint8_t * qdata,
     int ttype,
     int64_t ne0,
@@ -172,7 +172,7 @@ static void fuse_lora_tensor_impl(
             out_metrics[4] = NAN;
             out_metrics[5] = NAN;
         }
-        return;
+        return -1;
     }
 
     const int want_metrics = (out_metrics != NULL);
@@ -182,8 +182,9 @@ static void fuse_lora_tensor_impl(
     double err_sq = 0.0;
     double zeroed_cnt = 0.0;
     double nonzero_cnt = 0.0;
+    int alloc_failed = 0;
 
-    #pragma omp parallel reduction(+:dot, delta_sq, eff_sq, err_sq, zeroed_cnt, nonzero_cnt)
+    #pragma omp parallel reduction(+:dot, delta_sq, eff_sq, err_sq, zeroed_cnt, nonzero_cnt) reduction(|:alloc_failed)
     {
         float * row_before = (float *)malloc(sizeof(float) * (size_t)ne0);
         double * row_delta = (double *)malloc(sizeof(double) * (size_t)ne0);
@@ -194,6 +195,7 @@ static void fuse_lora_tensor_impl(
         #pragma omp for schedule(static)
         for (int64_t row = 0; row < ne1; ++row) {
             if (!alloc_ok) {
+                alloc_failed = 1;
                 if (want_metrics) {
                     dot = NAN;
                 }
@@ -243,13 +245,23 @@ static void fuse_lora_tensor_impl(
     }
 
     if (out_metrics) {
-        out_metrics[0] = dot;
-        out_metrics[1] = delta_sq;
-        out_metrics[2] = eff_sq;
-        out_metrics[3] = err_sq;
-        out_metrics[4] = zeroed_cnt;
-        out_metrics[5] = nonzero_cnt;
+        if (alloc_failed) {
+            out_metrics[0] = NAN;
+            out_metrics[1] = NAN;
+            out_metrics[2] = NAN;
+            out_metrics[3] = NAN;
+            out_metrics[4] = NAN;
+            out_metrics[5] = NAN;
+        } else {
+            out_metrics[0] = dot;
+            out_metrics[1] = delta_sq;
+            out_metrics[2] = eff_sq;
+            out_metrics[3] = err_sq;
+            out_metrics[4] = zeroed_cnt;
+            out_metrics[5] = nonzero_cnt;
+        }
     }
+    return alloc_failed ? -2 : 0;
 }
 
 void fuse_lora_tensor(
@@ -262,7 +274,20 @@ void fuse_lora_tensor(
     const float * lora_a,
     const float * lora_b
 ) {
-    fuse_lora_tensor_impl(qdata, ttype, ne0, ne1, r, scale, lora_a, lora_b, NULL);
+    (void)fuse_lora_tensor_impl(qdata, ttype, ne0, ne1, r, scale, lora_a, lora_b, NULL);
+}
+
+int fuse_lora_tensor_checked(
+    uint8_t * qdata,
+    int ttype,
+    int64_t ne0,
+    int64_t ne1,
+    int64_t r,
+    float scale,
+    const float * lora_a,
+    const float * lora_b
+) {
+    return fuse_lora_tensor_impl(qdata, ttype, ne0, ne1, r, scale, lora_a, lora_b, NULL);
 }
 
 void fuse_lora_tensor_with_metrics(
@@ -276,7 +301,7 @@ void fuse_lora_tensor_with_metrics(
     const float * lora_b,
     double * out_metrics
 ) {
-    fuse_lora_tensor_impl(qdata, ttype, ne0, ne1, r, scale, lora_a, lora_b, out_metrics);
+    (void)fuse_lora_tensor_impl(qdata, ttype, ne0, ne1, r, scale, lora_a, lora_b, out_metrics);
 }
 """
 
@@ -332,6 +357,17 @@ def compile_helper_so(ggml_lib_dir: str = "/usr/local/lib/ollama") -> ctypes.CDL
         ctypes.c_void_p,
     ]
     lib.fuse_lora_tensor.restype = None
+    lib.fuse_lora_tensor_checked.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_int64,
+        ctypes.c_float,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.fuse_lora_tensor_checked.restype = ctypes.c_int
     lib.fuse_lora_tensor_with_metrics.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int,
@@ -439,10 +475,11 @@ GGML_TYPE_BLOCK_SPECS: dict[int, tuple[int, int]] = {
 }
 
 
-def _ggml_tensor_byte_size_optional(dims, ttype: int) -> int | None:
+def _ggml_tensor_byte_size_strict(dims, ttype: int, tname: str = "") -> int:
     spec = GGML_TYPE_BLOCK_SPECS.get(int(ttype))
     if spec is None:
-        return None
+        label = f" for tensor {tname}" if tname else ""
+        raise ValueError(f"Unsupported/unknown GGUF tensor type {ttype}{label}")
     if not dims:
         raise ValueError("Tensor has empty dimensions")
     block_elems, block_bytes = spec
@@ -466,7 +503,7 @@ def _validate_gguf_tensor_spans(
     file_size: int,
     path: Path,
 ) -> None:
-    spans: list[tuple[int, str, int | None]] = []
+    spans: list[tuple[int, str, int]] = []
     for tname, info in tensors.items():
         offset = int(info["offset"])
         if offset < 0:
@@ -475,8 +512,8 @@ def _validate_gguf_tensor_spans(
             raise ValueError(
                 f"Truncated GGUF tensor {tname} in {path}: offset {data_start + offset}B > file size {file_size}B"
             )
-        byte_size = _ggml_tensor_byte_size_optional(info["dims"], int(info["type"]))
-        if byte_size is not None and data_start + offset + byte_size > file_size:
+        byte_size = _ggml_tensor_byte_size_strict(info["dims"], int(info["type"]), tname)
+        if data_start + offset + byte_size > file_size:
             raise ValueError(
                 f"Truncated GGUF tensor {tname} in {path}: end offset {data_start + offset + byte_size}B > file size {file_size}B"
             )
@@ -488,7 +525,7 @@ def _validate_gguf_tensor_spans(
         next_offset, next_name, _ = spans[idx + 1]
         if offset == next_offset:
             raise ValueError(f"Overlapping GGUF tensors in {path}: {tname} and {next_name} share offset {offset}")
-        if byte_size is not None and offset + byte_size > next_offset:
+        if offset + byte_size > next_offset:
             raise ValueError(
                 f"Overlapping GGUF tensor spans in {path}: {tname} [{offset}, {offset + byte_size}) overlaps {next_name} at offset {next_offset}"
             )
@@ -758,7 +795,8 @@ def fuse_lora_into_gguf(
 
     base_resolved = base_gguf.resolve()
     output_resolved = output_gguf.resolve()
-    use_staging = (min_cosine is not None) or (base_resolved != output_resolved)
+    collect_metrics = bool(audit_retention or (min_cosine is not None) or (report_json is not None))
+    use_staging = collect_metrics or (base_resolved != output_resolved)
 
     _check_report_path_collisions(
         report_json,
@@ -854,7 +892,6 @@ def fuse_lora_into_gguf(
         )
 
     lib = compile_helper_so()
-    collect_metrics = bool(audit_retention or (min_cosine is not None) or (report_json is not None))
     retention_rows = []
     retention_summary = None
     t_fuse_start = time.monotonic()
@@ -931,16 +968,35 @@ def fuse_lora_into_gguf(
                     )
                     retention_rows.append({"tensor": resolved_label, "type": ttype, "shape": [ne0, ne1], **row_m})
                 else:
-                    lib.fuse_lora_tensor(
-                        ctypes.cast(q_ptr, ctypes.c_void_p),
-                        int(ttype),
-                        int(ne0),
-                        int(ne1),
-                        int(r),
-                        float(scale),
-                        a_ptr,
-                        b_ptr,
-                    )
+                    checked_fn = getattr(lib, "fuse_lora_tensor_checked", None)
+                    if checked_fn is not None:
+                        rc = int(
+                            checked_fn(
+                                ctypes.cast(q_ptr, ctypes.c_void_p),
+                                int(ttype),
+                                int(ne0),
+                                int(ne1),
+                                int(r),
+                                float(scale),
+                                a_ptr,
+                                b_ptr,
+                            )
+                        )
+                        if rc != 0:
+                            raise RuntimeError(
+                                f"LoRA C kernel fusion failed for {resolved_label} (rc={rc}; allocation or dimension error)"
+                            )
+                    else:
+                        lib.fuse_lora_tensor(
+                            ctypes.cast(q_ptr, ctypes.c_void_p),
+                            int(ttype),
+                            int(ne0),
+                            int(ne1),
+                            int(r),
+                            float(scale),
+                            a_ptr,
+                            b_ptr,
+                        )
 
                 f_out.seek(abs_offset)
                 f_out.write(q_buf)

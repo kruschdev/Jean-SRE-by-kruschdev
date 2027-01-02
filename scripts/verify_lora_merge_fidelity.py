@@ -321,10 +321,11 @@ _GGML_TYPE_BLOCK_SPECS: dict[int, tuple[int, int]] = {
 }
 
 
-def _ggml_tensor_byte_size_optional(dims: tuple[int, ...], ttype: int) -> int | None:
+def _ggml_tensor_byte_size_strict(dims: tuple[int, ...], ttype: int, tname: str = "") -> int:
     spec = _GGML_TYPE_BLOCK_SPECS.get(int(ttype))
     if spec is None:
-        return None
+        label = f" for tensor {tname}" if tname else ""
+        raise ValueError(f"Unsupported/unknown GGUF tensor type {ttype}{label}")
     if not dims:
         raise ValueError("GGUF tensor has empty dimensions")
     block_elems, block_bytes = spec
@@ -348,7 +349,7 @@ def _validate_gguf_tensor_spans(
     file_size: int,
     path: Path,
 ) -> None:
-    spans: list[tuple[int, str, int | None]] = []
+    spans: list[tuple[int, str, int]] = []
     for tname, info in tensors.items():
         offset = int(info["offset"])
         if offset < 0:
@@ -357,8 +358,8 @@ def _validate_gguf_tensor_spans(
             raise ValueError(
                 f"Truncated GGUF tensor {tname} in {path}: offset {data_start + offset}B > file size {file_size}B"
             )
-        byte_size = _ggml_tensor_byte_size_optional(info["dims"], int(info["type"]))
-        if byte_size is not None and data_start + offset + byte_size > file_size:
+        byte_size = _ggml_tensor_byte_size_strict(info["dims"], int(info["type"]), tname)
+        if data_start + offset + byte_size > file_size:
             raise ValueError(
                 f"Truncated GGUF tensor {tname} in {path}: end offset {data_start + offset + byte_size}B > file size {file_size}B"
             )
@@ -370,7 +371,7 @@ def _validate_gguf_tensor_spans(
         next_offset, next_name, _ = spans[idx + 1]
         if offset == next_offset:
             raise ValueError(f"Overlapping GGUF tensors in {path}: {tname} and {next_name} share offset {offset}")
-        if byte_size is not None and offset + byte_size > next_offset:
+        if offset + byte_size > next_offset:
             raise ValueError(
                 f"Overlapping GGUF tensor spans in {path}: {tname} [{offset}, {offset + byte_size}) overlaps {next_name} at offset {next_offset}"
             )
@@ -1142,37 +1143,104 @@ def _extract_message_text(raw_content: Any) -> str:
     return str(raw_content)
 
 
+def _canonicalize_json_value(val: Any) -> Any:
+    if isinstance(val, dict):
+        return {str(k): _canonicalize_json_value(val[k]) for k in sorted(val.keys(), key=str)}
+    if isinstance(val, list):
+        return [_canonicalize_json_value(item) for item in val]
+    return val
+
+
 def _canonicalize_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
-    """Canonicalize OpenAI/Ollama tool_calls into [{name, arguments}], ignoring ephemeral ids and JSON key order."""
-    if not isinstance(tool_calls, list):
+    """Canonicalize OpenAI/Ollama/custom tool_calls losslessly, ignoring only ephemeral ids/index and JSON key order."""
+    if tool_calls is None:
         return []
+    if not isinstance(tool_calls, list):
+        return [{"__malformed__": True, "value": _canonicalize_json_value(tool_calls)}]
     out: list[dict[str, Any]] = []
     for call in tool_calls:
         if not isinstance(call, dict):
+            out.append({"__malformed__": True, "value": _canonicalize_json_value(call)})
             continue
+
+        call_type = call.get("type")
         fn = call.get("function")
-        if isinstance(fn, dict):
+        custom = call.get("custom")
+
+        if isinstance(fn, dict) and call_type in (None, "function"):
             fn_name = str(fn.get("name") or "")
             raw_args = fn.get("arguments")
-        else:
+            if isinstance(raw_args, str):
+                stripped = raw_args.strip()
+                if stripped:
+                    try:
+                        parsed_args: Any = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        parsed_args = stripped
+                else:
+                    parsed_args = ""
+            else:
+                parsed_args = raw_args
+            entry: dict[str, Any] = {
+                "name": fn_name,
+                "arguments": _canonicalize_json_value(parsed_args),
+            }
+            extra_fn = {k: _canonicalize_json_value(v) for k, v in fn.items() if k not in ("name", "arguments")}
+            if extra_fn:
+                entry["function_extra"] = extra_fn
+            extra_top = {
+                k: _canonicalize_json_value(v)
+                for k, v in call.items()
+                if k not in ("id", "index", "type", "function")
+            }
+            if extra_top:
+                entry["extra"] = extra_top
+            out.append(entry)
+        elif isinstance(custom, dict) and call_type in (None, "custom"):
+            entry = {
+                "type": "custom",
+                "name": str(custom.get("name") or ""),
+                "custom": _canonicalize_json_value({k: v for k, v in custom.items() if k != "name"}),
+            }
+            extra_top = {
+                k: _canonicalize_json_value(v)
+                for k, v in call.items()
+                if k not in ("id", "index", "type", "custom")
+            }
+            if extra_top:
+                entry["extra"] = extra_top
+            out.append(entry)
+        elif "name" in call and call_type in (None, "function") and fn is None and custom is None:
             fn_name = str(call.get("name") or "")
             raw_args = call.get("arguments")
-        if isinstance(raw_args, str):
-            stripped = raw_args.strip()
-            if stripped:
-                try:
-                    parsed_args: Any = json.loads(stripped)
-                except json.JSONDecodeError:
-                    parsed_args = stripped
+            if isinstance(raw_args, str):
+                stripped = raw_args.strip()
+                if stripped:
+                    try:
+                        parsed_args = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        parsed_args = stripped
+                else:
+                    parsed_args = ""
             else:
-                parsed_args = ""
+                parsed_args = raw_args
+            entry = {
+                "name": fn_name,
+                "arguments": _canonicalize_json_value(parsed_args),
+            }
+            extra_top = {
+                k: _canonicalize_json_value(v)
+                for k, v in call.items()
+                if k not in ("id", "index", "type", "name", "arguments")
+            }
+            if extra_top:
+                entry["extra"] = extra_top
+            out.append(entry)
         else:
-            parsed_args = raw_args
-        if isinstance(parsed_args, (dict, list)):
-            canonical_args: Any = json.loads(json.dumps(parsed_args, sort_keys=True))
-        else:
-            canonical_args = parsed_args
-        out.append({"name": fn_name, "arguments": canonical_args})
+            raw_preserved = _canonicalize_json_value(
+                {k: v for k, v in call.items() if k not in ("id", "index")}
+            )
+            out.append({"__malformed__": True, "raw": raw_preserved})
     return out
 
 
@@ -1183,6 +1251,8 @@ def _is_usable_chat_response(res: dict[str, Any]) -> bool:
         return False
     content = _extract_message_text(res.get("content"))
     canon_tc = _canonicalize_tool_calls(res.get("tool_calls"))
+    if any(bool(tc.get("__malformed__")) for tc in canon_tc):
+        return False
     has_tool_calls = any(bool(tc.get("name")) for tc in canon_tc)
     return bool(content.strip()) or has_tool_calls
 
@@ -1247,14 +1317,19 @@ def _query_chat(
             "completion_tokens": usage_tokens,
         }
     content = _extract_message_text(msg.get("content"))
-    tool_calls = msg.get("tool_calls") if isinstance(msg.get("tool_calls"), list) else []
-    canon_tc = _canonicalize_tool_calls(tool_calls)
-    usable = bool(content.strip()) or any(bool(tc.get("name")) for tc in canon_tc)
+    raw_tool_calls = msg.get("tool_calls")
+    canon_tc = _canonicalize_tool_calls(raw_tool_calls)
+    has_malformed_tc = any(bool(tc.get("__malformed__")) for tc in canon_tc)
+    usable = (not has_malformed_tc) and (bool(content.strip()) or any(bool(tc.get("name")) for tc in canon_tc))
     return {
         "content": content,
-        "tool_calls": tool_calls,
+        "tool_calls": raw_tool_calls if raw_tool_calls is not None else [],
         "valid_response": usable,
-        "invalid_reason": None if usable else "empty completion content and no tool_calls",
+        "invalid_reason": (
+            "malformed tool_calls entry"
+            if has_malformed_tc
+            else (None if usable else "empty completion content and no tool_calls")
+        ),
         "first_token_dist": _extract_first_token_dist(choice),
         "latency_ms": round(elapsed_ms, 2),
         "completion_tokens": usage_tokens,

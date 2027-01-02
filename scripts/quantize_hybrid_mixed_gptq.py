@@ -268,7 +268,6 @@ def build_llama_quantize_tensor_type_args(
     rules: list[str] = [
         f"^token_embd\\.weight$={sensitive_dtype}",
         f"^output\\.weight$={sensitive_dtype}",
-        f"\\.ssm_(?:in|out|a|dt|ba|alpha|beta|beta_alpha)\\.weight$={ssm_dtype}",
     ]
     ssm_indices = [
         idx
@@ -277,6 +276,9 @@ def build_llama_quantize_tensor_type_args(
     ]
     if ssm_indices:
         ssm_group = "|".join(str(i) for i in ssm_indices)
+        rules.append(
+            f"^blk\\.(?:{ssm_group})\\.ssm_(?:in|out|a|dt|ba|alpha|beta|beta_alpha)\\.weight$={ssm_dtype}"
+        )
         rules.append(f"^blk\\.(?:{ssm_group})\\.attn_(?:qkv|gate)\\.weight$={ssm_dtype}")
 
     rules.append(f"(?:^|\\.)mtp{exclude_1d_lookahead}\\..+\\.weight$={sensitive_dtype}")
